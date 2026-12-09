@@ -2844,5 +2844,8 @@ struct Event {
     accelerometer2DEPRECATED @101 :SensorEventData;
     temperatureSensor2DEPRECATED @123 :SensorEventData;
     driverMonitoringStateDEPRECATED @71 :DriverMonitoringStateDEPRECATED;
+
+    # Optional offboard lane markings. Existing event ordinals stay in place.
+    customReservedRawData2 @155 :Data;
   }
 }

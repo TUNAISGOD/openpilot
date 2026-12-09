@@ -42,6 +42,7 @@ pub struct ClusterInput<'a> {
     pub interlock: bool,
     pub button_name: &'a str,
     pub lane_changing: u8,
+    pub lane_markings: [Option<openpilot_carrot_state::lane_marking::Marking>; 2],
     pub corner_radar: i32,
     pub debug: i32,
     pub leads: &'a [Lead],
@@ -58,6 +59,42 @@ pub struct ClusterInput<'a> {
     pub side_leads: [Option<super::side_radar::SideLead>; 2],
     /// CcncClusterDisplay extras and the CanfdDebug probe.
     pub extras: &'a super::cluster_extras::ExtrasInput,
+}
+
+fn apply_lane_markings(data: &mut Values, input: &ClusterInput<'_>) {
+    use openpilot_carrot_state::lane_marking::Paint;
+    let hud = &input.hud;
+    if hud.trailer || matches!(hud.desire, 3 | 4) {
+        return;
+    }
+    for (side, field) in ["LANELINE_LEFT", "LANELINE_RIGHT"].into_iter().enumerate() {
+        let Some(marking) = input.lane_markings[side] else {
+            continue;
+        };
+        let Some(base) = data.get(field).copied() else {
+            continue;
+        };
+        // Leave warnings, blind spots and missing boundaries to the stock overlay.
+        if !(hud.lane_visible[side] && !hud.lane_depart[side] && !hud.blindspot[side])
+            || ![2., 6., 8., 10.].contains(&base)
+        {
+            continue;
+        }
+        let value = match marking.paint {
+            Paint::Yellow => 4., // Qualified4's yellow-line presentation uses OEM orange.
+            Paint::White if hud.ccnc.non_dbc_car => {
+                match (marking.dashed, base == 6. || base == 10.) {
+                    (true, false) => 8.,
+                    (true, true) => 10.,
+                    (false, false) => 2.,
+                    (false, true) => 6.,
+                }
+            }
+            // A verified blue code is unavailable for the stock cluster.
+            Paint::White | Paint::Blue => continue,
+        };
+        data.insert(field.into(), value);
+    }
 }
 
 /// The camera's SCC output is replaced only with openpilot longitudinal control.
@@ -182,6 +219,7 @@ pub fn messages(
             let counter = remove_counter(&mut data)?;
             cluster_hud::hud(&mut data, &i.hud, &mut state.display)?;
             super::cluster_extras::adrv161(&mut data, i.extras)?;
+            apply_lane_markings(&mut data, i);
             result.push(writer.frame("ADRV_0x161", i.bus.ecan, &data, counter)?);
         }
         if let Some(original) = source.adrv200 {

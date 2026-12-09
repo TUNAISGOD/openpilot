@@ -174,3 +174,41 @@ test("geometry zero label shows vehicle default without a misleading percent suf
   assert.equal(context.formatSettingDisplayValue(p, 0), "0 · 차량 기본");
   assert.equal(context.formatSettingDisplayValue(p, 60), "60%");
 });
+
+test("CCNC experiment menu renders five independent switches", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const menu = catalog.menu.find((item) => item.id === "EXPERIMENTS");
+  const group = menu.groups.find((item) => item.id === "EXPERIMENTS_CCNC");
+  assert.equal(menu.ko, "실험 메뉴");
+  assert.deepEqual(group.params, [
+    "CcncLaneMarkingDisplay",
+    "CcncCenterlineDisplay",
+    "CcncBlueLaneDisplay",
+    "CcncAutoLaneChangeBlock",
+    "CcncFrontRadarSide",
+  ]);
+
+  const context = vm.createContext({ SETTING_CONTROL_KINDS: ["toggle", "segmented", "select", "slider"] });
+  vm.runInContext([
+    functionSource(settings, "getSettingControlConfig"),
+    functionSource(settings, "syncSettingControlState"),
+  ].join("\n"), context);
+
+  for (const name of group.params) {
+    const definition = catalog.params.find((setting) => setting.name === name);
+    assert.equal(definition.default, 0);
+    assert.equal(context.getSettingControlConfig(definition).kind, "toggle");
+  }
+
+  const vehicle = catalog.menu.find((item) => item.id === "VEHICLE");
+  assert.ok(!vehicle.groups.find((item) => item.id === "VEH_CANFD").params.includes("CcncFrontRadarSide"));
+  const checkbox = { checked: false };
+  const row = {
+    querySelector: (selector) => selector === ".c-switch__input" ? checkbox : null,
+    querySelectorAll: () => [],
+  };
+  context.syncSettingControlState(row, 2);
+  assert.equal(checkbox.checked, true);
+  context.syncSettingControlState(row, 0);
+  assert.equal(checkbox.checked, false);
+});

@@ -6,7 +6,7 @@ use openpilot_cereal::{
 };
 use openpilot_desire::{
     helper::DesireHelper,
-    types::{Car, Indicator, Input, Lead, Model, Navigation, State},
+    types::{Car, Indicator, Input, Lead, Model, Navigation, RemoteLaneBlock, State},
 };
 
 fn floats(values: capnp::primitive_list::Reader<'_, f32>) -> Vec<f64> {
@@ -37,6 +37,7 @@ pub fn desire_input(
     radar: radar_state::Reader<'_>,
     lateral_active: bool,
     indicator: Indicator,
+    remote_lane_block: [RemoteLaneBlock; 2],
 ) -> Result<Input, Error> {
     let lanes = model.get_lane_lines()?;
     let edges = model.get_road_edges()?;
@@ -134,6 +135,7 @@ pub fn desire_input(
         lateral_active,
         lane_change_prob: f64::from(desires.get(3)) + f64::from(desires.get(4)),
         indicator,
+        remote_lane_block,
     })
 }
 

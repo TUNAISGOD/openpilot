@@ -466,6 +466,8 @@ pub fn run(
                         support.kick_no_lever,
                         process::monotonic(),
                     )?,
+                    alc_block: bus::ccnc_alc_block(&subscribers.state, now)
+                        .unwrap_or([openpilot_desire::types::RemoteLaneBlock::None; 2]),
                 },
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),

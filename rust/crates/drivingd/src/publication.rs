@@ -6,7 +6,7 @@ use openpilot_cereal::{
 };
 use openpilot_desire::{
     helper::DesireHelper,
-    types::{Config, Indicator},
+    types::{Config, Indicator, RemoteLaneBlock},
 };
 use openpilot_modeld::{
     action::{self, ActionInputs, PlanActionInput},
@@ -41,6 +41,8 @@ pub struct Sources<'a> {
     pub live_lateral_delay: f64,
     /// Freshness-only observer inputs; `valid` is joined with modelV2 here.
     pub indicator: Indicator,
+    /// Fresh Jetlink CCNC yellow/blue automatic lane-change block (`[left, right]`).
+    pub alc_block: [RemoteLaneBlock; 2],
 }
 
 pub struct Output<'a> {
@@ -110,6 +112,7 @@ impl Publication {
             sources.radar,
             sources.lateral_active,
             indicator,
+            sources.alc_block,
         )?;
         self.desire.update(&input, config, command)?;
         let event::ModelV2(data) = model.get_root::<event::Builder>()?.which()? else {

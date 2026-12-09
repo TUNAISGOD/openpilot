@@ -61,6 +61,20 @@ Carrot Web provides:
 
 A full reset or a backup from another vehicle can change many values at once. Save the current settings as both a profile and a file first.
 
+### Experiments
+
+Open **Settings → Experiments → CCNC Lanes & Vehicles** to switch each display independently.
+
+| Toggle | Display |
+| --- | --- |
+| Lane color and line style | White and yellow ordinary markings, shown as dashed or solid. |
+| Centerline candidate | Highlights the solid yellow marking at the left edge of the ego lane. |
+| Blue bus-lane markings | Shows candidate blue road paint on the comma driving screen. |
+| Block auto lane change on yellow/blue | Blocks automatic (ATC/NOO) lane changes toward boundaries classified as yellow or blue. Does not affect steering, longitudinal control, or driver-initiated blinker lane changes. |
+| Adjacent vehicles (front radar) | Shows vehicles ahead left and ahead right on supported clusters. Requires front radar tracks. |
+
+The three lane switches start off. Any enabled lane switch uses the connected Jetlink peer for classification. Centerline candidates and blue markings show observed paint. Opposing traffic and bus-lane access cannot be determined from this display. Stock display support varies by vehicle.
+
 ### Per-setting detailed guides
 
 Select the body of a setting, outside its value control, to open its detail screen. The information box below the existing setting box always shows **Description**, **Popular**, and **History** tabs, with **Description** selected by default. A tab remains available and shows an empty state when it has no data.

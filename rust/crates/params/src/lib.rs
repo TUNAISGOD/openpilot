@@ -59,6 +59,24 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
+/// Display-only CCNC options that need the Jetlink lane observer.
+pub const CCNC_LANE_DISPLAY_KEYS: [&str; 3] = [
+    "CcncLaneMarkingDisplay",
+    "CcncCenterlineDisplay",
+    "CcncBlueLaneDisplay",
+];
+
+/// Blocks automatic lane changes (ATC/NOO) across confirmed yellow or blue lane markings.
+pub const CCNC_AUTO_LANE_CHANGE_BLOCK_KEY: &str = "CcncAutoLaneChangeBlock";
+
+/// All CCNC options that require the Jetlink lane observer daemon (`ccnc_lane_type`).
+pub const CCNC_LANE_OBSERVER_KEYS: [&str; 4] = [
+    "CcncLaneMarkingDisplay",
+    "CcncCenterlineDisplay",
+    "CcncBlueLaneDisplay",
+    CCNC_AUTO_LANE_CHANGE_BLOCK_KEY,
+];
+
 #[derive(Clone)]
 pub struct Params {
     root: PathBuf,

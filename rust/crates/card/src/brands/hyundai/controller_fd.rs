@@ -206,6 +206,11 @@ pub fn messages(
             interlock: cs.get_brake_hold_active() || cs.get_parking_brake(),
             button_name: config.button_message(),
             lane_changing: blink_hold,
+            lane_markings: if cs.get_gear_shifter()? == car_state::GearShifter::Drive {
+                model.lane_markings
+            } else {
+                [None; 2]
+            },
             scc_main_ready: cs.get_can_valid()
                 && cs.get_gear_shifter()? == car_state::GearShifter::Drive
                 && !cs.get_brake_pressed(),
