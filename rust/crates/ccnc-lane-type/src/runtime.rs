@@ -463,12 +463,12 @@ pub fn run() -> crate::Result<()> {
         let sampled_at = monotonic_ns();
         if sampled_at >= next_probe {
             next_probe = sampled_at + 200_000_000;
-            let [ordinary, centerline, blue] = openpilot_params::CCNC_LANE_DISPLAY_KEYS
+            let [ordinary, centerline] = openpilot_params::CCNC_LANE_DISPLAY_KEYS
                 .map(|key| params.get_bool(key).unwrap_or(false));
             display = openpilot_carrot_state::lane_marking::DisplayOptions {
                 ordinary,
                 centerline,
-                blue,
+                blue: false,
             };
             auto_lc_block = params
                 .get_bool(openpilot_params::CCNC_AUTO_LANE_CHANGE_BLOCK_KEY)

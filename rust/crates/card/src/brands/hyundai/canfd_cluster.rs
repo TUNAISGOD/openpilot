@@ -57,6 +57,9 @@ pub struct ClusterInput<'a> {
     /// CcncFrontRadarSide and the radar side leads it draws.
     pub front_radar_side: super::side_radar::Mode,
     pub side_leads: [Option<super::side_radar::SideLead>; 2],
+    /// CcncHda1MapDisplay 5-slot surrounding map from ccnc_mapd.
+    pub hda1_map_display: bool,
+    pub ccnc_map: Option<ccnc_map::cmap::MapOut>,
     /// CcncClusterDisplay extras and the CanfdDebug probe.
     pub extras: &'a super::cluster_extras::ExtrasInput,
 }
@@ -71,6 +74,16 @@ fn apply_lane_markings(data: &mut Values, input: &ClusterInput<'_>) {
         let Some(marking) = input.lane_markings[side] else {
             continue;
         };
+        if marking.paint == Paint::Yellow {
+            let lca_icon = if side == 0 {
+                "LCA_LEFT_ICON"
+            } else {
+                "LCA_RIGHT_ICON"
+            };
+            if data.get(lca_icon) == Some(&2.) {
+                data.insert(lca_icon.into(), 4.);
+            }
+        }
         let Some(base) = data.get(field).copied() else {
             continue;
         };
@@ -260,9 +273,30 @@ pub fn messages(
                 data.insert("FF_DETECT".into(), front + 2.);
             }
             cluster_fields::front_lead(&mut data, (i.leads, i.path, i.hud.enabled, i.hud_lateral))?;
-            state
-                .side_radar
-                .apply(&mut data, i.front_radar_side, i.side_leads, i.speed)?;
+            let left_yellow = i.lane_markings[0].is_some_and(|marking| {
+                marking.paint == openpilot_carrot_state::lane_marking::Paint::Yellow
+            });
+            if i.hda1_map_display {
+                if let Some(map) = &i.ccnc_map {
+                    super::ccnc_map_cluster::apply(&mut data, map, i.hud.enabled, left_yellow)?;
+                } else {
+                    let mut side_leads = i.side_leads;
+                    if left_yellow {
+                        side_leads[0] = None;
+                    }
+                    state
+                        .side_radar
+                        .apply(&mut data, i.front_radar_side, side_leads, i.speed)?;
+                }
+            } else {
+                let mut side_leads = i.side_leads;
+                if left_yellow {
+                    side_leads[0] = None;
+                }
+                state
+                    .side_radar
+                    .apply(&mut data, i.front_radar_side, side_leads, i.speed)?;
+            }
             super::cluster_extras::ccnc162(&mut data, i.extras)?;
             if (i.lane_warnings[0] && !i.hud.blinker[0])
                 || (i.lane_warnings[1] && !i.hud.blinker[1])
@@ -276,7 +310,11 @@ pub fn messages(
             let mut message = writer.frame("CCNC_0x162", i.bus.ecan, &data, counter)?;
             // CcncClusterDisplay: HDP icon while cruise or steering is engaged;
             // bit 188 has no DBC name, so checked clusters only.
-            if i.hud.ccnc.display && i.hud.ccnc.non_dbc_car && (i.hud.enabled || i.hud.active) {
+            if i.hud.ccnc.display
+                && i.hud.ccnc.hdp_icon
+                && i.hud.ccnc.non_dbc_car
+                && (i.hud.enabled || i.hud.active)
+            {
                 super::ccnc_display::set_raw_bits(
                     &mut message,
                     &[super::ccnc_display::HDP_ICON_BIT],

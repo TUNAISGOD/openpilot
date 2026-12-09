@@ -64,6 +64,8 @@ pub struct Topic {
     #[serde(skip)]
     message: message::Reader<OwnedSegments>,
     #[serde(skip)]
+    raw: Vec<u8>,
+    #[serde(skip)]
     ignore_alive: bool,
     #[serde(skip)]
     ignore_frequency: bool,
@@ -86,6 +88,10 @@ impl Topic {
 
     pub fn event(&self) -> Result<event::Reader<'_>, Error> {
         Ok(self.message.get_root()?)
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.raw
     }
 
     pub fn data(&self) -> Result<dynamic_value::Reader<'_>, Error> {
@@ -181,6 +187,7 @@ impl State {
                 )?,
                 polled: is_polled,
                 message: default_message(service.name)?,
+                raw: Vec::new(),
                 ignore_alive: options.ignore_alive.iter().any(|name| name == service.name),
                 ignore_frequency: options
                     .ignore_frequency
@@ -268,14 +275,14 @@ impl State {
     ) -> Result<(), Error> {
         let messages: Vec<_> = messages
             .iter()
-            .map(|bytes| read_message(bytes))
+            .map(|bytes| read_message(bytes).map(|message| (message, bytes.as_slice())))
             .collect::<Result<_, _>>()?;
         let now = clock();
         self.frame = self.frame.saturating_add(1);
         for topic in &mut self.topics {
             topic.updated = false;
         }
-        for message in messages {
+        for (message, raw_bytes) in messages {
             let event: event::Reader<'_> = message.get_root()?;
             let dynamic_value::Reader::Struct(dynamic) = event.into() else {
                 return Err(Error::Configuration("Event schema must be a struct"));
@@ -297,6 +304,11 @@ impl State {
             topic.log_mono_time = event.get_log_mono_time();
             topic.valid = event.get_valid();
             topic.message = message;
+            topic.raw = if matches!(name, "customReserved3" | "customReserved4") {
+                raw_bytes.to_vec()
+            } else {
+                Vec::new()
+            };
         }
         for topic in &mut self.topics {
             if topic.service.frequency > 1e-5 {

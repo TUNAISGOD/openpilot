@@ -436,6 +436,30 @@
       ]
     },
     {
+      "id": "CCNC",
+      "ko": "CCNC 설정",
+      "en": "CCNC",
+      "zh": "CCNC 设置",
+      "groups": [
+        {
+          "id": "CCNC_ALL",
+          "ko": "CCNC 계기판·차선·주변차량",
+          "en": "CCNC Cluster, Lanes & Vehicles",
+          "zh": "CCNC 仪表·车道·周边车辆",
+          "params": [
+            "CcncClusterDisplay",
+            "CcncHdpIcon",
+            "CcncTrafficBackground",
+            "CcncLaneMarkingDisplay",
+            "CcncCenterlineDisplay",
+            "CcncAutoLaneChangeBlock",
+            "CcncFrontRadarSide",
+            "CcncHda1MapDisplay"
+          ]
+        }
+      ]
+    },
+    {
       "id": "VEHICLE",
       "ko": "차량·하드웨어",
       "en": "Vehicle & Hardware",
@@ -512,9 +536,7 @@
             "CanfdBvmView",
             "CanfdBvmAltTime",
             "CanfdBvmReverse",
-            "HDPuse",
-            "CcncClusterDisplay",
-            "CcncTrafficBackground"
+            "HDPuse"
           ]
         },
         {
@@ -731,27 +753,6 @@
           "zh": "软件",
           "params": [
             "SoftwareMenu"
-          ]
-        }
-      ]
-    },
-    {
-      "id": "EXPERIMENTS",
-      "ko": "실험 메뉴",
-      "en": "Experiments",
-      "zh": "实验菜单",
-      "groups": [
-        {
-          "id": "EXPERIMENTS_CCNC",
-          "ko": "CCNC 차선·주변 차량",
-          "en": "CCNC Lanes & Vehicles",
-          "zh": "CCNC 车道线与周边车辆",
-          "params": [
-            "CcncLaneMarkingDisplay",
-            "CcncCenterlineDisplay",
-            "CcncBlueLaneDisplay",
-            "CcncAutoLaneChangeBlock",
-            "CcncFrontRadarSide"
           ]
         }
       ]
@@ -2516,6 +2517,23 @@
       "control": "toggle"
     },
     {
+      "group": "시작",
+      "name": "CcncHdpIcon",
+      "title": "CCNC 계기판 HDP 파란 핸들 아이콘",
+      "descr": "0: 끔, 1: 켬(기본). 「CCNC 계기판 순정형 표시」가 켜져 있을 때 크루즈 또는 조향 작동 중 계기판에 표시되는 하늘색/파란색 HDP 핸들(양손) 아이콘(CCNC_0x162 bit 188)을 켜거나 끕니다. 지원 차종: 아이오닉5 PE, 그랜저 GN7, EV4, 투싼 4세대(ccNC). 흰색 점선 등 다른 CCNC 표시는 그대로 유지하면서 HDP 아이콘만 끌 수 있습니다. 약 1초 안에 반영됩니다.",
+      "egroup": "START",
+      "etitle": "CCNC cluster HDP blue wheel icon",
+      "edescr": "0: Off, 1: On (default). Turns the cyan/blue HDP hands-on steering wheel icon (CCNC_0x162 bit 188) on or off while cruise or steering is active under CCNC cluster stock-style display. Supported clusters: IONIQ 5 PE, Azera/Grandeur GN7, EV4, Tucson 4th Gen (ccNC). Disabling this keeps dashed white lanes and other CCNC cluster features active. Applies within about 1 s.",
+      "cgroup": "启动设置",
+      "ctitle": "CCNC 仪表 HDP 蓝色方向盘图标",
+      "cdescr": "0: 关闭, 1: 开启(默认)。开启「CCNC 仪表原厂式显示」时，控制巡航或转向工作期间仪表盘上显示的蓝色 HDP 方向盘(双手)图标(CCNC_0x162 bit 188)。支持车型: IONIQ 5 PE、Grandeur GN7、EV4、途胜 4代(ccNC)。关闭后仅隐藏该图标，虚线车道等其余 CCNC 显示保持不变。约1秒内生效。",
+      "min": 0,
+      "max": 1,
+      "default": 1,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
       "group": "실험 메뉴",
       "name": "CcncLaneMarkingDisplay",
       "title": "차선 색상·점선/실선",
@@ -2552,14 +2570,14 @@
     {
       "group": "실험 메뉴",
       "name": "CcncBlueLaneDisplay",
-      "title": "버스전용차로 파란 선",
-      "descr": "파란 도색 후보를 콤마 화면의 주행 화면에 표시합니다. Jetlink가 필요합니다. 차선정보 옵션이 있는 화면에서는 이 옵션도 켭니다. 버스전용차로 통행 가능 여부나 운영 시간은 판정하지 않습니다.",
+      "title": "버스전용차로 파란 선 (비활성화됨)",
+      "descr": "오인식 방지를 위해 버스전용차로 파란 선 인식 기능은 현재 비활성화되어 있습니다. 일반 흰색·노란선 인식 및 안전 기능은 그대로 유지됩니다.",
       "egroup": "Experiments",
-      "etitle": "Blue bus-lane markings",
-      "edescr": "Shows candidate blue road paint on the comma driving screen. Requires Jetlink. Enable Show Lane Info on screens with that option. It does not determine bus-lane access or operating hours.",
+      "etitle": "Blue bus-lane markings (disabled)",
+      "edescr": "Blue bus-lane recognition is currently disabled to avoid false positives. Standard white/yellow lane recognition and safety features remain active.",
       "cgroup": "实验菜单",
-      "ctitle": "公交专用道蓝色标线",
-      "cdescr": "在 comma 驾驶画面显示蓝色道路标线候选。需要 Jetlink。如驾驶画面提供车道信息选项，则需开启。无法判定公交专用道通行资格或运营时间。",
+      "ctitle": "公交专用道蓝色标线（已禁用）",
+      "cdescr": "为避免误识别，公交专用道蓝色标线识别当前已禁用。普通白线/黄线识别与安全功能保持启用。",
       "min": 0,
       "max": 1,
       "default": 0,
@@ -2569,14 +2587,31 @@
     {
       "group": "실험 메뉴",
       "name": "CcncAutoLaneChangeBlock",
-      "title": "자동 차선변경 노란·파란선 차단",
-      "descr": "Jetlink가 노란선 또는 파란선으로 분류한 방향으로는 자동 차선변경(ATC/NOO)을 시작하지 않습니다. 조향·가감속 제어와 운전자 수동 깜빡이 차선변경, 교차로 회전에는 영향을 주지 않습니다. Jetlink 연결이 필요합니다.",
-      "egroup": "Experiments",
-      "etitle": "Block auto lane change on yellow/blue",
-      "edescr": "Prevents automatic (ATC/NOO) lane changes toward boundaries classified as yellow or blue by Jetlink. Does not affect steering, longitudinal control, driver-initiated blinker lane changes, or intersection turns. Requires Jetlink.",
-      "cgroup": "实验菜单",
-      "ctitle": "黄线/蓝线阻止自动变道",
-      "cdescr": "当 Jetlink 将目标侧标线识别为黄线或蓝线时，阻止自动变道（ATC/NOO）。不影响转向、加减速控制、驾驶员手动打灯变道或路口转弯。需要 Jetlink。",
+      "title": "주황(노란선·사각지대) 차선변경 차단",
+      "descr": "HUD·클러스터가 주황색(노란선 또는 사각지대)으로 표시되는 방향에서는 자동 차선변경과 수동 깜빡이 시에도 자동 조향 차선변경을 차단합니다. 흰색 실선 차선변경, 운전자 직접 핸들 조작, 교차로 회전은 유지됩니다.",
+      "egroup": "CCNC",
+      "etitle": "Block lane change on orange/yellow zone",
+      "edescr": "Prevents automatic lane-change steering (both ATC/NOO and driver blinker) toward boundaries shown in orange (yellow line or blindspot). White solid lane changes, physical driver steering override, and intersection turns remain allowed.",
+      "cgroup": "CCNC 设置",
+      "ctitle": "橙色禁区（黄线/盲区）阻止自动变道",
+      "cdescr": "当目标侧在 HUD/仪表盘显示为橙色（黄线或盲区）时，即使开启转向灯也阻止自动转向变道。白色实线变道、驾驶员手动转向接管与路口转弯保持允许。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "CCNC 설정",
+      "name": "CcncHda1MapDisplay",
+      "title": "주변 차량 5슬롯·차종 표시 (HDA1+젯링크)",
+      "descr": "0: 끔(기본), 1: 켬. CCNC 계기판의 전방·좌전·우전·좌후·우후(FF/LF/RF/LR/RR) 5개 슬롯 전체에 주변 차량을 표시하고, 옆 차량이 뒤로 빠질 때와 사각지대(BSD)까지 연속 추적하며 가드레일·벽면 고스트와 맞은편 차량을 차단합니다. Jetlink(젯슨 또는 Jetlink 앱) 연결 시 카메라 객체 인식(YOLOX)을 젯슨/앱에서 오프로드해 승용차·트럭/버스·오토바이·자전거·보행자 차종 아이콘까지 구분합니다(콤마 AI 부하 없음, 주행 지연 영향 없음). Jetlink 미연결 시에도 레이더·BSD 기반 5슬롯 표시는 단독 동작합니다.",
+      "egroup": "CCNC",
+      "etitle": "HDA1 5-slot vehicles & class icons (Jetlink)",
+      "edescr": "0: Off (default), 1: On. Populates all 5 CCNC cluster vehicle slots (FF/LF/RF/LR/RR) with multi-track radar fusion, front-to-rear/BSD continuity, barrier ghost suppression, and oncoming vehicle rejection. When connected to Jetlink (Jetson or Jetlink App), offloads YOLOX object detection to distinguish car, truck/bus, motorcycle, bicycle, and pedestrian icons with zero comma AI load and no driving latency impact. Falls back to radar+BSD 5-slot mode without Jetlink.",
+      "cgroup": "CCNC 设置",
+      "ctitle": "周边车辆5槽位与车型图标（HDA1+Jetlink）",
+      "cdescr": "0: 关闭(默认), 1: 开启。在 CCNC 仪表的 FF/LF/RF/LR/RR 全部 5 个槽位显示周边车辆，支持侧方到后方及盲区(BSD)连续追踪、护栏/墙体虚影过滤与对向来车屏蔽。连接 Jetlink（Jetson 或 Jetlink App）时，由远端运行 YOLOX 区分轿车、卡车/公交、摩托车、自行车和行人图标（零 comma AI 负载，不影响驾驶延迟）；未连接时自动以雷达+BSD 5槽位模式运行。",
       "min": 0,
       "max": 1,
       "default": 0,

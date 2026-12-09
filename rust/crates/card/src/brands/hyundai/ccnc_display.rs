@@ -102,6 +102,7 @@ fn lane_highlight(lat_hud: u8) -> Option<f64> {
 #[derive(Clone, Debug, Default)]
 pub struct CcncInput {
     pub display: bool,
+    pub hdp_icon: bool,
     pub traffic_background: bool,
     pub traffic_state: i16,
     pub desired_distance: f64,

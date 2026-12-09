@@ -60,20 +60,21 @@ pub enum Error {
 }
 
 /// Display-only CCNC options that need the Jetlink lane observer.
-pub const CCNC_LANE_DISPLAY_KEYS: [&str; 3] = [
+pub const CCNC_LANE_DISPLAY_KEYS: [&str; 2] = [
     "CcncLaneMarkingDisplay",
     "CcncCenterlineDisplay",
-    "CcncBlueLaneDisplay",
 ];
 
-/// Blocks automatic lane changes (ATC/NOO) across confirmed yellow or blue lane markings.
+/// Blocks automatic & blinker-assisted lane changes across confirmed yellow markings / BSD.
 pub const CCNC_AUTO_LANE_CHANGE_BLOCK_KEY: &str = "CcncAutoLaneChangeBlock";
 
+/// Enables HDA1 5-slot surrounding vehicle map (`ccnc_mapd`) and Jetlink vision offload (`ccnc_visiond`).
+pub const CCNC_HDA1_MAP_DISPLAY_KEY: &str = "CcncHda1MapDisplay";
+
 /// All CCNC options that require the Jetlink lane observer daemon (`ccnc_lane_type`).
-pub const CCNC_LANE_OBSERVER_KEYS: [&str; 4] = [
+pub const CCNC_LANE_OBSERVER_KEYS: [&str; 3] = [
     "CcncLaneMarkingDisplay",
     "CcncCenterlineDisplay",
-    "CcncBlueLaneDisplay",
     CCNC_AUTO_LANE_CHANGE_BLOCK_KEY,
 ];
 

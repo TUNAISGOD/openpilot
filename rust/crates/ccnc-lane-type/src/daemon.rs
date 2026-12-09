@@ -406,7 +406,9 @@ impl Daemon {
                 v_ego,
                 lead_d_rel: lead_d_rel(self.latest.radar.as_ref(), stamp),
             };
-            self.recogniser.allow_blue = display.blue || auto_lc_block;
+            // Blue bus-lane recognition is disabled; ordinary white/yellow
+            // lane recognition and safety gating stay active.
+            self.recogniser.allow_blue = false;
             let raw = self.recogniser.process(image, &frame)?;
             Ok::<_, crate::Error>((frame, raw))
         })();
@@ -460,7 +462,7 @@ impl Daemon {
             for (side, name) in ["left", "right"].iter().enumerate() {
                 let color_head = confirmed[side]
                     .color
-                    .filter(|h| matches!(h.value, "yellow" | "blue"));
+                    .filter(|h| h.value == "yellow");
                 obj.insert((*name).to_string(), json!(color_head.map(|h| h.value)));
                 obj.insert(
                     format!("{name}AgeNs"),

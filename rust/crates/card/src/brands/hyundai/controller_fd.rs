@@ -164,11 +164,14 @@ pub fn messages(
             c.ccnc_keys = (
                 super::parameters::setting_int(&state.settings, "CcncClusterDisplay")? > 0,
                 super::parameters::setting_int(&state.settings, "CcncTrafficBackground")? > 0,
+                super::parameters::setting_int(&state.settings, "CcncHdpIcon")? > 0,
             );
             c.front_radar_side = u8::try_from(
                 super::parameters::setting_int(&state.settings, "CcncFrontRadarSide")?.clamp(0, 2),
             )
             .map_err(|_| Error::Numeric)?;
+            c.hda1_map_display =
+                super::parameters::setting_int(&state.settings, "CcncHda1MapDisplay")? > 0;
         }
         let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
         let blink_hold = if c.frame.is_multiple_of(5) && captures.get("adrv_0x1ea").is_some() {
@@ -225,6 +228,8 @@ pub fn messages(
             metric: state.metric,
             front_radar_side: c.front_radar_side,
             side_leads: model.sides,
+            hda1_map_display: c.hda1_map_display,
+            ccnc_map: model.ccnc_map,
             extras: &extras,
         };
         let source = ClusterMessages {

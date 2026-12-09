@@ -205,7 +205,6 @@ pub fn ccnc_alc_block(
         }
         match alc[side].as_str() {
             Some("yellow") => RemoteLaneBlock::Yellow,
-            Some("blue") => RemoteLaneBlock::Blue,
             _ => RemoteLaneBlock::None,
         }
     }))

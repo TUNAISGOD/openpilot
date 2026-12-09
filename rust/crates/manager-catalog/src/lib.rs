@@ -103,6 +103,7 @@ pub enum Predicate {
     SignalObserver,
     ShareData,
     CcncLaneDisplay,
+    CcncHda1Map,
     WebRtc,
     C3xLite,
     ClusterHud,
@@ -182,6 +183,11 @@ impl Predicate {
                     }
                 }
                 enabled
+            }
+            CcncHda1Map => {
+                started
+                    && !not_car
+                    && params.get_bool(openpilot_params::CCNC_HDA1_MAP_DISPLAY_KEY)?
             }
             ShareData => started && params.get_bool("ShareData")?,
             WebRtc => params.get_bool("CarrotVisionEnabled")?,

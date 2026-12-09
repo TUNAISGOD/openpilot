@@ -15,7 +15,7 @@ use openpilot_messaging::state::State;
 use openpilot_params::Params;
 
 pub type Message = Builder<HeapAllocator>;
-pub const SERVICES: [&str; 14] = [
+pub const SERVICES: [&str; 15] = [
     "pandaStates",
     "carControl",
     "onroadEvents",
@@ -26,6 +26,7 @@ pub const SERVICES: [&str; 14] = [
     "drivingModelData",
     "customReservedRawData0",
     openpilot_carrot_state::lane_marking::SERVICE,
+    ccnc_map::activation::SERVICE,
     "liveParameters",
     "livePose",
     "selfdriveState",

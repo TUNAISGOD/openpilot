@@ -32,10 +32,12 @@ pub struct Controller {
     pub blink_hold: super::blink_hold::BlinkHold,
     /// carrot `create_ccnc_messages` state (PR580: camera sync, CCNC display).
     pub cluster: super::canfd_cluster::ClusterState,
-    /// CcncClusterDisplay / CcncTrafficBackground, read every second.
-    pub ccnc_keys: (bool, bool),
+    /// CcncClusterDisplay / CcncTrafficBackground / CcncHdpIcon, read every second.
+    pub ccnc_keys: (bool, bool, bool),
     /// CcncFrontRadarSide, read every second.
     pub front_radar_side: u8,
+    /// CcncHda1MapDisplay (5-slot surrounding map + class icons), read every second.
+    pub hda1_map_display: bool,
     pub stopping: Option<CanfdStopping>,
     /// Frame of the last standstill; None until one is seen (no departure boost right after start-up).
     pub standstill_frame: Option<u32>,
@@ -69,8 +71,9 @@ impl Controller {
             lateral: LeadLateralFilter::default(),
             blink_hold: super::blink_hold::BlinkHold::default(),
             cluster: super::canfd_cluster::ClusterState::default(),
-            ccnc_keys: (false, false),
+            ccnc_keys: (false, false, true),
             front_radar_side: 0,
+            hda1_map_display: false,
             stopping: if state.config.flags & f::CANFD != 0 && state.config.longitudinal {
                 Some(CanfdStopping::default())
             } else {
@@ -183,6 +186,23 @@ impl Controller {
                 .map_or([None; 2], |event| {
                     openpilot_carrot_state::lane_marking::read(event, input.now_ns)
                 });
+            if self.hda1_map_display {
+                const MAP_MAX_AGE_NS: u64 = 500_000_000;
+                model.ccnc_map = input
+                    .subscribers
+                    .and_then(|state| state.topic(ccnc_map::activation::SERVICE).ok())
+                    .filter(|topic| {
+                        topic.seen
+                            && !topic.raw_bytes().is_empty()
+                            && input.now_ns.saturating_sub(topic.log_mono_time) <= MAP_MAX_AGE_NS
+                    })
+                    .and_then(|topic| ccnc_map::cmap::decode(topic.raw_bytes()))
+                    .filter(|map| {
+                        map.valid
+                            && input.now_ns.saturating_sub(map.radar_log_mono_time)
+                                <= MAP_MAX_AGE_NS
+                    });
+            }
         }
         model.nav = input.subscribers.and_then(|subscribers| {
             super::cluster_extras::NavLimit::read(
