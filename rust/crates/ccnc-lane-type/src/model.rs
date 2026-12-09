@@ -20,10 +20,10 @@ use crate::strip::{StripShape, DEFAULT_STRIP};
 
 pub const TYPES_V4: [&str; 5] = ["dashed", "solid", "dbl_near", "dbl_far", "unknown"];
 pub const COLORS_V4: [&str; 3] = ["white", "yellow", "blue"];
-/// Total per-frame remote inference budget matching the 20 Hz (50 ms) Jetson cadence.
-pub const FRAME_INFER_BUDGET: Duration = Duration::from_millis(50);
+/// Total per-frame remote inference budget across both sides (two 50 ms Jetlink after_reply slots + margin).
+pub const FRAME_INFER_BUDGET: Duration = Duration::from_millis(150);
 const COLD_START_TIMEOUT: Duration = Duration::from_millis(400);
-const STEADY_SLACK: Duration = Duration::from_millis(10);
+const STEADY_SLACK: Duration = Duration::from_millis(25);
 const COLD_START_SLACK: Duration = Duration::from_millis(30);
 
 #[derive(Deserialize)]

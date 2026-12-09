@@ -16,7 +16,7 @@ pub const LANECHANGE_SPEED: f64 = 24. / 3.6;
 pub const LEAD_GATE_DREL: f64 = 4.;
 pub const C2_BLINKER_PROB: f64 = 0.3;
 pub const LANECHANGE_CONFIDENCE: f64 = 0.9;
-const MIN_SIDE_BUDGET: Duration = Duration::from_millis(5);
+const MIN_SIDE_BUDGET: Duration = Duration::from_millis(15);
 
 /// The frame dict marking_daemon.main builds for Recogniser.process.
 #[derive(Clone, Debug)]
@@ -428,7 +428,7 @@ impl Recogniser {
         };
         let mut infer_side_ms = [0.; 2];
         // Run remote Jetlink inference sequentially over a single socket within
-        // the shared 50 ms frame budget so both sides never collide on Jetson's worker.
+        // the shared two-slot frame budget so both sides never collide on Jetson's worker.
         let mut decisions: Vec<(usize, (Decision, Option<Diag>))> =
             Vec::with_capacity(strips.len());
         for &side in &strips {
@@ -436,7 +436,7 @@ impl Recogniser {
                 let remaining =
                     crate::model::FRAME_INFER_BUDGET.saturating_sub(infer_start.elapsed());
                 if remaining < MIN_SIDE_BUDGET {
-                    return Err("StripNet 50 ms frame budget exhausted".into());
+                    return Err("StripNet frame budget exhausted".into());
                 }
                 remaining
             } else {

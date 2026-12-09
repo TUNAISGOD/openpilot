@@ -51,7 +51,10 @@ fn dbc_listed(text: (&str, f64)) -> bool {
 pub fn non_dbc_car(candidate: &str) -> bool {
     matches!(
         candidate,
-        "HYUNDAI_IONIQ_5_PE" | "HYUNDAI_AZERA_7TH_GEN" | "KIA_EV4"
+        "HYUNDAI_IONIQ_5_PE"
+            | "HYUNDAI_AZERA_7TH_GEN"
+            | "KIA_EV4"
+            | "HYUNDAI_TUCSON_4TH_GEN"
     )
 }
 

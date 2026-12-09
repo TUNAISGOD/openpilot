@@ -414,7 +414,6 @@ impl Daemon {
             Ok(v) => v,
             Err(e) => {
                 count(&mut self.counters, "errors");
-                self.policy.reset();
                 return Step::Error(e.to_string());
             }
         };
