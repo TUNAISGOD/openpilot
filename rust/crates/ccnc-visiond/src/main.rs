@@ -93,7 +93,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let specs = INPUTS.map(|endpoint| Subscription {
         endpoint,
         capacity: capacity(endpoint),
-        polled: false,
+        polled: endpoint == "carState",
     });
     let mut input = MultiSubscriber::queued_for_runtime(&specs)?;
     let mut output = Publisher::for_runtime(SERVICE, capacity(SERVICE))?;
@@ -116,8 +116,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_err_log = Instant::now() - Duration::from_secs(10);
 
     while !stopped.load(Ordering::Relaxed) {
-        // Drain calibration and carState updates without blocking.
-        for index in 0..INPUTS.len() {
+        // Drain calibration and carState updates cleanly via poll_ready.
+        for index in input.poll_ready(Duration::from_millis(10))? {
             for _ in 0..32 {
                 let Some(bytes) = input.receive_one(index)? else {
                     break;

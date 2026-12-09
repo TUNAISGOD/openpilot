@@ -451,9 +451,20 @@ impl Pipeline {
                     self.reset();
                 }
                 self.last_tracks = Some(stamp);
-                let map = if let Some(points) =
+                let map = if let Some(mut points) =
                     event.valid.then(|| live_tracks::parse(bytes)).flatten()
                 {
+                    // Carrot's radarcan leaves RadarPoint.trackState=0 when unavailable
+                    // (car.capnp). Synthesize track_state=2 for measured points in that case
+                    // so the HDA1 tracker admits front-radar vehicles while still relying on
+                    // its velocity gate (v_ground > 1.8 m/s) to reject stationary clutter.
+                    if !points.is_empty() && points.iter().all(|p| p.track_state == 0) {
+                        for p in &mut points {
+                            if p.measured {
+                                p.track_state = 2;
+                            }
+                        }
+                    }
                     self.tracks_valid = true;
                     self.update_radar(stamp, &points)
                 } else {
