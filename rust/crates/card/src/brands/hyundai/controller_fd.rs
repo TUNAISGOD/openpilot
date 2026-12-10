@@ -4,7 +4,7 @@ use super::{
     canfd_cluster::{self, ClusterInput, ClusterMessages},
     canfd_maintenance,
     canfd_steering::{self, SteeringInput, SteeringMessages},
-    cluster_extras,
+    ccnc_map_cluster, cluster_extras,
     controller::Controller,
     controller_control::Command,
     controller_hud,
@@ -22,6 +22,7 @@ pub fn messages(
     c: &mut Controller,
     input: (car_control::Reader<'_>, &State),
     context: (&Command, &Model, &BTreeMap<&str, Values>),
+    display: &crate::core::ApplyInput<'_>,
 ) -> Result<Vec<Frame>, Error> {
     let (cc, state) = input;
     let (command, model, captures) = context;
@@ -195,6 +196,12 @@ pub fn messages(
         } else {
             0
         };
+        let gear = cs.get_gear_shifter()?;
+        let ccnc_map = (c.hda1_map_display
+            && camera
+            && c.frame.is_multiple_of(5)
+            && captures.contains_key("ccnc_0x162"))
+        .then(|| ccnc_map_cluster::Input::from_card(display, cs, gear, model.leads.first()));
         let cluster = ClusterInput {
             bus: config.bus,
             flags: config.flags,
@@ -209,13 +216,13 @@ pub fn messages(
             interlock: cs.get_brake_hold_active() || cs.get_parking_brake(),
             button_name: config.button_message(),
             lane_changing: blink_hold,
-            lane_markings: if cs.get_gear_shifter()? == car_state::GearShifter::Drive {
+            lane_markings: if gear == car_state::GearShifter::Drive {
                 model.lane_markings
             } else {
                 [None; 2]
             },
             scc_main_ready: cs.get_can_valid()
-                && cs.get_gear_shifter()? == car_state::GearShifter::Drive
+                && gear == car_state::GearShifter::Drive
                 && !cs.get_brake_pressed(),
             corner_radar: c.settings.corner,
             debug: c.settings.debug,
@@ -228,8 +235,7 @@ pub fn messages(
             metric: state.metric,
             front_radar_side: c.front_radar_side,
             side_leads: model.sides,
-            hda1_map_display: c.hda1_map_display,
-            ccnc_map: model.ccnc_map,
+            ccnc_map,
             extras: &extras,
         };
         let source = ClusterMessages {

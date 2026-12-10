@@ -36,7 +36,7 @@ pub struct Controller {
     pub ccnc_keys: (bool, bool, bool),
     /// CcncFrontRadarSide, read every second.
     pub front_radar_side: u8,
-    /// CcncHda1MapDisplay (5-slot surrounding map + class icons), read every second.
+    /// CcncHda1MapDisplay (local 5-slot surrounding map), read every second.
     pub hda1_map_display: bool,
     pub stopping: Option<CanfdStopping>,
     /// Frame of the last standstill; None until one is seen (no departure boost right after start-up).
@@ -186,23 +186,6 @@ impl Controller {
                 .map_or([None; 2], |event| {
                     openpilot_carrot_state::lane_marking::read(event, input.now_ns)
                 });
-            if self.hda1_map_display {
-                const MAP_MAX_AGE_NS: u64 = 500_000_000;
-                model.ccnc_map = input
-                    .subscribers
-                    .and_then(|state| state.topic(ccnc_map::activation::SERVICE).ok())
-                    .filter(|topic| {
-                        topic.seen
-                            && !topic.raw_bytes().is_empty()
-                            && input.now_ns.saturating_sub(topic.log_mono_time) <= MAP_MAX_AGE_NS
-                    })
-                    .and_then(|topic| ccnc_map::cmap::decode(topic.raw_bytes()))
-                    .filter(|map| {
-                        map.valid
-                            && input.now_ns.saturating_sub(map.radar_log_mono_time)
-                                <= MAP_MAX_AGE_NS
-                    });
-            }
         }
         model.nav = input.subscribers.and_then(|subscribers| {
             super::cluster_extras::NavLimit::read(
@@ -268,6 +251,7 @@ impl Controller {
                 self,
                 (cc, state),
                 (&command, &model, &captures),
+                &input,
             )?);
         } else {
             can.extend(super::controller_legacy::messages(

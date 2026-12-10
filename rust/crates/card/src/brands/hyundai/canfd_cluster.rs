@@ -1,7 +1,7 @@
 use super::{
     bus::CanBus,
     camera_sync::{CameraSync, SyncInput},
-    cluster_fields,
+    ccnc_map_cluster, cluster_fields,
     cluster_hud::{self, HudInput},
     flags as f,
     lead::Lead,
@@ -28,6 +28,7 @@ pub struct ClusterState {
     pub sync: CameraSync,
     pub display: super::ccnc_display::CcncDisplay,
     pub side_radar: super::side_radar::SideRadar,
+    local_map: Option<Box<ccnc_map_cluster::MapLink>>,
     pub extras: super::cluster_extras::Extras,
 }
 
@@ -57,9 +58,8 @@ pub struct ClusterInput<'a> {
     /// CcncFrontRadarSide and the radar side leads it draws.
     pub front_radar_side: super::side_radar::Mode,
     pub side_leads: [Option<super::side_radar::SideLead>; 2],
-    /// CcncHda1MapDisplay 5-slot surrounding map from ccnc_mapd.
-    pub hda1_map_display: bool,
-    pub ccnc_map: Option<ccnc_map::cmap::MapOut>,
+    /// Local display inputs, sampled on the CCNC_0x162 send tick.
+    pub ccnc_map: Option<ccnc_map_cluster::Input<'a>>,
     /// CcncClusterDisplay extras and the CanfdDebug probe.
     pub extras: &'a super::cluster_extras::ExtrasInput,
 }
@@ -276,18 +276,17 @@ pub fn messages(
             let left_yellow = i.lane_markings[0].is_some_and(|marking| {
                 marking.paint == openpilot_carrot_state::lane_marking::Paint::Yellow
             });
-            if i.hda1_map_display {
-                if let Some(map) = &i.ccnc_map {
-                    super::ccnc_map_cluster::apply(&mut data, map, i.hud.enabled, left_yellow)?;
-                } else {
-                    let mut side_leads = i.side_leads;
-                    if left_yellow {
-                        side_leads[0] = None;
-                    }
-                    state
-                        .side_radar
-                        .apply(&mut data, i.front_radar_side, side_leads, i.speed)?;
-                }
+            let local_ready = if let Some(input) = i.ccnc_map {
+                state
+                    .local_map
+                    .get_or_insert_with(Default::default)
+                    .draw(&mut data, input)
+            } else {
+                state.local_map = None;
+                false
+            };
+            if local_ready {
+                state.side_radar = Default::default();
             } else {
                 let mut side_leads = i.side_leads;
                 if left_yellow {
@@ -298,6 +297,7 @@ pub fn messages(
                     .apply(&mut data, i.front_radar_side, side_leads, i.speed)?;
             }
             super::cluster_extras::ccnc162(&mut data, i.extras)?;
+            ccnc_map_cluster::finalize_slots(&mut data, left_yellow);
             if (i.lane_warnings[0] && !i.hud.blinker[0])
                 || (i.lane_warnings[1] && !i.hud.blinker[1])
             {

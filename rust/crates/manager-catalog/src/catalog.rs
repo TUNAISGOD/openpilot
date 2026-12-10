@@ -87,8 +87,6 @@ impl Descriptor {
 fn availability(name: &str) -> RustAvailability {
     let (package, binary) = match name {
         "ccnc_lane_type" => ("openpilot-ccnc-lane-type", "openpilot-ccnc-lane-type"),
-        "ccnc_mapd" => ("openpilot-ccnc-mapd", "openpilot-ccnc-mapd"),
-        "ccnc_visiond" => ("openpilot-ccnc-visiond", "openpilot-ccnc-visiond"),
         "xiaoge_data" => ("openpilot-xiaoge", "openpilot-xiaoge"),
         "carrot_cluster" => ("openpilot-cluster", "openpilot-cluster-autorun"),
         "_pandad" => ("openpilot-pandad", "openpilot-pandad"),
@@ -712,26 +710,6 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
                 argv: &["openpilot-ccnc-lane-type"],
             },
             CcncLaneDisplay,
-            true,
-            false,
-        ),
-        Descriptor::new(
-            "ccnc_mapd",
-            SourceProcess::Native {
-                cwd: ".",
-                argv: &["openpilot-ccnc-mapd"],
-            },
-            CcncHda1Map,
-            true,
-            false,
-        ),
-        Descriptor::new(
-            "ccnc_visiond",
-            SourceProcess::Native {
-                cwd: ".",
-                argv: &["openpilot-ccnc-visiond"],
-            },
-            CcncHda1Map,
             true,
             false,
         ),

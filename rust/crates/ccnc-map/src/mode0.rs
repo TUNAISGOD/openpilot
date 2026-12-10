@@ -22,7 +22,7 @@ use correction::PositionCorrection;
 pub use position::{Motion, PositionMode};
 
 const RADAR: Consts = Consts::mode0();
-const TRACKS_FRESH_NS: u64 = 150_000_000;
+pub const TRACKS_FRESH_NS: u64 = 150_000_000;
 
 pub struct Model {
     pub stamp: u64,
@@ -38,6 +38,7 @@ pub struct Model {
     pub leads: Vec<(f64, f64, Option<f64>, f64)>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Input<'a> {
     pub now: u64,
     pub car: CarState,
@@ -108,6 +109,21 @@ fn finite_front(p: &RawPoint) -> bool {
             .all(|v| v.is_finite())
 }
 
+fn radar_moving(point: &RawPoint, ego_speed: f64) -> bool {
+    if point.motion_state != 0 {
+        return point.motion_state == 2;
+    }
+    // Older RadarPoint publishers omit motionState. Compensate ego motion
+    // along the radar ray so a stationary roadside return stays stationary.
+    let x = f64::from(point.d_rel);
+    let y = f64::from(point.y_rel);
+    let relative_speed = f64::from(point.v_rel);
+    point.measured
+        && x > 0.
+        && relative_speed + ego_speed > 1.8
+        && relative_speed + ego_speed * x / x.hypot(y).max(0.5) > 1.8
+}
+
 impl LocalDisplay {
     fn reset_map(&mut self) {
         self.map = MapState::new();
@@ -130,7 +146,11 @@ impl LocalDisplay {
         model: Option<&Model>,
     ) -> Result<bool> {
         let car = input.car;
-        let yaw = model.map_or(f64::NAN, |model| model.yaw);
+        let yaw = input
+            .motion
+            .yaw
+            .filter(|yaw| yaw.is_finite() && yaw.abs() <= 1.)
+            .unwrap_or_else(|| model.map_or(f64::NAN, |model| model.yaw));
         if car.reverse
             || !car.speed.is_finite()
             || car.speed < -0.5
@@ -218,14 +238,17 @@ impl LocalDisplay {
                 .filter(|(stamp, _)| self.radar_stamp.is_none_or(|last| *stamp > last))
                 .map(|(stamp, points)| {
                     self.radar_stamp = Some(stamp);
+                    // Some RadarPoint producers leave the native state unavailable
+                    // for the entire frame. Only measured returns get the fallback.
+                    let legacy_track_states = points.iter().all(|point| point.track_state == 0);
                     measured.extend(points.iter().filter(|p| p.measured && finite_front(p)).map(
                         |p| RadarPoint {
                             track: i128::from(p.track_id),
                             x: f64::from(p.d_rel),
                             y: f64::from(p.y_rel),
                             speed: f64::from(p.v_lead),
-                            moving: p.motion_state == 2,
-                            tracked: p.track_state == 2,
+                            moving: radar_moving(p, speed),
+                            tracked: p.track_state == 2 || legacy_track_states,
                         },
                     ));
                     let stamp = seconds(stamp);
@@ -416,7 +439,7 @@ impl LocalDisplay {
                         y: f64::from(p.y_rel),
                         vrel: f64::from(p.v_rel),
                         vlead: f64::from(p.v_lead),
-                        vehicle: p.motion_state == 2,
+                        vehicle: radar_moving(p, car.speed),
                     }),
                 )
             }));
@@ -475,5 +498,36 @@ impl LocalDisplay {
             }
         }
         slots
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_radar_motion_compensates_stationary_off_axis_returns() {
+        let mut point = RawPoint {
+            track_id: 8,
+            d_rel: 4.,
+            y_rel: 3.,
+            v_rel: -8.,
+            a_rel: 0.,
+            yv_rel: 0.,
+            measured: true,
+            v_lead: 2.,
+            a_lead: 0.,
+            j_lead: 0.,
+            source: 0,
+            track_state: 0,
+            motion_state: 0,
+        };
+        assert!(!radar_moving(&point, 10.));
+        point.v_rel = -5.;
+        assert!(radar_moving(&point, 10.));
+        point.measured = false;
+        assert!(!radar_moving(&point, 10.));
+        point.motion_state = 2;
+        assert!(radar_moving(&point, 10.));
     }
 }

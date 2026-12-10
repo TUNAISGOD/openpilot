@@ -18,8 +18,6 @@ pub struct Model {
     pub blinker_hold: u8,
     /// radarState leadLeft / leadRight (CcncFrontRadarSide).
     pub sides: [Option<SideLead>; 2],
-    /// ccnc_mapd 5-slot surrounding vehicle map (CcncHda1MapDisplay).
-    pub ccnc_map: Option<ccnc_map::cmap::MapOut>,
     /// carrotMan speed limit (cluster sign, SLA arrow).
     pub nav: Option<super::cluster_extras::NavLimit>,
 }

@@ -26,7 +26,7 @@ pub const SERVICES: [&str; 15] = [
     "drivingModelData",
     "customReservedRawData0",
     openpilot_carrot_state::lane_marking::SERVICE,
-    ccnc_map::activation::SERVICE,
+    "liveTracks",
     "liveParameters",
     "livePose",
     "selfdriveState",

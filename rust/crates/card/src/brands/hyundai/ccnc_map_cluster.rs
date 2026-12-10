@@ -1,207 +1,378 @@
-//! Render `ccnc_map` 5-slot surrounding vehicles (`FF/LF/RF/LR/RR`) and vehicle
-//! class icons (`Car`, `Truck/Bus`, `Person`, `Motorcycle`) onto `CCNC_0x162`.
-//!
-//! Slots already populated by a stock corner radar are left untouched.
-//! On confirmed yellow centerlines (`left_yellow`), `LF` is suppressed so
-//! oncoming vehicles across the centerline never appear as adjacent traffic.
+//! The in-card CCNC display owns the model snapshot and rear handover state.
 
-use super::{
-    wire::{get, set, Values},
-    Error,
-};
+use super::{lead::Lead, wire::Values};
 use ccnc_map::{
-    cmap::MapOut,
-    slots::Slot,
-    vision::kind::{KIND_BUS, KIND_CAR, KIND_MOTORCYCLE, KIND_PEDESTRIAN, KIND_TRUCK},
+    input::map_events::CarState,
+    mode0::{self, LocalDisplay, PositionMode},
+    pipeline::STALE_NS,
+    radar::lanes::GeometryInput,
+    rear::{Number, Slot},
 };
-use openpilot_control_policy::math::clip;
+use openpilot_cereal::{
+    car_capnp::car_state::{self, GearShifter},
+    log_capnp::{event, model_data_v2, Desire, LaneChangeState},
+};
 
-/// Map `Slot::kind` + highlight state to the `CCNC_0x162` DBC `*_DETECT` code.
-///
-/// DBC value table for `BO_ 354 CCNC_0x162`:
-/// - `3 / 4`: GRAY / WHITE CAR
-/// - `5 / 6`: GRAY / WHITE TRUCK (also used for bus)
-/// - `7 / 8`: GRAY / WHITE PERSON
-/// - `11 / 12`: GRAY / WHITE MOTORCYCLE
-#[must_use]
-pub fn detect_code(kind: u8, white: bool) -> f64 {
-    let base = match kind {
-        KIND_TRUCK | KIND_BUS => 5.,
-        KIND_PEDESTRIAN => 7.,
-        KIND_MOTORCYCLE => 11.,
-        KIND_CAR | 0 => 3.,
-        _ => 3.,
+const SLOT_FIELDS: [[&str; 3]; 5] = [
+    ["FF_DISTANCE", "FF_LATERAL", "FF_DETECT"],
+    ["LF_DETECT_DISTANCE", "LF_DETECT_LATERAL", "LF_DETECT"],
+    ["RF_DETECT_DISTANCE", "RF_DETECT_LATERAL", "RF_DETECT"],
+    ["LR_DETECT_DISTANCE", "LR_DETECT_LATERAL", "LR_DETECT"],
+    ["RR_DETECT_DISTANCE", "RR_DETECT_LATERAL", "RR_DETECT"],
+];
+
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    pub radar: mode0::Input<'a>,
+    pub model: Option<(u64, model_data_v2::Reader<'a>)>,
+}
+
+impl<'a> Input<'a> {
+    pub(super) fn from_card(
+        display: &crate::core::ApplyInput<'a>,
+        car: car_state::Reader<'_>,
+        gear: GearShifter,
+        lead: Option<&Lead>,
+    ) -> Self {
+        let now = display.monotonic_ns;
+        let topic = |name, max_age| {
+            display.subscribers?.topic(name).ok().filter(|topic| {
+                topic.valid
+                    && topic.alive
+                    && now
+                        .checked_sub(topic.log_mono_time)
+                        .is_some_and(|age| age <= max_age)
+            })
+        };
+        let blinkers = [car.get_left_blinker(), car.get_right_blinker()];
+        let yaw = topic("livePose", STALE_NS).and_then(|topic| {
+            let event::Which::LivePose(pose) = topic.event().ok()?.which().ok()? else {
+                return None;
+            };
+            let rate = pose.ok()?.get_angular_velocity_device().ok()?;
+            rate.get_valid().then(|| -f64::from(rate.get_z()))
+        });
+        Self {
+            radar: mode0::Input {
+                now,
+                car: CarState {
+                    speed: f64::from(car.get_v_ego()),
+                    accel: f64::from(car.get_a_ego()),
+                    reverse: gear == GearShifter::Reverse,
+                    blinker: blinkers.into_iter().any(|active| active),
+                    blinkers,
+                    steering_pressed: car.get_steering_pressed(),
+                    blind: [car.get_left_blindspot(), car.get_right_blindspot()],
+                    can_valid: car.get_can_valid(),
+                    standstill: car.get_standstill(),
+                },
+                tracks: topic("liveTracks", mode0::TRACKS_FRESH_NS)
+                    .map(|topic| topic.raw_bytes())
+                    .filter(|bytes| !bytes.is_empty()),
+                motion: position_motion(yaw, lead),
+            },
+            model: topic("modelV2", STALE_NS)
+                .map(|topic| topic.log_mono_time)
+                .zip(display.model),
+        }
+    }
+}
+
+fn position_motion(yaw: Option<f64>, lead: Option<&Lead>) -> mode0::Motion {
+    mode0::Motion {
+        yaw: yaw.filter(|yaw| yaw.is_finite() && yaw.abs() <= 1.),
+        lead: lead
+            .filter(|lead| lead.status && lead.d_rel.is_finite() && lead.y_rel.is_finite())
+            .map(|lead| (lead.d_rel, lead.y_rel)),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MapLink {
+    local: LocalDisplay,
+    model: Option<mode0::Model>,
+}
+
+impl MapLink {
+    /// Draw the local 5-slot map. The caller can fall back to side leads
+    /// during radar or model startup while the rear BSD overlay remains usable.
+    pub(super) fn draw(&mut self, data: &mut Values, input: Input<'_>) -> bool {
+        update_model(&mut self.model, input.radar.now, input.model);
+        let ready = input.radar.tracks.is_some()
+            && self.model.is_some()
+            && input.radar.car.can_valid
+            && !input.radar.car.reverse;
+        let slots = draw_local(&mut self.local, input.radar, self.model.as_ref(), data);
+        apply_local(data, slots);
+        ready
+    }
+}
+
+fn draw_local(
+    renderer: &mut LocalDisplay,
+    input: mode0::Input<'_>,
+    model: Option<&mode0::Model>,
+    stock: &Values,
+) -> [Slot; 5] {
+    renderer.draw(
+        input,
+        PositionMode::Precise,
+        model,
+        lane_positions(model),
+        SLOT_FIELDS.map(|[distance, lateral, detect]| {
+            let field = |name| stock.get(name).copied().map(Number::Float);
+            Slot {
+                distance: field(distance),
+                lateral: field(lateral),
+                detect: field(detect),
+            }
+        }),
+    )
+}
+
+/// CCNC rear icons use the distances from ego to the two inside lane lines.
+/// Use the model's near-field distances when plausible, with a neutral 3 m lane as fallback.
+fn lane_positions(model: Option<&mode0::Model>) -> [f64; 2] {
+    [1, 2].map(|index| {
+        model
+            .filter(|model| model.geometry.probs.get(index).is_some_and(|p| *p >= 0.3))
+            .and_then(|model| model.geometry.lines.get(index))
+            .and_then(|(_, y)| y.first())
+            .map(|y| if index == 1 { -*y } else { *y })
+            .filter(|y| y.is_finite() && (0. ..=4.5).contains(y))
+            .unwrap_or(1.5)
+    })
+}
+
+pub(super) fn update_model(
+    current: &mut Option<mode0::Model>,
+    now: u64,
+    input: Option<(u64, model_data_v2::Reader<'_>)>,
+) {
+    if input.is_none() {
+        *current = None;
+    }
+    let fresh = |stamp| now.checked_sub(stamp).is_some_and(|age| age <= STALE_NS);
+    if let Some((stamp, data)) = input
+        .filter(|(stamp, _)| fresh(*stamp) && current.as_ref().is_none_or(|old| *stamp > old.stamp))
+    {
+        if let Ok(model) = read_model(stamp, data) {
+            *current = Some(model);
+        }
+    }
+    if current.as_ref().is_some_and(|model| !fresh(model.stamp)) {
+        *current = None;
+    }
+}
+
+fn read_model(stamp: u64, data: model_data_v2::Reader<'_>) -> Result<mode0::Model, capnp::Error> {
+    let geometry = GeometryInput {
+        lines: data
+            .get_lane_lines()?
+            .iter()
+            .take(4)
+            .map(|line| {
+                Ok((
+                    line.get_x()?.iter().map(f64::from).collect(),
+                    line.get_y()?.iter().map(f64::from).collect(),
+                ))
+            })
+            .collect::<Result<_, capnp::Error>>()?,
+        probs: data
+            .get_lane_line_probs()?
+            .iter()
+            .take(4)
+            .map(f64::from)
+            .collect(),
+        edges: data
+            .get_road_edges()?
+            .iter()
+            .take(2)
+            .map(|line| {
+                Ok((
+                    line.get_x()?.iter().map(f64::from).collect(),
+                    line.get_y()?.iter().map(f64::from).collect(),
+                ))
+            })
+            .collect::<Result<_, capnp::Error>>()?,
     };
-    base + if white { 1. } else { 0. }
+    let meta = data.get_meta()?;
+    let state = meta.get_lane_change_state().unwrap_or(LaneChangeState::Off);
+    let path = data.get_position()?;
+    let path_std = path.get_y_std()?.iter().map(f64::from).collect();
+    let path = (
+        path.get_x()?.iter().map(f64::from).collect(),
+        path.get_y()?.iter().map(f64::from).collect(),
+    );
+    let mut leads = Vec::new();
+    let mut first_lead = None;
+    for (index, lead) in data.get_leads_v3()?.iter().enumerate() {
+        let x = lead
+            .get_x()?
+            .iter()
+            .next()
+            .map(f64::from)
+            .filter(|v| v.is_finite());
+        let y = lead
+            .get_y()?
+            .iter()
+            .next()
+            .map(f64::from)
+            .filter(|v| v.is_finite());
+        if let Some((x, y)) = x.zip(y) {
+            let v = lead
+                .get_v()?
+                .iter()
+                .next()
+                .map(f64::from)
+                .filter(|v| v.is_finite());
+            leads.push((x - 1.52, -y, v, f64::from(lead.get_prob())));
+            if index == 0 && lead.get_prob() >= 0.5 {
+                first_lead = Some((x - 1.52, -y));
+            }
+        }
+    }
+    Ok(mode0::Model {
+        stamp,
+        geometry,
+        path,
+        path_std,
+        road_edge_stds: data
+            .get_road_edge_stds()?
+            .iter()
+            .take(2)
+            .map(f64::from)
+            .collect(),
+        first_lead,
+        yaw: data
+            .get_orientation_rate()?
+            .get_z()?
+            .iter()
+            .next()
+            .map_or(f64::NAN, |z| -f64::from(z)),
+        lane_change_direction: match meta.get_desire() {
+            Ok(Desire::LaneChangeLeft) => Some(0),
+            Ok(Desire::LaneChangeRight) => Some(1),
+            _ => None,
+        },
+        lane_change_active: matches!(
+            state,
+            LaneChangeState::LaneChangeStarting | LaneChangeState::LaneChangeFinishing
+        ),
+        lane_change_pending: state != LaneChangeState::Off,
+        leads,
+    })
 }
 
-fn slot_finite(slot: &Slot) -> bool {
-    slot.distance.is_finite() && slot.lateral.is_finite()
+fn vehicle_code(code: f64) -> f64 {
+    match code {
+        0. => 0.,
+        2. | 4. | 6. | 8. | 10. | 12. | 14. => 4.,
+        _ => 3.,
+    }
 }
 
-/// Apply `ccnc_map::cmap::MapOut` onto a `CCNC_0x162` signal map.
-///
-/// - `FF` (`slots[0]`): updates vehicle class icon when a lead is drawn (and fills `FF`
-///   if `front_lead` left it hidden). Keeps white icon while cruise is `enabled`.
-/// - `LF` / `RF` (`slots[1..=2]`): fills empty front-side slots with `distance` in
-///   `[0.1, 204.5]` m and unsigned `lateral` in `[0.0, 12.7]` m.
-/// - `LR` / `RR` (`slots[3..=4]`): fills empty rear/alongside slots with unsigned
-///   `distance` in `[0.0, 25.4]` m and unsigned `lateral` in `[0.0, 12.7]` m.
-pub fn apply(
-    data: &mut Values,
-    map: &MapOut,
-    enabled: bool,
-    left_yellow: bool,
-) -> Result<(), Error> {
-    if !map.valid {
-        return Ok(());
-    }
-
-    if let Some(ff) = map.slots[0].filter(slot_finite) {
-        let code = detect_code(ff.kind, enabled || ff.detect >= 2);
-        let existing = get(data, "FF_DETECT")?;
-        if existing != 0. {
-            // Preserve stock/front_lead distance & smooth lateral, upgrade icon class.
-            data.insert("FF_DETECT".into(), code);
-        } else if ff.distance > 0. {
-            // Slot::lateral is left-positive; FF_LATERAL is right-positive (-6.4..6.3).
-            set(
-                data,
-                &[
-                    ("FF_DETECT", code),
-                    ("FF_DISTANCE", clip(f64::from(ff.distance), 0.1, 204.5)),
-                    ("FF_LATERAL", clip(-f64::from(ff.lateral), -6.4, 6.3)),
-                ],
-            );
+fn apply_local(values: &mut Values, slots: [Slot; 5]) {
+    for (index, ([distance, lateral, detect], slot)) in
+        SLOT_FIELDS.into_iter().zip(slots).enumerate()
+    {
+        if index != 0 && values.get(detect).is_some_and(|code| *code != 0.) {
+            continue; // An active OEM corner-radar slot takes precedence.
         }
-    }
-
-    let side_specs: [(usize, &str, bool); 4] = [
-        (1, "LF", false),
-        (2, "RF", false),
-        (3, "LR", true),
-        (4, "RR", true),
-    ];
-
-    for (index, prefix, is_rear) in side_specs {
-        if index == 1 && left_yellow {
-            continue;
-        }
-        let Some(slot) = map.slots[index].filter(slot_finite) else {
+        let (Some(x), Some(y), Some(code)) = (slot.distance, slot.lateral, slot.detect) else {
             continue;
         };
-        let detect_field = format!("{prefix}_DETECT");
-        if get(data, &detect_field)? != 0. {
-            // Do not overwrite an active stock corner-radar slot.
-            continue;
+        let (x, y, code) = (x.value(), y.value(), code.value());
+        if code == 0. || ![x, y, code].into_iter().all(f64::is_finite) {
+            continue; // In particular, leave the existing radarState FF fallback intact.
         }
-        let code = detect_code(slot.kind, slot.detect >= 2);
-        let distance = if is_rear {
-            clip(f64::from(slot.distance).abs(), 0., 25.4)
-        } else {
-            clip(f64::from(slot.distance), 0.1, 204.5)
+        let (x_max, y_min, y_max) = match index {
+            0 => (204.7, -6.4, 6.3),
+            1 | 2 => (204.7, 0., 12.7),
+            _ => (25.5, 0., 12.7),
         };
-        let lateral = clip(f64::from(slot.lateral).abs(), 0., 12.7);
-        data.insert(detect_field.as_str().into(), code);
-        data.insert(format!("{prefix}_DETECT_DISTANCE").as_str().into(), distance);
-        data.insert(format!("{prefix}_DETECT_LATERAL").as_str().into(), lateral);
+        values.insert(distance.into(), x.clamp(0., x_max));
+        values.insert(lateral.into(), y.clamp(y_min, y_max));
+        values.insert(detect.into(), vehicle_code(code));
     }
+}
 
-    Ok(())
+pub(super) fn finalize_slots(data: &mut Values, left_yellow: bool) {
+    for (index, [distance, lateral, detect]) in SLOT_FIELDS.into_iter().enumerate() {
+        if left_yellow && matches!(index, 1 | 3) {
+            data.insert(distance.into(), 0.);
+            data.insert(lateral.into(), 0.);
+            data.insert(detect.into(), 0.);
+        } else if let Some(code) = data.get_mut(detect) {
+            *code = vehicle_code(*code);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn empty_frame() -> Values {
-        let mut data = Values::new();
-        for (k, v) in [
-            ("FF_DETECT", 0.),
-            ("FF_DISTANCE", 204.6),
-            ("FF_LATERAL", 0.),
-        ] {
-            data.insert(k.into(), v);
-        }
-        for prefix in ["LF", "RF", "LR", "RR"] {
-            for suffix in ["DETECT", "DETECT_DISTANCE", "DETECT_LATERAL"] {
-                data.insert(format!("{prefix}_{suffix}").as_str().into(), 0.);
-            }
-        }
-        data
-    }
-
-    fn slot(distance: f32, lateral: f32, detect: u8, kind: u8) -> Slot {
+    fn slot(x: f64, y: f64, code: i64) -> Slot {
         Slot {
-            vid: 1,
-            distance,
-            lateral,
-            detect,
-            lane_coord_rel: 0.,
-            v_rel: 0.,
-            kind,
-            kind_confirmed: kind != 0,
-            kind_wanted: false,
-            vision: 0,
+            distance: Some(Number::Float(x)),
+            lateral: Some(Number::Float(y)),
+            detect: Some(Number::Integer(code)),
         }
     }
 
     #[test]
-    fn maps_all_five_slots_and_vehicle_class_icons() {
-        let mut data = empty_frame();
-        data.insert("FF_DETECT".into(), 4.);
-        data.insert("FF_DISTANCE".into(), 22.0);
-        data.insert("FF_LATERAL".into(), 0.2);
-        let map = MapOut {
-            radar_log_mono_time: 100,
-            generation: 1,
-            status: 0,
-            ego_lane_coord: 0.,
-            lane_width: 3.5,
-            slots: [
-                Some(slot(22.0, -0.2, 1, KIND_TRUCK)),
-                Some(slot(14.5, 3.4, 1, KIND_CAR)),
-                Some(slot(18.0, -3.5, 2, KIND_BUS)),
-                Some(slot(-6.0, 3.2, 1, KIND_MOTORCYCLE)),
-                Some(slot(0.0, -3.3, 2, KIND_PEDESTRIAN)),
-            ],
-            valid: true,
-        };
-        apply(&mut data, &map, true, false).unwrap();
-        assert_eq!(data["FF_DETECT"], 6.); // White truck (engaged)
-        assert_eq!(data["LF_DETECT"], 3.); // Gray car
-        assert_eq!(data["LF_DETECT_DISTANCE"], 14.5);
-        assert_eq!(data["LF_DETECT_LATERAL"], 3.4);
-        assert_eq!(data["RF_DETECT"], 6.); // White truck (bus)
-        assert_eq!(data["LR_DETECT"], 11.); // Gray motorcycle
-        assert_eq!(data["LR_DETECT_DISTANCE"], 6.0);
-        assert_eq!(data["RR_DETECT"], 8.); // White person
-        assert_eq!(data["RR_DETECT_DISTANCE"], 0.0);
+    fn bsd_can_draw_both_rear_car_slots_without_live_tracks() {
+        let mut link = MapLink::default();
+        let mut data = Values::new();
+        link.draw(
+            &mut data,
+            Input {
+                radar: mode0::Input {
+                    now: 1_000_000_000,
+                    car: CarState {
+                        speed: 8.,
+                        can_valid: true,
+                        blind: [true; 2],
+                        ..Default::default()
+                    },
+                    tracks: None,
+                    motion: position_motion(Some(0.), None),
+                },
+                model: None,
+            },
+        );
+        assert_eq!(data["LR_DETECT"], 4.);
+        assert_eq!(data["RR_DETECT"], 4.);
     }
 
     #[test]
-    fn yellow_centerline_suppresses_lf_and_stock_slot_is_preserved() {
-        let mut data = empty_frame();
-        data.insert("RF_DETECT".into(), 3.);
-        data.insert("RF_DETECT_DISTANCE".into(), 9.0);
-        let map = MapOut {
-            radar_log_mono_time: 100,
-            generation: 1,
-            status: 0,
-            ego_lane_coord: 0.,
-            lane_width: 3.5,
-            slots: [
-                None,
-                Some(slot(15.0, 3.5, 1, KIND_CAR)),
-                Some(slot(25.0, -3.5, 1, KIND_TRUCK)),
-                None,
-                None,
+    fn only_car_icons_escape_and_yellow_suppresses_both_left_slots() {
+        let mut data = Values::new();
+        data.insert("RF_DETECT".into(), 11.);
+        data.insert("RF_DETECT_DISTANCE".into(), 19.);
+        data.insert("FF_DETECT".into(), 8.);
+        apply_local(
+            &mut data,
+            [
+                slot(0., 0., 0),
+                slot(12., 3., 1),
+                slot(24., 3., 2),
+                slot(5., 3., 6),
+                slot(6., -2., 12),
             ],
-            valid: true,
-        };
-        apply(&mut data, &map, false, true).unwrap();
+        );
+        finalize_slots(&mut data, true);
+        assert_eq!(data["FF_DETECT"], 4.);
         assert_eq!(data["LF_DETECT"], 0.);
+        assert_eq!(data["LR_DETECT"], 0.);
+        assert_eq!(data["LR_DETECT_DISTANCE"], 0.);
         assert_eq!(data["RF_DETECT"], 3.);
-        assert_eq!(data["RF_DETECT_DISTANCE"], 9.0);
+        assert_eq!(data["RF_DETECT_DISTANCE"], 19.);
+        assert_eq!(data["RR_DETECT"], 4.);
+        assert_eq!(data["RR_DETECT_LATERAL"], 0.);
     }
 }
+
+#[cfg(test)]
+mod replay;

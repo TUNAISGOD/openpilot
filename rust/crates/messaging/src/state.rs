@@ -304,7 +304,7 @@ impl State {
             topic.log_mono_time = event.get_log_mono_time();
             topic.valid = event.get_valid();
             topic.message = message;
-            topic.raw = if matches!(name, "customReserved3" | "customReserved4") {
+            topic.raw = if matches!(name, "customReserved3" | "customReserved4" | "liveTracks") {
                 raw_bytes.to_vec()
             } else {
                 Vec::new()
