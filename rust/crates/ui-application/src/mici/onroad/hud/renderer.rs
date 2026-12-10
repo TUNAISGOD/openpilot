@@ -287,8 +287,10 @@ impl Widget for Hud {
             || clock(),
             |draw| {
                 self.panel(draw)?;
-                self.draw_wheel(frame, draw)?;
-                common::badge(&self.context, &mut self.jetson, draw, self.state.rect)
+                let (traffic_drawn, clock_right, wheel_y, wheel_height) =
+                    self.draw_wheel(frame, draw)?;
+                common::badge(&self.context, &mut self.jetson, draw, self.state.rect)?;
+                self.draw_debug_info(draw, traffic_drawn, clock_right, wheel_y, wheel_height)
             },
         );
         self.overlay = overlay;

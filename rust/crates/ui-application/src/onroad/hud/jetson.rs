@@ -16,10 +16,13 @@ const GRAY: u32 = color(195, 195, 195, 230);
 const JETSON_TEMP_LIMIT: f64 = 70.0;
 const COMMA_TEMP_LIMIT: f64 = 65.0;
 const COMMA_CPU_LIMIT: f64 = 80.0;
+const MICI_MIN_SCALE: f64 = 0.55;
+const BIG_MIN_SCALE: f64 = 0.85;
 
 #[derive(Default)]
 pub(crate) struct JetsonHud {
     pub(crate) clock_edge: (f64, f64),
+    pub(crate) last_badge: Option<Rect>,
     next: f64,
     pub badge: Option<Badge>,
     pub timing: Option<(String, u32)>,
@@ -108,6 +111,7 @@ impl JetsonHud {
         let model = status::read_fresh(Path::new(status::MODEL_STATUS), now);
         self.badge = status::badge(&saved, link, &model, now);
         self.timing = None;
+        self.last_badge = None;
         let previous = self.frame.take();
         let Some(badge) = &mut self.badge else {
             return;
@@ -153,7 +157,7 @@ impl JetsonHud {
         name: &str,
         delay: &str,
         delay_color: u32,
-    ) -> Result<(), Error> {
+    ) -> Result<Rect, Error> {
         let delay = format!("Latency {delay}");
         let font = Font::SemiBold;
         let (jetson_temp, jetson_color) = metric(self.jetson_temp, JETSON_TEMP_LIMIT, "", "°C");
@@ -177,7 +181,7 @@ impl JetsonHud {
         ];
         let right = f64::from(rect.x) + f64::from(rect.width) - if big { 246.0 } else { 12.0 };
         let room = right - self.clock_edge.0 - 8.0;
-        let mut top = f64::from(rect.y) + if big { 24.0 } else { 10.0 };
+        let mut top = f64::from(rect.y) + if big { 24.0 } else { 8.0 };
         let mut scale = if big { 1.35 } else { 1.0 };
         let measure = |scale: f64| {
             lines.map(|(spans, size)| {
@@ -201,11 +205,18 @@ impl JetsonHud {
         let mut sizes = measure(scale);
         let mut width = panel_width(&sizes, scale);
         if self.clock_edge.0 > 0.0 && width > room {
-            // Preserve legibility on narrow layouts. Below the clock its width is unrestricted.
-            scale = (scale * room / width).clamp(0.85, scale);
-            sizes = measure(scale);
-            width = panel_width(&sizes, scale);
-            if width > room {
+            let (next_scale, drop_below) = fit_scale(scale, width, room, big);
+            if next_scale < scale {
+                scale = next_scale;
+                sizes = measure(scale);
+                width = panel_width(&sizes, scale);
+                if !big && room > 60.0 && width > room && scale > MICI_MIN_SCALE {
+                    scale = (scale * room / width).clamp(MICI_MIN_SCALE, scale);
+                    sizes = measure(scale);
+                    width = panel_width(&sizes, scale);
+                }
+            }
+            if drop_below && width > room {
                 top = top.max(self.clock_edge.1 + 8.0);
             }
         }
@@ -250,7 +261,7 @@ impl JetsonHud {
             }
             y += height + gap;
         }
-        Ok(())
+        Ok(badge)
     }
 }
 
@@ -281,6 +292,14 @@ fn comma_hardware(context: &Context) -> (Option<f64>, Option<f64>) {
         Some((temp, cpu))
     };
     detail().unwrap_or_default()
+}
+
+fn fit_scale(scale: f64, width: f64, room: f64, big: bool) -> (f64, bool) {
+    if !big && room > 60.0 {
+        ((scale * room / width).clamp(MICI_MIN_SCALE, scale), false)
+    } else {
+        ((scale * room / width).clamp(BIG_MIN_SCALE, scale), true)
+    }
 }
 
 fn average(values: impl Iterator<Item = f64>) -> Option<f64> {
@@ -372,5 +391,20 @@ mod tests {
             }
         }
         assert_eq!(jetson_temperature(&json!({}), 10.0), None);
+    }
+
+    #[test]
+    fn mici_badge_scales_flexibly_to_stay_top_right() {
+        let (scale, drop_below) = fit_scale(1.0, 260.0, 210.0, false);
+        assert!((scale - (210.0 / 260.0)).abs() < 1e-6);
+        assert!(!drop_below);
+
+        let (min_scale, drop_below) = fit_scale(1.0, 300.0, 120.0, false);
+        assert_eq!(min_scale, MICI_MIN_SCALE);
+        assert!(!drop_below);
+
+        let (big_scale, big_drop) = fit_scale(1.35, 340.0, 220.0, true);
+        assert!((big_scale - (1.35 * 220.0 / 340.0)).abs() < 1e-6);
+        assert!(big_drop);
     }
 }
