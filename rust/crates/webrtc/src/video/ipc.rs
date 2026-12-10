@@ -39,7 +39,7 @@ impl Camera {
 
     #[must_use]
     pub const fn is_carrot_vision(self) -> bool {
-        matches!(self, Self::Road | Self::WideRoad)
+        matches!(self, Self::Road | Self::WideRoad | Self::Driver)
     }
 
     #[must_use]

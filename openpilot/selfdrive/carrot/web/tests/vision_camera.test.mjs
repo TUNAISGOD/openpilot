@@ -71,28 +71,36 @@ test("a browser override is restored and can follow the device default again", (
 
   camera.setDefault("1");
   assert.equal(camera.selected(), "wideRoad");
+  camera.setDefault("2");
+  assert.equal(camera.selected(), "driver");
   camera.select("road");
   assert.equal(cameraHarness(storage).camera.override(), "road");
   assert.equal(camera.selected(), "road");
 
+  camera.select("driver");
+  assert.equal(cameraHarness(storage).camera.override(), "driver");
+  assert.equal(camera.selected(), "driver");
+
   camera.select("");
-  assert.equal(camera.selected(), "wideRoad");
+  assert.equal(camera.selected(), "driver");
   assert.equal(cameraHarness(storage).camera.override(), null);
 });
 
-test("road and wide selection replace the peer and send one camera with a stable owner ID", async () => {
+test("road, wide and driver selection replace the peer and send one camera with a stable owner ID", async () => {
   const { window, camera, peers, requests } = cameraHarness();
   await window.CarrotVisionRtc.connectOnce();
   camera.select("wideRoad");
   await window.CarrotVisionRtc.connectOnce({ force: true });
+  camera.select("driver");
+  await window.CarrotVisionRtc.connectOnce({ force: true });
   camera.select("road");
   await window.CarrotVisionRtc.connectOnce({ force: true });
 
-  assert.deepEqual(requests.map(({ cameras }) => cameras), [["road"], ["wideRoad"], ["road"]]);
+  assert.deepEqual(requests.map(({ cameras }) => cameras), [["road"], ["wideRoad"], ["driver"], ["road"]]);
   assert.equal(new Set(requests.map(({ device_id }) => device_id)).size, 1);
-  assert.equal(new Set(requests.map(({ attempt_id }) => attempt_id)).size, 3);
-  assert.deepEqual(peers.map((peer) => Boolean(peer.closed)), [true, true, false]);
-  assert.equal(peers[2].remoteDescription.sdp, "answer");
+  assert.equal(new Set(requests.map(({ attempt_id }) => attempt_id)).size, 4);
+  assert.deepEqual(peers.map((peer) => Boolean(peer.closed)), [true, true, true, false]);
+  assert.equal(peers[3].remoteDescription.sdp, "answer");
 });
 
 test("road projection and AR return only after the selected road frame is presented", () => {
@@ -115,8 +123,14 @@ test("road projection and AR return only after the selected road frame is presen
   assert.equal(camera.canProjectRoad(), false);
   assert.equal(camera.canProjectRoad(true), true);
 
+  camera.select("driver");
+  assert.equal(camera.canProjectRoad(), false);
+  camera.notePresented("driver");
+  assert.equal(camera.canProjectRoad(), false);
+  assert.equal(camera.canProjectRoad(true), true);
+
   camera.select("road");
-  camera.notePresented("wideRoad");
+  camera.notePresented("driver");
   assert.equal(camera.canProjectRoad(), false);
   assert.equal(created, 1);
   camera.notePresented("road");
@@ -143,8 +157,8 @@ test("device camera setting matches the persistent Params registry", async () =>
   const { params, menu } = JSON.parse(source);
   const camera = params.find(({ name }) => name === "CarrotVisionCamera");
   assert.equal(camera.control, "select");
-  assert.deepEqual([camera.min, camera.max, camera.default, camera.unit], [0, 1, 0, 1]);
-  assert.deepEqual(Object.values(camera.options).map((labels) => labels.length), [2, 2, 2]);
+  assert.deepEqual([camera.min, camera.max, camera.default, camera.unit], [0, 2, 0, 1]);
+  assert.deepEqual(Object.values(camera.options).map((labels) => labels.length), [3, 3, 3]);
   assert.match(JSON.stringify(menu), /"CarrotVisionCamera"/);
   assert.match(registry, /\{"CarrotVisionCamera", \{PERSISTENT, INT, "0"\}\}/);
   assert.match(registry, /\{"CarrotVisionStreamCamera", \{CLEAR_ON_MANAGER_START \| CLEAR_ON_OFFROAD_TRANSITION, STRING\}\}/);

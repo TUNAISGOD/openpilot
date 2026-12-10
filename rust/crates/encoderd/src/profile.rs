@@ -52,6 +52,7 @@ pub fn cameras(mode: Mode, recording: Recording) -> Vec<CameraInfo> {
         .map(|&camera| {
             let thread = match (mode, camera) {
                 (Mode::CarrotVision, Camera::Road) => "carrot_vision_road_encoder",
+                (Mode::CarrotVision, Camera::Driver) => "carrot_vision_driver_encoder",
                 (Mode::CarrotVision, Camera::WideRoad) => "carrot_vision_wide_encoder",
                 (_, Camera::Road) => "road_cam_encoder",
                 (_, Camera::Driver) => "driver_cam_encoder",
@@ -143,6 +144,11 @@ mod tests {
                 Camera::WideRoad,
                 "livestreamWideRoadEncodeData",
             ),
+            (
+                Some(b"driver".as_slice()),
+                Camera::Driver,
+                "livestreamDriverEncodeData",
+            ),
         ] {
             assert_eq!(Camera::carrot_vision(selection), Some(camera));
             let profile = profiles
@@ -155,8 +161,8 @@ mod tests {
             assert!(encoder.web_h264);
             assert!(!encoder.record);
         }
-        assert_eq!(Camera::carrot_vision(Some(b"driver")), None);
+        assert_eq!(Camera::carrot_vision(Some(b"unknown")), None);
         assert_eq!(Camera::carrot_vision(Some(b"")), None);
-        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles.len(), 3);
     }
 }

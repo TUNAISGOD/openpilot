@@ -137,7 +137,7 @@ impl StreamRequest {
         let selected = cameras.next();
         if cameras.next().is_some() {
             return Err(Error::Contract(
-                "Carrot Vision requires a single front camera",
+                "Carrot Vision requires a single camera",
             ));
         }
         Ok(selected)
@@ -180,8 +180,16 @@ mod tests {
         assert!(both.vision_camera(true).is_err());
         assert_eq!(both.vision_camera(false)?, None);
 
-        let driver = StreamRequest::parse(r#"{"sdp":"","cameras":["driver"]}"#, true)?;
-        assert_eq!(driver.vision_camera(true)?, None);
+        let driver = StreamRequest::parse(
+            r#"{"sdp":"","cameras":["driver"],"device_id":"viewer"}"#,
+            true,
+        )?;
+        assert_eq!(driver.vision_camera(true)?, Some(Camera::Driver));
+        assert!(road.key("10.0.0.1") == driver.key("10.0.0.3"));
+
+        let road_driver = StreamRequest::parse(r#"{"sdp":"","cameras":["road","driver"]}"#, true)?;
+        assert!(road_driver.vision_camera(true).is_err());
+        assert_eq!(road_driver.vision_camera(false)?, None);
         Ok(())
     }
 }
