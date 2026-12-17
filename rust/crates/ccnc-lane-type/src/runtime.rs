@@ -166,6 +166,80 @@ const OFFSET_JUMP_THRESHOLD_NS: u64 = 50_000_000;
 /// Minimum interval between processed modelV2 frames for the 20 Hz (50 ms) Jetson budget,
 /// leaving 10 ms headroom for normal scheduling jitter without skipping frames.
 const MIN_SAMPLE_INTERVAL_NS: i64 = 40_000_000;
+/// Start after the driving model has joined and remained healthy for two seconds.
+/// The auxiliary socket is already live during shadow qualification.
+const WARMUP_SETTLE_NS: i64 = 2_000_000_000;
+const PRIMARY_ALIVE_NS: u64 = 150_000_000;
+const WARMUP_RETRY_NS: i64 = 1_000_000_000;
+const WARMUP_BACKOFF_NS: i64 = 10_000_000_000;
+
+#[derive(Default)]
+struct ParkedWarmup {
+    generation: Option<[u8; 32]>,
+    active_since: Option<i64>,
+    retry_at: i64,
+    logged: bool,
+}
+
+impl ParkedWarmup {
+    /// A new owner can come up between liveness probes. Use modelV2's actual
+    /// generation, not jetson_epoch (a short lease renewed only by visual BSD).
+    fn observe(&mut self, model: Option<&(u64, messages::ModelV2)>, now: i64) -> bool {
+        let generation = model.and_then(|(published, model)| {
+            let age = u64::try_from(now).ok()?.checked_sub(*published)?;
+            if *published == 0 || age >= PRIMARY_ALIVE_NS {
+                return None;
+            }
+            model.active_generation
+        });
+        let Some(generation) = generation else {
+            self.active_since = None;
+            return false;
+        };
+        let changed = self.generation.is_some_and(|old| old != generation);
+        if changed {
+            *self = Self::default();
+        }
+        self.generation = Some(generation);
+        self.active_since.get_or_insert(now);
+        changed
+    }
+
+    fn due(&self, warm: bool, now: i64, car: Option<(messages::CarState, i64)>) -> bool {
+        !warm
+            && now >= self.retry_at
+            && self
+                .active_since
+                .is_some_and(|since| now - since >= WARMUP_SETTLE_NS)
+            && car.is_some_and(|(car, stamp)| {
+                car.parked
+                    && stamp > 0
+                    && (0..crate::daemon::CAR_STATE_ALIVE_NS).contains(&(now - stamp))
+            })
+    }
+
+    fn record(&mut self, result: crate::Result<()>, now: i64) {
+        match result {
+            Ok(()) => {
+                eprintln!("ccnc_lane_type: parked auxiliary model warmup ready");
+                self.retry_at = 0;
+                self.logged = false;
+            }
+            Err(error) => {
+                let text = error.to_string();
+                self.retry_at = now
+                    + match text.split(':').next() {
+                        Some("loading" | "primary_busy" | "timeout" | "stale") => WARMUP_RETRY_NS,
+                        _ => WARMUP_BACKOFF_NS,
+                    };
+                if !self.logged {
+                    eprintln!("ccnc_lane_type: parked warmup pending: {text}");
+                    self.logged = true;
+                }
+            }
+        }
+    }
+}
 
 fn clock_ns(clock: ClockId) -> i64 {
     let time = clock_gettime(clock);
@@ -436,6 +510,7 @@ pub fn run() -> crate::Result<()> {
     let mut next_sample = 0;
     let mut next_probe = 0;
     let mut aux_ready = false;
+    let mut warmup = ParkedWarmup::default();
     let mut aux_probe = openpilot_xiaoge::remote::Remote::default();
     let params = openpilot_params::Params::for_runtime()?;
     let mut display = openpilot_carrot_state::lane_marking::DisplayOptions::default();
@@ -474,6 +549,7 @@ pub fn run() -> crate::Result<()> {
                 .unwrap_or(false);
             let live = (display.any() || auto_lc_block) && aux_probe.available();
             if !live && aux_ready {
+                warmup = ParkedWarmup::default();
                 // Release mapped camera buffers and all retained classifications
                 // when the peer goes away.
                 frames.clear();
@@ -487,6 +563,7 @@ pub fn run() -> crate::Result<()> {
             continue;
         }
         if !camera.is_connected() {
+            warmup.active_since = None;
             if !frames.frames.is_empty() {
                 daemon.invalidate(monotonic_ns());
                 frames.clear();
@@ -514,6 +591,20 @@ pub fn run() -> crate::Result<()> {
                 },
                 recv_ns: monotonic_ns(),
             });
+        }
+        // Recheck both message ages after the socket probe and any camera
+        // connection work. A synthetic request never consumes a camera frame
+        // in daemon.step; poll fresh inputs after the blocking exchange.
+        let now = monotonic_ns();
+        if warmup.observe(model.as_ref(), now) {
+            daemon.recogniser.model.reset_warm();
+        }
+        if camera.is_connected()
+            && warmup.due(daemon.recogniser.model.is_warm(), now, daemon.latest.car)
+        {
+            let result = daemon.recogniser.model.warmup();
+            warmup.record(result, monotonic_ns());
+            continue;
         }
         let Some((published, mut model)) = model else {
             continue;
@@ -667,4 +758,111 @@ pub fn run() -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{CarState, ModelV2};
+
+    const START: i64 = 10_000_000_000;
+
+    fn parked(now: i64) -> Option<(CarState, i64)> {
+        Some((
+            CarState {
+                parked: true,
+                ..CarState::default()
+            },
+            now,
+        ))
+    }
+
+    fn active(now: i64, id: u8) -> (u64, ModelV2) {
+        (
+            now as u64,
+            ModelV2 {
+                active_generation: Some([id; 32]),
+                ..ModelV2::default()
+            },
+        )
+    }
+
+    #[test]
+    fn parked_warmup_requires_fresh_park_and_a_cold_model() {
+        let mut warmup = ParkedWarmup::default();
+        let now = START + WARMUP_SETTLE_NS;
+        assert!(!warmup.due(false, now, parked(now)));
+        warmup.observe(Some(&active(START, 1)), START);
+        assert!(!warmup.due(false, now - 1, parked(now - 1)));
+        assert!(warmup.due(false, now, parked(now)));
+        assert!(!warmup.due(true, now, parked(now)));
+        assert!(!warmup.due(false, now, None));
+        assert!(!warmup.due(false, now, Some((CarState::default(), now))));
+        for stamp in [
+            i64::MIN,
+            0,
+            now - crate::daemon::CAR_STATE_ALIVE_NS,
+            now + 1,
+        ] {
+            assert!(!warmup.due(false, now, parked(stamp)));
+        }
+    }
+
+    #[test]
+    fn missing_stale_or_unhealthy_primary_restarts_settling() {
+        let now = START + WARMUP_SETTLE_NS;
+        for sample in [
+            None,
+            Some((now as u64, ModelV2::default())),
+            Some(active(now - PRIMARY_ALIVE_NS as i64, 1)),
+            Some(active(now + 1, 1)),
+        ] {
+            let mut warmup = ParkedWarmup::default();
+            warmup.observe(Some(&active(START, 1)), START);
+            assert!(!warmup.observe(sample.as_ref(), now));
+            assert!(!warmup.due(false, now, parked(now)));
+            assert!(!warmup.observe(Some(&active(now, 1)), now));
+            assert!(!warmup.due(false, now, parked(now)));
+            assert_eq!(warmup.active_since, Some(now));
+        }
+    }
+
+    #[test]
+    fn generation_change_invalidates_warmth_and_old_retry_deadline() {
+        let mut warmup = ParkedWarmup::default();
+        let now = START + WARMUP_SETTLE_NS;
+        assert!(!warmup.observe(Some(&active(START, 1)), START));
+        warmup.record(Err("model_failed: bad model".into()), now);
+        assert!(!warmup.observe(Some(&active(now, 1)), now));
+        assert_eq!(warmup.retry_at, now + WARMUP_BACKOFF_NS);
+        assert!(warmup.observe(Some(&active(now, 2)), now));
+        assert_eq!(warmup.retry_at, 0);
+        assert!(!warmup.logged);
+        assert!(!warmup.due(false, now, parked(now)));
+        let later = now + WARMUP_SETTLE_NS;
+        assert!(warmup.due(false, later, parked(later)));
+    }
+
+    #[test]
+    fn warmup_retries_from_completion_only_while_still_parked() {
+        let mut warmup = ParkedWarmup::default();
+        warmup.observe(Some(&active(START, 1)), START);
+        let now = START + WARMUP_SETTLE_NS;
+        for error in [
+            "loading: model",
+            "primary_busy: ",
+            "timeout: no reply",
+            "stale: ",
+        ] {
+            warmup.record(Err(error.into()), now);
+            let retry = now + WARMUP_RETRY_NS;
+            assert!(!warmup.due(false, retry - 1, parked(retry - 1)));
+            assert!(!warmup.due(false, retry, Some((CarState::default(), retry))));
+            assert!(warmup.due(false, retry, parked(retry)));
+        }
+        warmup.record(Ok(()), now);
+        assert_eq!(warmup.retry_at, 0);
+        assert!(!warmup.logged);
+        assert!(!warmup.due(true, now, parked(now)));
+    }
 }

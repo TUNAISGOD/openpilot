@@ -153,6 +153,20 @@ impl StripModel {
         self.warm.store(false, Ordering::Relaxed);
     }
 
+    /// Warms the remote auxiliary peer while parked so ONNX Runtime import and
+    /// session setup complete before the first road lane line triggers inference.
+    pub(crate) fn warmup(&self) -> crate::Result<()> {
+        let len = 3usize
+            .checked_mul(self.strip.rows)
+            .and_then(|n| n.checked_mul(self.strip.cols))
+            .ok_or("StripNet warmup tensor size overflow")?;
+        let zeros = vec![0.0f32; len];
+        // This loop also consumes carState. If the driver shifts out of Park
+        // during a request, don't wait out the longer real-frame cold timeout.
+        self.infer(&zeros, FRAME_INFER_BUDGET, STEADY_SLACK)?;
+        Ok(())
+    }
+
     pub fn forward(&self, strip: &[f32]) -> crate::Result<(Vec<f32>, Vec<f32>)> {
         self.forward_timed(strip, FRAME_INFER_BUDGET)
     }
@@ -166,6 +180,19 @@ impl StripModel {
         strip: &[f32],
         budget: Duration,
     ) -> crate::Result<(Vec<f32>, Vec<f32>)> {
+        if self.is_warm() {
+            self.infer(strip, budget, STEADY_SLACK)
+        } else {
+            self.infer(strip, COLD_START_TIMEOUT, COLD_START_SLACK)
+        }
+    }
+
+    fn infer(
+        &self,
+        strip: &[f32],
+        timeout: Duration,
+        slack: Duration,
+    ) -> crate::Result<(Vec<f32>, Vec<f32>)> {
         let shape = [
             1,
             3,
@@ -173,11 +200,6 @@ impl StripModel {
             i32::try_from(self.strip.cols)?,
         ];
         let names = ["type".to_owned(), "color".to_owned()];
-        let (timeout, slack) = if self.is_warm() {
-            (budget, STEADY_SLACK)
-        } else {
-            (COLD_START_TIMEOUT, COLD_START_SLACK)
-        };
         let mut peer = self.peer.lock().map_err(|_| "StripNet peer lock")?;
         let outputs = peer.run_timed(
             &self.model,
