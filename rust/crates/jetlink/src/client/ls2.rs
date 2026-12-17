@@ -18,6 +18,10 @@ use std::{
 // reveal hidden .plan files, so also check the artifact count when offered.
 const KEEP_PLANS: usize = 6;
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+#[cfg(not(test))]
+pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+pub(super) const LOAD_TIMEOUT: Duration = Duration::from_millis(200);
 // Keep the original marker name for builds interrupted before an upgrade.
 const INSTALLING: &str = "ls2-install-boot";
 const RESTORED: &str = "ls2-restored-boot";
@@ -46,6 +50,13 @@ pub(super) fn memory_failure(state: &Value) -> bool {
             || detail.contains("cudaerrormemoryallocation")
             || detail.contains("cannot allocate memory")
     })
+}
+
+pub(super) fn preparing(state: &Value) -> bool {
+    matches!(
+        state["state"].as_str(),
+        Some("loading" | "building" | "warming")
+    )
 }
 
 pub(super) fn healthy(telemetry: &Value) -> bool {
@@ -146,7 +157,7 @@ impl<T: Transport> Client<T> {
 
     /// Keep the park guard through the retry, its reply and warmup. The
     /// owner must also be able to stop us within its two-second budget.
-    pub(super) fn wait_for_memory(
+    pub(super) fn wait_parked(
         &mut self,
         wait: Duration,
         deadline: Deadline,
@@ -191,6 +202,98 @@ impl<T: Transport> Client<T> {
         Ok(Some(Deadline::after(BUILD_TIMEOUT)?))
     }
 
+    fn recovery_hello(&mut self, payload: &[u8], until: Deadline) -> Result<Value, Error> {
+        self.require_upload()?;
+        let deadline = Deadline(until.0.min(Deadline::after(Duration::from_secs(2))?.0));
+        deadline.remaining()?;
+        let seq = self.send(1, payload, deadline)?;
+        let hello: Value = serde_json::from_slice(&self.expect_setup(2, seq, deadline)?.payload)?;
+        if hello["protocol"].as_u64() != Some(self.transport.version() as u64)
+            || hello["carrot_host"] != "jetson"
+            || hello["backend"] != "trt"
+            || !crate::physical::legacy_usb_peer(&hello)
+            || hello["carrot_boot_update_v1"] == true
+            || !hello["cached_models"].is_array()
+        {
+            return Err(Error::Contract("invalid Orin recovery HELLO"));
+        }
+        if let Some(check) = &self.hello_check {
+            check(&hello)?;
+        }
+        Ok(hello)
+    }
+
+    // HELLO resets Session.request, so "none" does not prove that a worker
+    // stopped. tools/jetlink/model_library.py returns an inventory only when
+    // the worker is idle. Query it offroad with an empty deletion list.
+    fn recovery_idle(&mut self, hello: &Value, until: Deadline) -> Result<bool, Error> {
+        if hello["engine_state"] != "none"
+            || hello["carrot_model_library_v1"] != true
+            || !self.app.as_ref().is_some_and(|app| (app.parked)())
+        {
+            return Ok(false);
+        }
+        self.require_upload()?;
+        let deadline = Deadline(until.0.min(Deadline::after(Duration::from_secs(2))?.0));
+        deadline.remaining()?;
+        let seq = self.send(0x4040, br#"{"delete":[]}"#, deadline)?;
+        let reply = self.expect_setup(0x4041, seq, deadline)?;
+        let inventory: Value = serde_json::from_slice(&reply.payload)?;
+        Ok(inventory["error"].is_null()
+            && inventory["models"].is_object()
+            && inventory["deleted"].as_array().is_some_and(Vec::is_empty))
+    }
+
+    // An interrupted build can still own the GPU without a finished sidecar.
+    // Do not queue Springbok behind it or restart an unlisted build. A new
+    // HELLO reads the inventory without asking the host to load any engine.
+    pub(super) fn wait_ls2_inventory(
+        &mut self,
+        payload: &[u8],
+        hello: &mut Value,
+        until: Deadline,
+    ) -> Result<(), Error> {
+        let app = self.app.as_ref().ok_or(Error::Closed)?;
+        if app.orin_key.as_deref() != Some(jetson_pick::LS2_ID)
+            || jetson_pick::ls2_warmup_blocked(&app.cache)?
+        {
+            return Ok(());
+        }
+        let mut refreshed = false;
+        while hello["loaded"].is_null()
+            && hello["stateful_v2"] == true
+            && hello["carrot_nav_u8_v1"] == true
+            && hello["engine_state"] != "failed"
+            && !jetson_pick::health_error(hello)
+            && !jetson_pick::ls2_listed_on_peer(hello)
+        {
+            if refreshed && !self.wait_parked(Duration::from_secs(2), until)? {
+                return Err(Error::Deadline);
+            }
+            let idle = self.recovery_idle(hello, until)?;
+            // Recheck after the idle observation: the job may just have
+            // finished and published a plan since the previous inventory.
+            *hello = self.recovery_hello(payload, until)?;
+            let app = self.app.as_ref().ok_or(Error::Closed)?;
+            if app.orin_changed() {
+                return Err(Error::Contract("Orin selection changed during recovery"));
+            }
+            self.report("loading", "hello", Some(hello), None);
+            if !jetson_pick::health_error(hello) {
+                if idle
+                    && hello["engine_state"] == "none"
+                    && !jetson_pick::ls2_listed_on_peer(hello)
+                {
+                    self.ls2_failed("orin_engine_unavailable");
+                    break;
+                }
+                self.ls2_stage("building");
+            }
+            refreshed = true;
+        }
+        Ok(())
+    }
+
     /// The worker reports the outcome for the queued driving model, even if
     /// LS2 failed. Only a fresh inventory tells us whether the plan landed.
     pub(super) fn refresh_ls2_cache(
@@ -200,22 +303,9 @@ impl<T: Transport> Client<T> {
         until: Deadline,
         held_on_hello: bool,
     ) -> Result<(), Error> {
-        self.require_upload()?;
-        let deadline = Deadline(until.0.min(Deadline::after(Duration::from_secs(2))?.0));
-        let seq = self.send(1, payload, deadline)?;
-        let hello: Value = serde_json::from_slice(&self.expect_setup(2, seq, deadline)?.payload)?;
-        if hello["protocol"].as_u64() != Some(self.transport.version() as u64)
-            || hello["carrot_host"] != "jetson"
-            || hello["backend"] != "trt"
-            || !crate::physical::legacy_usb_peer(&hello)
-            || hello["carrot_boot_update_v1"] == true
-            || hello["loaded"] != spec.sha256
-            || !hello["cached_models"].is_array()
-        {
+        let hello = self.recovery_hello(payload, until)?;
+        if hello["loaded"] != spec.sha256 {
             return Err(Error::Contract("invalid Orin recovery HELLO"));
-        }
-        if let Some(check) = &self.hello_check {
-            check(&hello)?;
         }
         let cached = jetson_pick::ls2_cached_on_peer(&hello);
         if let Ok(mut status) = self.status.lock() {
@@ -236,10 +326,16 @@ impl<T: Transport> Client<T> {
         }
         // Session._greet clears Session.request. Rebind only the confirmed
         // resident engine before the first warmup frame, never restart LS2.
-        if spec.sha256 == LS2_SHA && !cached {
-            return Err(Error::Contract("LS2 unavailable after recovery HELLO"));
+        if spec.sha256 == LS2_SHA {
+            if !cached {
+                return Err(Error::Contract("LS2 unavailable after recovery HELLO"));
+            }
+            self.ls2_stage("building");
         }
-        let state = self.request_parked_engine(spec, Some(until))?;
+        let (seq, mut state) = self.request_parked_engine(spec, Some(until))?;
+        if spec.sha256 == LS2_SHA {
+            state = self.wait_ls2(spec, state, Some(seq), until)?;
+        }
         if !matches!(Self::verified_orin(state, spec)?, OrinEngine::Ready(_)) {
             return Err(Error::Contract("Orin model changed after recovery HELLO"));
         }
@@ -363,26 +459,83 @@ impl<T: Transport> Client<T> {
         &mut self,
         spec: &ModelSpec,
         until: Option<Deadline>,
-    ) -> Result<Value, Error> {
+    ) -> Result<(u32, Value), Error> {
         self.require_upload()?;
-        let deadline = Deadline::after(Duration::from_secs(60))?;
+        let deadline = Deadline::after(if spec.sha256 == LS2_SHA {
+            LOAD_TIMEOUT
+        } else {
+            Duration::from_secs(60)
+        })?;
         let deadline = until.map_or(deadline, |until| Deadline(until.0.min(deadline.0)));
         let request =
             json!({"sha256":spec.sha256,"nbytes":spec.nbytes,"frame_skip":spec.frame_skip});
+        deadline.remaining()?;
         let seq = self.send(
             3,
             &serde_json::to_vec(&request)?,
             Deadline(deadline.0.min(Deadline::after(Duration::from_secs(2))?.0)),
         )?;
         let reply = self.expect_setup(4, seq, deadline)?;
-        Ok(serde_json::from_slice(&reply.payload)?)
+        Ok((seq, serde_json::from_slice(&reply.payload)?))
+    }
+
+    pub(super) fn engine_progress(&self, payload: &[u8]) {
+        if let Ok(progress) = serde_json::from_slice::<Value>(payload) {
+            if let Some(fraction) = progress["frac"].as_f64() {
+                if let Ok(mut status) = self.status.lock() {
+                    status["preparation"]["fraction"] = json!(fraction.clamp(0., 1.));
+                }
+            }
+        }
+    }
+
+    // A queued LS2 request can first report another engine's preload. New
+    // hosts start LS2 themselves. Older ones may only announce that preload's
+    // completion. Reassert LS2 once, while parked, within the original budget.
+    pub(super) fn wait_ls2(
+        &mut self,
+        spec: &ModelSpec,
+        mut state: Value,
+        mut seq: Option<u32>,
+        until: Deadline,
+    ) -> Result<Value, Error> {
+        let mut reissued = false;
+        while preparing(&state) {
+            self.require_upload()?;
+            let msg = self.receive_setup(until)?;
+            match msg.header.kind {
+                4 if msg.header.sequence == 0 || Some(msg.header.sequence) == seq => {
+                    let next: Value = serde_json::from_slice(&msg.payload)?;
+                    if next["sha256"] == spec.sha256 {
+                        state = next;
+                    } else if !reissued
+                        && next["state"] == "ready"
+                        && next["sha256"].as_str().is_some_and(super::valid_sha)
+                        && next["sha256"] == state["sha256"]
+                    {
+                        let (retry, reply) = self.request_parked_engine(spec, Some(until))?;
+                        seq = Some(retry);
+                        state = reply;
+                        reissued = true;
+                    } else if Some(msg.header.sequence) == seq {
+                        state = next;
+                    }
+                }
+                7 => self.engine_progress(&msg.payload),
+                14 => return Err(Error::Contract("preparation peer error")),
+                _ => {}
+            }
+        }
+        Ok(state)
     }
 
     pub(super) fn install_ls2(&mut self, spec: &ModelSpec, url: &str) -> Result<OrinEngine, Error> {
-        let mut state = self.request_parked_engine(spec, None)?;
+        let (seq, mut state) = self.request_parked_engine(spec, None)?;
+        let mut reply_seq = Some(seq);
         let mut downloaded = None;
         let mut deadline = Deadline::after(BUILD_TIMEOUT)?;
         loop {
+            state = self.wait_ls2(spec, state, reply_seq, deadline)?;
             self.require_upload()?;
             if state["sha256"] != spec.sha256 {
                 return Ok(OrinEngine::Unavailable("orin_engine_rejected"));
@@ -408,39 +561,17 @@ impl<T: Transport> Client<T> {
                     };
                     // Reconfirm after a long download. Never upload into a
                     // different request, or restart a build already in flight.
-                    state = self.request_parked_engine(spec, None)?;
+                    let (seq, reply) = self.request_parked_engine(spec, None)?;
+                    reply_seq = Some(seq);
+                    state = reply;
                     if state["sha256"] == spec.sha256 && state["state"] == "need_upload" {
                         self.ls2_stage("uploading");
                         state = self.upload_model(&path, spec, &state)?;
+                        reply_seq = None;
                     }
                     downloaded = Some(path);
                     self.ls2_stage("building");
                     deadline = Deadline::after(BUILD_TIMEOUT)?;
-                }
-                Some("building" | "loading") => {
-                    // The worker publishes PROGRESS (7) and a final, unsolicited
-                    // ENGINE_RESP (sequence 0). Neither extends the deadline.
-                    let msg = self.receive_setup(deadline)?;
-                    match msg.header.kind {
-                        4 if msg.header.sequence == 0 => {
-                            let next: Value = serde_json::from_slice(&msg.payload)?;
-                            if next["sha256"] == spec.sha256 {
-                                state = next;
-                            }
-                        }
-                        7 => {
-                            if let Ok(progress) = serde_json::from_slice::<Value>(&msg.payload) {
-                                if let Some(fraction) = progress["frac"].as_f64() {
-                                    if let Ok(mut status) = self.status.lock() {
-                                        status["preparation"]["fraction"] =
-                                            json!(fraction.clamp(0., 1.));
-                                    }
-                                }
-                            }
-                        }
-                        14 => return Ok(OrinEngine::Unavailable("orin_engine_error")),
-                        _ => {}
-                    }
                 }
                 _ => return Ok(OrinEngine::Unavailable("orin_engine_unavailable")),
             }

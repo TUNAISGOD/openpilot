@@ -136,6 +136,20 @@ pub enum Outcome {
     Failed { code: String, detail: String },
 }
 
+/// Raw reply handed off by the driving loop so half-precision decoding runs on
+/// the auxiliary caller thread rather than stalling driving frames.
+enum PendingOutcome {
+    Done {
+        head: Value,
+        blob: Vec<u8>,
+        half: bool,
+    },
+    Failed {
+        code: String,
+        detail: String,
+    },
+}
+
 // Classify by the digest computed by the owner, never a client-supplied
 // filename or priority. The driving RPC is serviced ahead of this entire hub.
 const STRIP_V4: &str = "4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb";
@@ -176,6 +190,10 @@ struct Budget {
 }
 
 impl Budget {
+    fn current(self, inner: &Inner, epoch: u64) -> bool {
+        inner.live && inner.epoch == epoch && self.valid(inner, crate::now_ns())
+    }
+
     fn valid(self, inner: &Inner, now: u64) -> bool {
         now < self.deadline
             && self
@@ -211,7 +229,7 @@ impl Inner {
             }
             results.insert(
                 job.id,
-                failed("expired", "frame or primary session expired"),
+                pending_failed("expired", "frame or primary session expired"),
             );
             false
         });
@@ -219,7 +237,10 @@ impl Inner {
             if valid(*budget) {
                 return true;
             }
-            results.insert(id, failed("expired", "frame or primary session expired"));
+            results.insert(
+                id,
+                pending_failed("expired", "frame or primary session expired"),
+            );
             false
         });
     }
@@ -268,7 +289,7 @@ struct Inner {
     primary: Primary,
     prefer_ready: bool,
     upload_cursor: usize,
-    results: HashMap<u64, Outcome>,
+    results: HashMap<u64, PendingOutcome>,
     next_id: u64,
 }
 
@@ -278,21 +299,35 @@ pub struct Hub {
     changed: Condvar,
 }
 
+const U8_TO_F32: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32) / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// `input` (float32 bytes) as uint8 when every value is a byte / 255, as
 /// xiaoge prepares its images; None when any is not, so it goes as float32.
 fn exact_u8(input: &[u8]) -> Option<Vec<u8>> {
     if input.len() % 4 != 0 {
         return None;
     }
-    input
-        .chunks_exact(4)
-        .map(|b| {
-            let value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let byte = (value * 255.0).round();
-            ((0.0..=255.0).contains(&byte) && f32::from(byte as u8) / 255.0 == value)
-                .then_some(byte as u8)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(input.len() / 4);
+    for b in input.chunks_exact(4) {
+        let value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if !(0.0..=1.0).contains(&value) {
+            return None;
+        }
+        let byte = (value * 255.0 + 0.5) as usize;
+        if byte > 255 || U8_TO_F32[byte] != value {
+            return None;
+        }
+        out.push(byte as u8);
+    }
+    Some(out)
 }
 
 /// IEEE half to single precision, every value (subnormals, infinities, NaN).
@@ -326,6 +361,13 @@ fn f16_to_f32_bytes(blob: &[u8]) -> Vec<u8> {
 
 fn failed(code: &str, detail: impl Into<String>) -> Outcome {
     Outcome::Failed {
+        code: code.into(),
+        detail: detail.into(),
+    }
+}
+
+fn pending_failed(code: &str, detail: impl Into<String>) -> PendingOutcome {
+    PendingOutcome::Failed {
         code: code.into(),
         detail: detail.into(),
     }
@@ -377,7 +419,7 @@ impl Hub {
             for id in ids {
                 inner
                     .results
-                    .insert(id, failed("unavailable", "the App link closed"));
+                    .insert(id, pending_failed("unavailable", "the App link closed"));
             }
         }
         drop(guard);
@@ -652,9 +694,7 @@ impl Hub {
             Err(error) => return failed("encode", error.to_string()),
         };
         let mut inner = self.lock();
-        if !inner.live
-            || inner.epoch != epoch
-            || !budget.valid(&inner, crate::now_ns())
+        if !budget.current(&inner, epoch)
             || !inner
                 .models
                 .get(&sha)
@@ -677,10 +717,11 @@ impl Hub {
             }
             keep
         });
-        for id in superseded {
-            inner
-                .results
-                .insert(id, failed("superseded", "a newer frame replaced it"));
+        for old_id in superseded {
+            inner.results.insert(
+                old_id,
+                pending_failed("superseded", "a newer frame replaced it"),
+            );
         }
         inner.waiting.push_back(Job {
             id,
@@ -690,11 +731,25 @@ impl Hub {
         });
         self.changed.notify_all();
         loop {
-            if let Some(outcome) = inner.results.remove(&id) {
-                if inner.epoch != epoch || !inner.live || !budget.valid(&inner, crate::now_ns()) {
+            if let Some(pending) = inner.results.remove(&id) {
+                let current = budget.current(&inner, epoch);
+                drop(inner);
+                if !current {
                     return failed("unavailable", "auxiliary session changed");
                 }
-                return outcome;
+                return match pending {
+                    PendingOutcome::Done {
+                        head,
+                        blob,
+                        half: true,
+                    } => self.finish_half(head, &blob, epoch, budget),
+                    PendingOutcome::Done {
+                        head,
+                        blob,
+                        half: false,
+                    } => Outcome::Done { head, blob },
+                    PendingOutcome::Failed { code, detail } => Outcome::Failed { code, detail },
+                };
             }
             let now = Instant::now();
             if now >= deadline {
@@ -710,6 +765,19 @@ impl Hub {
         }
     }
 
+    // Decode outside the hub lock. A disconnect, primary change or frame
+    // expiry during conversion must still invalidate the result.
+    fn finish_half(&self, head: Value, half: &[u8], epoch: u64, budget: Budget) -> Outcome {
+        if half.len() % 2 != 0 {
+            return failed("failed", "truncated float16 response");
+        }
+        let blob = f16_to_f32_bytes(half);
+        if !budget.current(&self.lock(), epoch) {
+            return failed("unavailable", "auxiliary session changed");
+        }
+        Outcome::Done { head, blob }
+    }
+
     /// Select at most one message. Round-robin model transfers share the
     /// available slots with waiting inference requests.
     pub fn next_outbound(&self) -> Option<(u16, Vec<u8>)> {
@@ -722,7 +790,12 @@ impl Hub {
             return None;
         }
         let now = crate::now_ns();
+        let pending = inner.results.len();
         inner.discard_expired(now);
+        if inner.results.len() != pending {
+            // The primary lease can expire before the caller's own timeout.
+            self.changed.notify_all();
+        }
         let scoped_allowed = inner.token(now).is_some();
         // StripNet and scoped visual BSD outrank background model uploads.
         // Keep alternating other ready work with uploads.
@@ -830,7 +903,7 @@ impl Hub {
                     for id in ids {
                         inner
                             .results
-                            .insert(id, failed("model_failed", detail.clone()));
+                            .insert(id, pending_failed("model_failed", detail.clone()));
                     }
                 }
             }
@@ -848,13 +921,10 @@ impl Hub {
                     if let Some(fields) = head.as_object_mut() {
                         fields.remove("outputs_dtype");
                     }
-                    Outcome::Done {
+                    PendingOutcome::Done {
                         head,
-                        blob: if half {
-                            f16_to_f32_bytes(blob)
-                        } else {
-                            blob.to_vec()
-                        },
+                        blob: blob.to_vec(),
+                        half,
                     }
                 } else {
                     // Only the local scheduler may authorize a CPU fallback.
@@ -862,7 +932,7 @@ impl Hub {
                         Some("slot_busy") | None => "failed",
                         Some(code) => code,
                     };
-                    failed(code, head["detail"].as_str().unwrap_or_default())
+                    pending_failed(code, head["detail"].as_str().unwrap_or_default())
                 };
                 inner.results.insert(id, outcome);
             }
@@ -1023,6 +1093,21 @@ mod tests {
         let mut odd = image.clone();
         odd[..4].copy_from_slice(&0.123f32.to_le_bytes());
         assert!(exact_u8(&odd).is_none());
+        for b in 0..=u8::MAX {
+            let value = f32::from(b) / 255.0;
+            assert_eq!(U8_TO_F32[b as usize].to_bits(), value.to_bits());
+            assert!(exact_u8(&value.next_up().to_le_bytes()).is_none());
+            assert!(exact_u8(&value.next_down().to_le_bytes()).is_none());
+        }
+        // The old numeric equality also accepts either sign of zero as pixel 0.
+        assert_eq!(exact_u8(&(-0.0f32).to_le_bytes()), Some(vec![0]));
+        assert_eq!(exact_u8(&[]), Some(vec![]));
+        for tail in 1..=3 {
+            assert!(exact_u8(&image[..image.len() - tail]).is_none());
+        }
+        for bad in [-0.1f32, 1.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(exact_u8(&bad.to_le_bytes()).is_none());
+        }
         for (half, value) in [
             (0x3c00u16, 1.0f32),
             (0xc000, -2.0),
@@ -1117,7 +1202,7 @@ mod tests {
         let reply = encode(&json!({"id":8,"ok":false,"error":"slot_busy"}), &[]).unwrap();
         hub.deliver(MSG_RESP, &reply);
         assert!(
-            matches!(hub.lock().results.remove(&8), Some(Outcome::Failed{code,..}) if code == "failed")
+            matches!(hub.lock().results.remove(&8), Some(PendingOutcome::Failed{code,..}) if code == "failed")
         );
     }
 
@@ -1254,6 +1339,148 @@ mod tests {
         assert_eq!(hub.next_outbound().unwrap(), (MSG_REQ, vec![3]));
         let (_, last) = hub.next_outbound().unwrap();
         assert_eq!(decode(&last).unwrap().0["offset"], CHUNK);
+    }
+
+    #[test]
+    fn slot_expiry_wakes_the_scoped_caller_before_its_request_timeout() {
+        let (_dir, path) = model();
+        let hub = Arc::new(Hub::default());
+        hub.set_peer(true, true, true);
+        hub.primary_started([5; 16]);
+        hub.refresh_primary(&crate::rpc::encode_generation([5; 16]), crate::now_ns());
+        let request = JetsonRequest {
+            epoch: hub.lock().token(crate::now_ns()).unwrap(),
+            cpu_on_busy: false,
+            expires_ns: u64::MAX,
+        };
+        // Control expiry explicitly, independently of scheduler timing.
+        hub.lock().primary.until = u64::MAX;
+        let run =
+            move |hub: &Hub| hub.run_scoped(&path, vec![], vec![0; 4], MAX_WAIT, Some(request));
+        assert!(matches!(run(&hub), Outcome::Failed {code,..} if code == "loading"));
+        let (_, load) = hub.next_outbound().unwrap();
+        let head = decode(&load).unwrap().0;
+        hub.deliver(MSG_STATE, &state(head["sha256"].as_str().unwrap(), "ready"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let hub = Arc::clone(&hub);
+            thread::spawn(move || tx.send(run(&hub)).unwrap())
+        };
+        let (mut inner, _) = hub
+            .changed
+            .wait_timeout_while(hub.lock(), Duration::from_secs(1), |inner| {
+                inner.waiting.is_empty()
+            })
+            .unwrap();
+        assert_eq!(inner.waiting.len(), 1);
+        inner.primary.until = 0;
+        drop(inner);
+        assert!(hub.next_outbound().is_none());
+        let response = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(response, Outcome::Failed {code,..} if code == "unavailable"));
+        assert!(hub.lock().results.is_empty());
+    }
+
+    #[test]
+    fn half_outputs_require_a_complete_value_and_a_still_current_session() {
+        let hub = Hub::default();
+        hub.set_peer(true, true, true);
+        let epoch = hub.lock().epoch;
+        let budget = Budget {
+            deadline: u64::MAX,
+            primary: None,
+        };
+        let finish = |bytes: &[u8], budget| hub.finish_half(json!({}), bytes, epoch, budget);
+        assert!(matches!(finish(&[0], budget), Outcome::Failed {code,..} if code == "failed"));
+        let half = 0x3c00u16.to_le_bytes();
+        assert!(matches!(finish(&half, budget), Outcome::Done { .. }));
+        for stale in [
+            Budget {
+                deadline: crate::now_ns(),
+                ..budget
+            },
+            Budget {
+                primary: Some(1),
+                ..budget
+            },
+        ] {
+            assert!(
+                matches!(finish(&half, stale), Outcome::Failed {code,..} if code == "unavailable")
+            );
+        }
+        hub.set_live(false);
+        hub.set_peer(true, true, true);
+        assert!(
+            matches!(finish(&half, budget), Outcome::Failed {code,..} if code == "unavailable")
+        );
+    }
+
+    #[test]
+    fn compact_job_encodes_u8_and_decodes_f16_off_driving_thread() {
+        let (_dir, path) = model();
+        let hub = Arc::new(Hub::default());
+        hub.set_link(true, true);
+        let _ = hub.run(&path, vec![], vec![0; 4], Duration::from_millis(1));
+        let (_, load) = hub.next_outbound().unwrap();
+        let sha = decode(&load).unwrap().0["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        hub.deliver(MSG_STATE, &state(&sha, "ready"));
+
+        let input: Vec<u8> = [0u8, 128, 255]
+            .into_iter()
+            .flat_map(|b| (f32::from(b) / 255.0).to_le_bytes())
+            .collect();
+        let worker = {
+            let hub = Arc::clone(&hub);
+            let path = path.clone();
+            thread::spawn(move || hub.run(&path, vec!["out".into()], input, Duration::from_secs(2)))
+        };
+        let request = loop {
+            if let Some(message) = hub.next_outbound() {
+                break message;
+            }
+            assert!(
+                !worker.is_finished(),
+                "auxiliary caller exited before MSG_REQ"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(request.0, MSG_REQ);
+        let (head, payload_input) = decode(&request.1).unwrap();
+        assert_eq!(head["input"], "u8");
+        assert_eq!(head["outputs_dtype"], "f16");
+        assert_eq!(payload_input, [0u8, 128, 255]);
+
+        // Reply in float16 (1.0 = 0x3c00, -2.0 = 0xc000); Hub::run restores float32.
+        let half_blob: Vec<u8> = [0x3c00u16, 0xc000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let reply = encode(
+            &json!({
+                "id": head["id"],
+                "ok": true,
+                "outputs_dtype": "f16",
+                "outputs": [{"name": "out", "shape": [2]}]
+            }),
+            &[&half_blob],
+        )
+        .unwrap();
+        hub.deliver(MSG_RESP, &reply);
+        match worker.join().unwrap() {
+            Outcome::Done { head, blob } => {
+                assert!(head.get("outputs_dtype").is_none());
+                let expected: Vec<u8> = [1.0f32, -2.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                assert_eq!(blob, expected);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

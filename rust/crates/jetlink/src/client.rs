@@ -964,6 +964,9 @@ impl<T: Transport> Client<T> {
             if message.header.kind == 14 {
                 return Err(Error::Contract("preparation peer error"));
             }
+            if kind == 4 && message.header.kind == 7 && self.jetson_peer {
+                self.engine_progress(&message.payload);
+            }
         }
     }
     fn connect_inner(&mut self) -> Result<Identity, Error> {
@@ -1003,6 +1006,10 @@ impl<T: Transport> Client<T> {
             if message.header.kind == 14 {
                 return Ok(OrinEngine::Unavailable("orin_engine_error"));
             }
+            if message.header.kind == 7 {
+                self.engine_progress(&message.payload);
+                continue;
+            }
             // The worker can repeat the previous attempt's failure on
             // sequence zero. Wait for the retry's own reply first.
             if message.header.kind != 4
@@ -1014,17 +1021,30 @@ impl<T: Transport> Client<T> {
             let Ok(state) = serde_json::from_slice::<Value>(&message.payload) else {
                 return Ok(OrinEngine::Unavailable("orin_engine_error"));
             };
+            let state = if pick.spec.sha256 == crate::jetson_pick::LS2_SHA
+                && self.app.as_ref().is_some_and(|app| app.parked_setup)
+                && (message.header.sequence == seq || state["sha256"] == pick.spec.sha256)
+            {
+                match self.wait_ls2(&pick.spec, state, Some(seq), deadline) {
+                    Err(Error::Contract("preparation peer error")) => {
+                        return Ok(OrinEngine::Unavailable("orin_engine_error"));
+                    }
+                    result => result?,
+                }
+            } else {
+                state
+            };
             if state["sha256"] == pick.spec.sha256 {
                 match state["state"].as_str() {
                     Some("ready") => return Self::verified_orin(state, &pick.spec),
-                    Some("loading" | "building") => waiting_for_retry_reply = false,
+                    Some("loading" | "building" | "warming") => waiting_for_retry_reply = false,
                     Some("failed") if ls2::memory_failure(&state) => {
                         // The host frees the previous engine's memory late.
                         // Asking for another model at once only fails again.
                         let Some(wait) = waits.next() else {
                             return Ok(OrinEngine::Unavailable("orin_engine_unavailable"));
                         };
-                        if !self.wait_for_memory(*wait, deadline)? {
+                        if !self.wait_parked(*wait, deadline)? {
                             return Ok(OrinEngine::Unavailable("orin_engine_unavailable"));
                         }
                         if pick.spec.sha256 == crate::jetson_pick::LS2_SHA {
@@ -1051,6 +1071,12 @@ impl<T: Transport> Client<T> {
                     _ => return Ok(OrinEngine::Unavailable("orin_engine_unavailable")),
                 }
             } else if message.header.sequence == seq {
+                if ls2::preparing(&state) {
+                    // Another engine is still finishing its preload or build on
+                    // the host before serving our queued request; keep waiting.
+                    waiting_for_retry_reply = false;
+                    continue;
+                }
                 let reason = if state["state"] == "ready" {
                     "orin_engine_rejected"
                 } else {
@@ -1146,8 +1172,9 @@ impl<T: Transport> Client<T> {
             app.orin_key = Some(crate::jetson_pick::read(&app.cache)?);
             // Reject an unreadable prior approval before switching engines.
             crate::selection::approved(&app.cache)?;
-            let mut installed = if restore_until.is_some() {
+            let mut installed = if let Some(until) = restore_until {
                 self.require_upload()?;
+                self.wait_ls2_inventory(&payload, &mut hello, until)?;
                 None
             } else {
                 self.ensure_ls2(&mut hello, parked)?
@@ -1185,10 +1212,13 @@ impl<T: Transport> Client<T> {
                     OrinEngine::Ready(state)
                 } else {
                     // EngineHost._serve_pending starts this exact request once
-                    // the outstanding build frees the GPU. Do not replace it
-                    // with another choice at the normal 60-second load limit.
-                    let deadline =
-                        restore_until.unwrap_or(Deadline::after(Duration::from_secs(60))?);
+                    // the outstanding build frees the GPU. Give LS2 a longer
+                    // load window and never fall back to Springbok on timeout.
+                    let deadline = restore_until.unwrap_or(Deadline::after(if ls2 && parked {
+                        ls2::LOAD_TIMEOUT
+                    } else {
+                        Duration::from_secs(60)
+                    })?);
                     self.prepare_orin(&candidate, deadline)?
                 };
                 match engine {
@@ -1205,7 +1235,9 @@ impl<T: Transport> Client<T> {
                         chosen = Some(candidate);
                         break;
                     }
-                    OrinEngine::Unavailable("orin_engine_timeout") if restore_until.is_some() => {
+                    OrinEngine::Unavailable("orin_engine_timeout")
+                        if restore_until.is_some() || ls2 =>
+                    {
                         return Err(Error::Deadline);
                     }
                     OrinEngine::Unavailable(reason) => {
@@ -1228,6 +1260,16 @@ impl<T: Transport> Client<T> {
                         hello["loaded"] = Value::Null;
                     }
                 }
+            }
+            if choices.ls2_requested
+                && !choices.ls2_warmup_failed
+                && !parked
+                && crate::jetson_pick::ls2_cached_on_peer(&hello)
+                && chosen
+                    .as_ref()
+                    .is_none_or(|model| model.spec.sha256 != crate::jetson_pick::LS2_SHA)
+            {
+                self.app.as_mut().ok_or(Error::Closed)?.ls2_pending = true;
             }
             chosen
         } else {
