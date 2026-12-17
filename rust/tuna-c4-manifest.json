@@ -1,7 +1,7 @@
 {
   "archive": {
-    "sha256": "ba0b0e80e616df379224da0abf572a629315c91816e16c45b1fab0319e8e1c2e",
-    "size": 261334471
+    "sha256": "ff92c36172d278f3a78b5ec1d68991989dd0abb1081e0386b63c5af30d4a43fc",
+    "size": 261325868
   },
   "binaries": {
     "bridge": {
@@ -85,8 +85,8 @@
       "size": 16421968
     },
     "openpilot-ccnc-lane-type": {
-      "sha256": "efbd2b42c8007bd51c62f4014281799b87d773e586b7c3502b91a9025a04a4f5",
-      "size": 1748376
+      "sha256": "8f6f53c034acac69c7528c4e036162eb0fedad3de825808a4918f308e5a6f7a4",
+      "size": 1750552
     },
     "openpilot-ccnc-mapd": {
       "sha256": "ad08c3e0e4b2433c5d1c4cc482c77dbbe3b16400bb5e6efffb0516f0b6779a53",
@@ -373,7 +373,7 @@
   "device": "comma4-agnos",
   "device_inputs_sha256": "25f10cbca45ea2330bf08466eb40c5ac65675a89f3c3a837ad4f6d1b98a6fbf3",
   "schema": 1,
-  "source_commit": "08ad02386c4fd7fba92131e8d1c6faa67509260e",
+  "source_commit": "603e28db9b2edd7de4f48859bcdd711540c8543c",
   "target": "aarch64-unknown-linux-gnu",
-  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-08ad02386c4fd7fba92131e8d1c6faa67509260e/tuna-c4.tar.gz"
+  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-603e28db9b2edd7de4f48859bcdd711540c8543c/tuna-c4.tar.gz"
 }
