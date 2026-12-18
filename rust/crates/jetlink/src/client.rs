@@ -308,26 +308,23 @@ impl<T: Transport> Client<T> {
             }
             value["preparation"] = json!({"stage":stage});
             if let Some(peer) = peer {
-                let cached =
-                    self.transport.gadget() && crate::jetson_pick::ls2_cached_on_peer(peer);
-                value["orin_ls2_cached"] = json!(cached);
-                value["orin_ls2_error"] = Value::Null;
-                value["orin_ls2_stage"] = json!(cached.then_some("cached"));
                 // While loading there may be no fresh STATE or inference
                 // telemetry yet. Keep a negative HELLO visible to selectors.
                 let unhealthy = self.transport.gadget()
                     && peer["carrot_host"] == "jetson"
                     && crate::jetson_pick::health_error(peer);
                 value["orin_hello_error"] = json!(unhealthy);
+                let listed =
+                    self.transport.gadget() && crate::jetson_pick::ls2_listed_on_peer(peer);
+                let cached = listed && !unhealthy;
+                value["orin_ls2_cached"] = json!(cached);
+                value["orin_ls2_error"] = Value::Null;
+                value["orin_ls2_stage"] = json!(cached.then_some("cached"));
                 if unhealthy {
                     value["orin_ls2_stage"] = json!("failed");
                     value["orin_ls2_error"] = json!("orin_engine_unavailable");
                 }
-                value["orin_ls2_health_hold"] = json!(
-                    !cached
-                        && self.transport.gadget()
-                        && crate::jetson_pick::ls2_listed_on_peer(peer)
-                );
+                value["orin_ls2_health_hold"] = json!(listed && unhealthy);
                 value["orin_springbok_error"] = Value::Null;
                 value["orin_springbok_cached"] = json!(
                     self.transport.gadget() && crate::jetson_pick::springbok_cached_on_peer(peer)
@@ -1224,6 +1221,9 @@ impl<T: Transport> Client<T> {
                 if let Ok(mut status) = self.status.lock() {
                     status["orin_springbok_error"] = json!("orin_warmup_failed");
                 }
+            }
+            if choices.wait_for_ls2 {
+                return Err(self.ls2_host_recovering(&hello));
             }
             let mut chosen = choices.fallback;
             for candidate in [choices.ls2, choices.springbok, choices.t6w5]

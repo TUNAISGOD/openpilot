@@ -308,6 +308,9 @@ impl<T: Transport> Client<T> {
             return Err(Error::Contract("invalid Orin recovery HELLO"));
         }
         let cached = jetson_pick::ls2_cached_on_peer(&hello);
+        if spec.sha256 == LS2_SHA && !cached && jetson_pick::ls2_listed_on_peer(&hello) {
+            return Err(self.ls2_host_recovering(&hello));
+        }
         if let Ok(mut status) = self.status.lock() {
             status["orin_ls2_cached"] = json!(cached);
             if status["orin_ls2_error"].is_null()
@@ -340,6 +343,22 @@ impl<T: Transport> Client<T> {
             return Err(Error::Contract("Orin model changed after recovery HELLO"));
         }
         Ok(())
+    }
+
+    pub(super) fn ls2_host_recovering(&self, hello: &Value) -> Error {
+        if let Ok(mut status) = self.status.lock() {
+            // The web displays the preparing model by SHA. This is never ready.
+            status["sha256"] = json!(LS2_SHA);
+            status["model"] = json!(LS2_NAME);
+            status["orin_hello_error"] = json!(true);
+            status["orin_springbok_cached"] = json!(jetson_pick::springbok_cached_on_peer(hello));
+            status["orin_ls2_cached"] = json!(false);
+            status["orin_ls2_stage"] = json!("waiting");
+            status["orin_ls2_error"] = Value::Null;
+            status["orin_ls2_health_hold"] = json!(true);
+            status["preparation"] = json!({"stage":"waiting","message":"Jetson 상태 회복 대기 중"});
+        }
+        Error::Contract("orin_ls2_host_recovering")
     }
 
     pub(super) fn ls2_stage(&self, stage: &str) {
@@ -376,21 +395,17 @@ impl<T: Transport> Client<T> {
         let Some(models) = hello["cached_models"].as_array() else {
             return Ok(None);
         };
-        if !self.transport.gadget()
+        // A listed plan needs no provisioning. choices() checks whether
+        // this peer and its current health permit using it.
+        if models.iter().any(|sha| sha == LS2_SHA)
+            || !self.transport.gadget()
             || !self.jetson_peer
-            || hello["backend"] != "trt"
-            || !crate::physical::legacy_usb_peer(hello)
-            || hello["carrot_boot_update_v1"] == true
-            || hello["stateful_v2"] != true
-            || hello["carrot_nav_u8_v1"] != true
+            || !jetson_pick::ls2_capable_peer(hello)
             || jetson_pick::health_error(hello)
         {
             return Ok(None);
         }
         let cache = &self.app.as_ref().ok_or(Error::Closed)?.cache;
-        if jetson_pick::ls2_cached_on_peer(hello) {
-            return Ok(None);
-        }
         if models.len() >= KEEP_PLANS
             || hello
                 .get("cached_artifact_count")

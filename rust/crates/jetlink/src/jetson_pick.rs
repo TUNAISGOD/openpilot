@@ -129,14 +129,18 @@ pub(crate) fn ls2_cached_on_peer(hello: &Value) -> bool {
     !health_error(hello) && ls2_listed_on_peer(hello)
 }
 
+pub(crate) fn ls2_capable_peer(hello: &Value) -> bool {
+    orin_peer(hello)
+        && hello["carrot_boot_update_v1"] != true
+        && hello["carrot_nav_u8_v1"] == true
+        && hello["engine_state"] != "failed"
+}
+
 /// The plan is on the host, whatever the host's current health. The Jetson
 /// reports `error` for 30 s after any engine failure, so an unhealthy HELLO
 /// says nothing lasting about a plan its inventory still lists.
 pub(crate) fn ls2_listed_on_peer(hello: &Value) -> bool {
-    orin_peer(hello)
-        && hello["carrot_boot_update_v1"] != true
-        && hello["carrot_nav_u8_v1"] == true
-        && cached(hello, LS2_SHA)
+    ls2_capable_peer(hello) && cached(hello, LS2_SHA)
 }
 
 pub(crate) fn health_error(value: &Value) -> bool {
@@ -166,6 +170,12 @@ fn engine_error(error: &Value) -> Option<&'static str> {
     }
 }
 
+pub fn waiting_for_ls2_host(link: &Value) -> bool {
+    link["state"] == "loading"
+        && link["orin_hello_error"] == true
+        && link["orin_ls2_stage"] == "waiting"
+}
+
 pub fn springbok_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
     if !parked {
         return Some("orin_park_required");
@@ -173,7 +183,10 @@ pub fn springbok_blocked_reason(link: &Value, parked: bool) -> Option<&'static s
     if springbok_spec().is_err() {
         return Some("orin_contract_unverified");
     }
-    if !ready_usb(link) || link["orin_springbok_cached"] != true {
+    // A parked user can explicitly leave a persistent LS2 health hold.
+    // This only saves a preference. The next HELLO must still verify the engine.
+    let manual_switch = link["transport"] == "usb" && waiting_for_ls2_host(link);
+    if !(ready_usb(link) || manual_switch) || link["orin_springbok_cached"] != true {
         return Some("orin_engine_unavailable");
     }
     engine_error(&link["orin_springbok_error"])
@@ -185,6 +198,10 @@ pub fn ls2_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
     }
     if ls2_spec().is_err() {
         return Some("orin_contract_unverified");
+    }
+    if link["transport"] == "usb" && waiting_for_ls2_host(link) {
+        // The web's generic unavailable message suggests installing the plan.
+        return Some("orin_pending");
     }
     if !ready_usb(link) || link["orin_ls2_cached"] != true {
         return Some("orin_engine_unavailable");
@@ -285,6 +302,7 @@ pub(crate) struct OrinChoices {
     pub pending: bool,
     pub ls2_requested: bool,
     pub ls2_warmup_failed: bool,
+    pub wait_for_ls2: bool,
     pub ls2: Option<AppPick>,
     pub springbok_requested: bool,
     pub warmup_failed: bool,
@@ -326,13 +344,16 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
         })
     };
     let ls2_warmup_failed = ls2_requested && ls2_warmup_blocked(cache)?;
-    let ls2 = if ls2_requested && !ls2_warmup_failed && ls2_cached_on_peer(hello) {
-        ls2_spec()
-            .ok()
-            .and_then(|spec| pinned(LS2_ID, LS2_NAME, spec))
-    } else {
-        None
-    };
+    let ls2 = (ls2_requested && !ls2_warmup_failed && ls2_listed_on_peer(hello))
+        .then(ls2_spec)
+        .and_then(Result::ok);
+    // Only a temporary health veto on an otherwise usable parked pick
+    // defers the entire fallback chain. Moving reconnects keep their guards.
+    let unhealthy = health_error(hello);
+    let wait_for_ls2 = parked && unhealthy && ls2.is_some();
+    let ls2 = ls2
+        .filter(|_| !unhealthy)
+        .and_then(|spec| pinned(LS2_ID, LS2_NAME, spec));
     let warmup_failed = springbok_requested && cache.join(FAILED_WARMUP).try_exists()?;
     let springbok = if springbok_requested && !warmup_failed && springbok_cached_on_peer(hello) {
         springbok_spec()
@@ -375,6 +396,7 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
         pending,
         ls2_requested,
         ls2_warmup_failed,
+        wait_for_ls2,
         ls2,
         springbok_requested,
         warmup_failed,
@@ -597,6 +619,7 @@ mod tests {
             ("backend", json!("ort")),
             ("device", json!("NVIDIA RTX")),
             ("carrot_boot_update_v1", json!(true)),
+            ("engine_state", json!("failed")),
             ("severity", json!("error")),
             ("telemetry", json!({"carrot_health":{"severity":"error"}})),
             ("stateful_v2", json!(false)),

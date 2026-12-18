@@ -1,5 +1,6 @@
 use openpilot_jetlink::{
     ffs::Session,
+    jetson_pick,
     mobile::{
         self,
         backend::{Cancel, MobileBackend, Options as BackendOptions},
@@ -175,15 +176,27 @@ impl Link {
         Ok(())
     }
 }
+
+fn reconnect_backoff(waiting_for_ls2: bool) -> Duration {
+    if waiting_for_ls2 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
 fn publish_link(
     socket: &Path,
     link: Option<&Link>,
+    ls2_wait: Option<&serde_json::Value>,
     configured: TransportMode,
     state: &str,
     detail: &str,
 ) -> Result<(), Error> {
     let mut value = link
         .and_then(|link| link.status.lock().ok().map(|value| value.clone()))
+        .filter(|value| ls2_wait.is_none() || !value["state"].is_null())
+        .or_else(|| ls2_wait.cloned())
         .unwrap_or_else(|| serde_json::json!({}));
     let transport = if link.is_some_and(|link| link.tcp.load(Ordering::Acquire)) {
         "ios"
@@ -208,7 +221,9 @@ fn publish_link(
     };
     let state = if state == "connecting" && value["state"] == "updating" {
         "updating"
-    } else if state == "connecting" && value["state"] == "loading" {
+    } else if (state == "connecting" && value["state"] == "loading")
+        || (state == "retrying" && jetson_pick::waiting_for_ls2_host(&value))
+    {
         "loading"
     } else {
         state
@@ -373,6 +388,7 @@ fn run() -> Result<(), EntryError> {
     let clock = Instant::now();
     let agnos = Path::new("/AGNOS").is_file();
     let mut link: Option<Link> = None;
+    let mut ls2_wait = None;
     let mut usb_probes = 0usize;
     let mut grace = Duration::from_secs(5);
     let mut failed = false;
@@ -404,6 +420,16 @@ fn run() -> Result<(), EntryError> {
                 .ok_or(Error::Contract("owned Jetlink session missing"))?;
             let selected_tcp = current.tcp.load(Ordering::Acquire);
             let hello_failed = !current.hello.load(Ordering::Acquire);
+            // HELLO runs on the owner worker. Preserve its parked wait across
+            // teardown so the web can still offer an explicit model change.
+            ls2_wait = current
+                .status
+                .lock()
+                .ok()
+                .filter(|status| {
+                    attached && !selected_tcp && jetson_pick::waiting_for_ls2_host(status)
+                })
+                .map(|status| status.clone());
             if attached && selected_tcp && current.session.configured()? {
                 // An established NCM selection never triggers a USB probe until
                 // physical detach; reconnect over the retained cable owner.
@@ -441,8 +467,24 @@ fn run() -> Result<(), EntryError> {
                     }
                 }
             }
-            reconnect_at = Instant::now() + Duration::from_secs(5);
+            reconnect_at = Instant::now() + reconnect_backoff(ls2_wait.is_some());
             failed = false;
+        }
+        if ls2_wait.is_some() {
+            // Web polls every two seconds. Keep the wait visible through cable
+            // discovery, bounded by the same grace window as the USB probe.
+            if !attached
+                || link.as_ref().is_some_and(|current| {
+                    current.hello.load(Ordering::Acquire)
+                        || current.tcp.load(Ordering::Acquire)
+                        || Instant::now() >= reconnect_at + grace
+                })
+            {
+                ls2_wait = None;
+            } else if jetson_pick::read(&cache).is_ok_and(|key| key != jetson_pick::LS2_ID) {
+                ls2_wait = None;
+                reconnect_at = Instant::now();
+            }
         }
         let result = if attached && !failed && Instant::now() >= reconnect_at {
             if owner.enabled() {
@@ -518,6 +560,7 @@ fn run() -> Result<(), EntryError> {
         };
         let attempt_error = result.is_err();
         if let Err(error) = result {
+            ls2_wait = None;
             failed = true;
             failure_detail = error.to_string();
             reconnect_at = Instant::now() + setup_backoff(&failure_detail);
@@ -550,6 +593,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                None,
                 transport_mode,
                 if failed { "blocked" } else { "retrying" },
                 &error.to_string(),
@@ -566,7 +610,7 @@ fn run() -> Result<(), EntryError> {
                 })
                 .unwrap_or_default();
             let ready = server.is_some_and(|s| s.ready.load(Ordering::Acquire));
-            let phase = if !owner.enabled() {
+            let phase = if !owner.enabled() && ls2_wait.is_none() {
                 "OFF"
             } else if ready {
                 "READY"
@@ -579,6 +623,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                ls2_wait.as_ref(),
                 transport_mode,
                 match phase {
                     "OFF" => "waiting",
@@ -593,6 +638,7 @@ fn run() -> Result<(), EntryError> {
             publish_link(
                 &socket,
                 link.as_ref(),
+                None,
                 transport_mode,
                 "blocked",
                 &failure_detail,
@@ -627,6 +673,49 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ls2_wait_survives_usb_teardown_without_advertising_a_ready_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("jetlink.sock");
+        let pending = serde_json::json!({
+            "state":"loading", "peer":{"carrot_host":"jetson"},
+            "orin_ls2_stage":"waiting", "orin_hello_error":true,
+            "orin_springbok_cached":true, "sha256":jetson_pick::LS2_SHA,
+            "preparation":{"stage":"waiting","message":"Jetson 상태 회복 대기 중"}
+        });
+        assert_eq!(reconnect_backoff(true), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(false), Duration::from_secs(5));
+        let status =
+            || openpilot_jetlink::status::read_json(&dir.path().join("carrot-jetlink.json"));
+        publish_link(
+            &socket,
+            None,
+            Some(&pending),
+            TransportMode::Auto,
+            "connecting",
+            "",
+        )
+        .unwrap();
+        let wait = status();
+        assert_eq!(wait["state"], "loading");
+        assert!(wait["generation"].is_null());
+        let diagnostics = openpilot_jetlink::status::diagnostics(
+            &wait,
+            &wait,
+            &serde_json::Value::Null,
+            wait["updated"].as_f64().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnostics.sha256.as_deref(), Some(jetson_pick::LS2_SHA));
+        assert_eq!(diagnostics.preparation["stage"], "waiting");
+        assert!(!diagnostics.active);
+        assert!(jetson_pick::springbok_blocked_reason(&wait, true).is_none());
+        assert!(jetson_pick::springbok_blocked_reason(&wait, false).is_some());
+        publish_link(&socket, None, None, TransportMode::Auto, "waiting", "").unwrap();
+        assert!(status()["preparation"].is_null());
+        assert!(jetson_pick::springbok_blocked_reason(&status(), true).is_some());
+    }
+
     #[test]
     fn controller_conflict_can_recover_after_adb_releases_without_hot_retry() {
         assert_eq!(
