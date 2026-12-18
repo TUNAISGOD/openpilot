@@ -1619,3 +1619,229 @@ fn camera_restore_discards_a_changed_set_speed_during_navigation_loss() {
     drive.cruise.s.v_cruise_kph = super::Number::int(52.);
     drive.expect_clear(45, Driver::default(), 52.);
 }
+
+fn assert_discarded(drive: &Drive) {
+    assert!(matches!(
+        drive.cruise.s.camera_speed_hold,
+        super::CameraSpeedHold::Holding {
+            adjusted: false,
+            restore: super::Restore::Discarded,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn camera_restore_must_finish_before_thirty_seconds_including_lead_wait() {
+    for end in [299, 300, 301] {
+        let mut drive = Drive::tucson();
+        drive.nav(60., Driver::default(), |_| {});
+        drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+        for tick in 0..=end {
+            drive.now = 10. + f64::from(tick) / 10.;
+            let driver = Driver {
+                lead: (tick < end - 30).then_some((20., 40.)),
+                ..Default::default()
+            };
+            let expected = if tick == end && end < 300 { 60. } else { 52. };
+            assert_eq!(
+                drive.nav(48.7, driver, |_| {}),
+                expected,
+                "tick {tick} end {end}"
+            );
+        }
+        if end >= 300 {
+            assert_discarded(&drive);
+            drive.expect_clear(40, Driver::default(), 52.);
+        }
+    }
+}
+
+#[test]
+fn camera_restore_expires_while_stopped_even_if_restart_speed_is_close() {
+    for restart in [10., 52.] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        let stopped = Driver {
+            standstill: true,
+            stop: true,
+            ..Default::default()
+        };
+        for _ in 0..600 {
+            drive.tick();
+            assert_eq!(drive.nav(0., stopped, |_| {}), 52.);
+        }
+        assert_discarded(&drive);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(drive.nav(restart, Driver::default(), |_| {}), 52.);
+        }
+    }
+}
+
+#[test]
+fn camera_restore_deadline_survives_repeated_limits_and_missing_inputs() {
+    for repeat in [false, true] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.now += 25.;
+        if repeat {
+            drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+        }
+        drive.now += 5.;
+        assert_eq!(
+            drive.step(
+                52.,
+                Driver {
+                    override_long: true,
+                    ..Default::default()
+                },
+                None
+            ),
+            52.
+        );
+        assert!(matches!(
+            drive.cruise.s.camera_speed_hold,
+            super::CameraSpeedHold::Tracking {
+                restore: super::Restore::Discarded,
+                ..
+            } | super::CameraSpeedHold::Holding {
+                restore: super::Restore::Discarded,
+                ..
+            }
+        ));
+        drive.expect_clear(40, Driver::default(), 52.);
+        assert_discarded(&drive);
+    }
+}
+
+#[test]
+fn camera_restore_clock_starts_at_clear_not_at_an_unavailable_sample() {
+    let mut drive = Drive::tucson();
+    drive.nav(60., Driver::default(), |_| {});
+    drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+    drive.now += 1.1;
+    assert_eq!(drive.step(52., Driver::default(), None), 52.);
+    drive.now += 31.;
+    drive.expect_clear(30, Driver::default(), 52.);
+    drive.now += 0.2;
+    drive.expect_clear(1, Driver::default(), 60.);
+}
+
+#[test]
+fn camera_restore_returns_the_selection_regardless_of_the_gap_to_ego() {
+    for (selected, road, limit, ego) in [
+        (90., 50, 50, 52.),
+        (60., 50, 52, 48.7),
+        (161., 30, 30, 30.),
+        (120., 50, 52, 52.),
+        (60., 50, 52, 10.),
+    ] {
+        let mut drive = Drive::tucson();
+        let normal = Driver {
+            model: Some(limit as f32),
+            ..Default::default()
+        };
+        let guidance = |mut nav: carrot_man::Builder<'_>| nav.set_n_road_limit_speed(road);
+        assert_eq!(drive.nav(selected, normal, guidance), f64::from(selected));
+        drive.nav(ego, normal, |mut nav| {
+            guidance(nav.reborrow());
+            vehicle_camera(nav, limit);
+        });
+        for tick in 0..=40 {
+            drive.now = 2. + f64::from(tick) / 10.;
+            let expected = if tick < 30 {
+                f64::from(limit)
+            } else {
+                f64::from(selected)
+            };
+            assert_eq!(
+                drive.nav(ego, normal, guidance),
+                expected,
+                "selected {selected}, ego {ego}, tick {tick}"
+            );
+        }
+    }
+}
+
+#[test]
+fn camera_restore_requires_motion_but_can_resume_at_a_crawl_before_expiry() {
+    for restart in [0.6, 10.] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(
+                    0.,
+                    Driver {
+                        standstill: true,
+                        ..Default::default()
+                    },
+                    |_| {}
+                ),
+                52.
+            );
+        }
+        // At 0.4 km/h the rounded cluster speed still reads zero.
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(drive.nav(0.4, Driver::default(), |_| {}), 52.);
+        }
+        for tick in 0..=40 {
+            drive.now = 10. + f64::from(tick) / 10.;
+            assert_eq!(
+                drive.nav(restart, Driver::default(), |_| {}),
+                if tick < 30 { 52. } else { 60. }
+            );
+        }
+    }
+}
+
+#[test]
+fn camera_restore_expiry_blocks_repeats_but_a_new_limit_can_save_again() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    drive.now += 30.;
+    drive.expect_clear(40, Driver::default(), 52.);
+    assert_discarded(&drive);
+    drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+    drive.expect_clear(40, Driver::default(), 52.);
+    assert_discarded(&drive);
+
+    // A new camera can undo its own 52 -> 42 reduction, never the expired 60.
+    drive.nav(52., Driver::default(), |nav| external_camera(nav, 42));
+    drive.expect_clear(30, Driver::default(), 42.);
+    drive.now += 0.2;
+    drive.expect_clear(40, Driver::default(), 52.);
+}
+
+#[test]
+fn camera_restore_near_expiry_still_yields_to_driver_and_session_changes() {
+    for manual in [false, true] {
+        let mut drive = Drive::tucson();
+        drive.hold(90., 50);
+        drive.now += 26.7;
+        drive.expect_clear(30, Driver::default(), 50.);
+        drive.tick();
+        if manual {
+            assert_eq!(
+                drive.nav(52., button(Button::AccelCruise, true), |_| {}),
+                50.
+            );
+            assert_eq!(
+                drive.nav(52., button(Button::AccelCruise, false), |_| {}),
+                51.
+            );
+            drive.expect_clear(40, Driver::default(), 51.);
+        } else {
+            assert_eq!(
+                drive.nav(52., Driver::default(), |mut nav| nav
+                    .set_navi_session_id("changed")),
+                50.
+            );
+            assert_discarded(&drive);
+            drive.expect_clear(40, Driver::default(), 50.);
+        }
+    }
+}

@@ -250,6 +250,7 @@ impl CruiseCarrot {
             observed_road,
             can_valid && !cruise.get_enabled(),
             speed,
+            now,
         );
         speed = self.restore_camera_speed(speed, speed_inputs, now);
         if self.assistant_speed.active() {

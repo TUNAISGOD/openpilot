@@ -51,7 +51,10 @@ impl CameraInput {
 #[derive(Clone, Copy, Default)]
 pub(super) enum Restore {
     AwaitingCap,
-    Saved(Number),
+    Saved {
+        selected: Number,
+        expires_at: Option<f64>,
+    },
     #[default]
     Discarded,
 }
@@ -144,7 +147,10 @@ impl CameraSpeedHold {
                 {
                     if !*adjusted && speed.value > *limit {
                         if matches!(restore, Restore::AwaitingCap) {
-                            *restore = Restore::Saved(speed);
+                            *restore = Restore::Saved {
+                                selected: speed,
+                                expires_at: None,
+                            };
                         }
                         speed = Number::float(*limit);
                     }
@@ -175,6 +181,7 @@ impl CameraSpeedHold {
         road: Option<RoadLimit>,
         stock_disabled: bool,
         speed: Number,
+        now: f64,
     ) {
         let (restore, baseline, limit) = match self {
             Self::Off => return,
@@ -189,12 +196,20 @@ impl CameraSpeedHold {
                 recovery,
                 limit,
                 ..
-            } => (restore, recovery.road_limit, *limit),
+            } => {
+                // Only the first confirmed clearance starts the clock. The
+                // saved selection carries its deadline through same-limit reports.
+                if let Restore::Saved { expires_at, .. } = restore {
+                    expires_at.get_or_insert(now + RESTORE_WINDOW);
+                }
+                (restore, recovery.road_limit, *limit)
+            }
         };
         if stock_disabled
             || baseline.is_none()
             || (road.is_some() && road != baseline)
-            || (matches!(restore, Restore::Saved(_)) && speed.value != limit)
+            || matches!(restore, Restore::Saved { expires_at, .. }
+                if speed.value != limit || expires_at.is_some_and(|end| now >= end))
         {
             *restore = Restore::Discarded;
         }
@@ -275,7 +290,7 @@ impl CruiseCarrot {
         };
         let CameraSpeedHold::Holding {
             adjusted: false,
-            restore: Restore::Saved(selected),
+            restore: Restore::Saved { selected, .. },
             recovery,
             ..
         } = &mut self.s.camera_speed_hold
@@ -322,6 +337,10 @@ impl CruiseCarrot {
         speed
     }
 }
+
+// A prolonged stop or blocked road can make the old selection stale.
+// Count monotonic seconds since release, including time spent stopped.
+const RESTORE_WINDOW: f64 = 30.;
 
 // These windows require successive, fresh source samples. Passage alone never
 // rearms a request, and the model/radar may briefly settle as the cap clears.
