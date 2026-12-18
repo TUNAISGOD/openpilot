@@ -531,3 +531,39 @@ test('LS2 preparation preserves V8 until a parked manual selection and a ready U
   renderLibrary(library);
   assert.equal(editor.querySelector('button'), undefined);
 });
+
+test('a parked LS2 health wait stays visible while the inference socket is unavailable', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson };
+  t.after(() => Object.assign(globalThis, old));
+  const { root, editor } = setupDocument();
+  const ls2 = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav v2 A0', sha256: 'a'.repeat(64), noo: true,
+    stage: 'waiting', available: false, blocked_reason: 'orin_pending' };
+  const springbok = { id: 'springbok-1-0', name: 'Springbok 1.0', sha256: 'b'.repeat(64), available: true };
+  const library = { ...data, reboot_required: false, orin_model: ls2.id, orin_models: [ls2, springbok] };
+  const host = { state: 'loading', transport: 'usb', sha256: ls2.sha256, severity: 'error',
+    preparation: { stage: 'waiting', message: 'Jetson 상태 회복 대기 중' } };
+  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  for (const severity of ['unknown', 'error']) {
+    renderLibrary(library, false, { ...host, severity });
+    assert.match(lines(), /Jetlink host preparing: LS2.*Jetson 상태 회복 대기 중/);
+    assert.match(root.querySelector('p').textContent, /Jetson 상태 회복 대기 중/);
+    assert.doesNotMatch(lines(), /host running|automatically|Preparation failed/);
+  }
+  for (const change of [{ state: 'ready' }, { transport: 'tcp' }, { preparation: { stage: 'building' } }]) {
+    renderLibrary(library, false, { ...host, ...change });
+    assert.doesNotMatch(lines(), /Jetlink host (running|preparing)/);
+  }
+  renderLibrary(library, false, host);
+  const select = editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  assert.equal(select.children[0].disabled, true);
+  assert.equal(select.children[1].disabled, false);
+  const calls = [];
+  globalThis.postJson = async (_url, body) => {
+    calls.push(body);
+    return { library: { ...library, orin_model: body.model } };
+  };
+  select.value = springbok.id;
+  await select.events.change();
+  assert.deepEqual(calls, [{ action: 'orin', model: springbok.id }]);
+  assert.doesNotMatch(lines(), /Jetson 상태 회복 대기 중|host running/);
+});

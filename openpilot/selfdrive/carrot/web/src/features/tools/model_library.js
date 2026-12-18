@@ -111,7 +111,12 @@ function hostLine(library, host) {
   if (!running) return "";
   const peerModel = orinModels(library).find(model => model.sha256 === host.sha256?.toLowerCase());
   const usbOnly = peerModel?.id === SPRINGBOK || peerModel?.id === LS2;
-  if (usbOnly && (host.transport !== "usb" || host.severity === "error" || !["ready", "loading"].includes(host.state))) return "";
+  // While waiting for a healthy HELLO there is no inference socket. Its
+  // connection error must not hide the wait or turn it into a running model.
+  const waiting = peerModel?.id === LS2 && host.state === "loading" && host.preparation?.stage === "waiting";
+  if (waiting && library.orin_model !== LS2) return "";
+  if (usbOnly && (host.transport !== "usb" || !["ready", "loading"].includes(host.state)
+    || (host.severity === "error" && !waiting))) return "";
   const progress = usbOnly && host.state === "ready" ? "" : progressText(host.preparation);
   const preparing = progress || (usbOnly && host.state === "loading");
   return `${t(preparing ? "host_preparing" : "host_running")}: ${running}${progress ? ` · ${progress}` : ""}`;
