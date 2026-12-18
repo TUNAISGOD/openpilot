@@ -615,7 +615,7 @@ impl CruiseCarrot {
         let (pedal_speed, gas_adjusted) =
             self.update_cruise_state(cs, enabled, speed, before_camera)?;
         if cs.get_can_valid() && (explicit || gas_adjusted) {
-            self.s.camera_speed_hold.driver_adjusted();
+            self.s.camera_speed_hold.preserve_selection();
         }
         let (updated, road_increase) = if speed_command && self.s.camera_speed_hold.active() {
             (pedal_speed, false)

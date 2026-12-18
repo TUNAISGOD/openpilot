@@ -33,7 +33,7 @@ fn vehicle_camera(mut nav: carrot_man::Builder<'_>, limit: i32) {
     nav.set_desired_speed(limit);
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Driver {
     button: Option<(Button, bool)>,
     gas: bool,
@@ -42,6 +42,8 @@ struct Driver {
     override_long: bool,
     no_control: bool,
     bad_can: bool,
+    no_cruise: bool,
+    imperial: bool,
     model: Option<f32>,
     no_model: bool,
     lead: Option<(f32, f32)>,
@@ -141,14 +143,21 @@ impl Drive {
         cs.set_gear_shifter(car_state::GearShifter::Drive);
         cs.set_gas_pressed(driver.gas);
         cs.set_brake_pressed(driver.brake);
-        cs.reborrow().init_cruise_state().set_available(true);
+        cs.reborrow()
+            .init_cruise_state()
+            .set_available(!driver.no_cruise);
         if let Some((button, pressed)) = driver.button {
             let mut event = cs.reborrow().init_button_events(1).get(0);
             event.set_type(button);
             event.set_pressed(pressed);
         }
         self.cruise
-            .update_at(cs.reborrow_as_reader(), &self.state, true, self.now)
+            .update_at(
+                cs.reborrow_as_reader(),
+                &self.state,
+                !driver.imperial,
+                self.now,
+            )
             .unwrap();
         self.cruise.project(cs.reborrow()).unwrap();
         self.now += 0.01;
@@ -162,6 +171,13 @@ impl Drive {
     fn tick(&mut self) {
         // Feed separate 10 Hz messages during the recovery windows.
         self.now += 0.09;
+    }
+
+    fn expect_clear(&mut self, ticks: usize, driver: Driver, expected: f64) {
+        for _ in 0..ticks {
+            self.tick();
+            assert_eq!(self.nav(52., driver, |_| {}), expected, "t={}", self.now);
+        }
     }
 
     fn hold(&mut self, speed: f32, limit: i32) {
@@ -179,6 +195,395 @@ fn button(button: Button, pressed: bool) -> Driver {
     Driver {
         button: Some((button, pressed)),
         ..Default::default()
+    }
+}
+
+#[test]
+fn tucson_hda_passage_restores_the_selected_speed_once_after_three_seconds() {
+    // NX4: the stock display stays active when the deceleration reason changes.
+    let mut drive = Drive::tucson();
+    let road = |mut nav: carrot_man::Builder<'_>| nav.set_n_road_limit_speed(50);
+    let clear = |mut nav: carrot_man::Builder<'_>| {
+        road(nav.reborrow());
+        nav.set_vehicle_navi_active(true);
+        nav.set_vehicle_navi_speed(52);
+    };
+    assert_eq!(drive.nav(60., Driver::default(), road), 60.);
+    for desired in [81, 60, 55, 52] {
+        assert_eq!(
+            drive.nav(52., Driver::default(), |mut nav| {
+                road(nav.reborrow());
+                vehicle_camera(nav.reborrow(), 52);
+                nav.set_desired_speed(desired);
+                nav.set_x_spd_count_down(0);
+            }),
+            60.
+        );
+    }
+    for tick in 0..=100 {
+        drive.now = 2. + f64::from(tick) / 10.;
+        let expected = if tick < 30 { 52. } else { 60. };
+        assert_eq!(drive.nav(52., Driver::default(), clear), expected);
+    }
+    assert_eq!(drive.cruise.s.v_cruise_kph.to_string(), "60");
+}
+
+#[test]
+fn input_on_the_restore_frame_keeps_the_new_driver_selection() {
+    for (key, selected) in [(Button::AccelCruise, 53.), (Button::DecelCruise, 51.)] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(29, Driver::default(), 52.);
+        drive.now += 0.1;
+        assert_eq!(drive.nav(52., button(key, true), |_| {}), 52.);
+        assert_eq!(drive.nav(52., button(key, false), |_| {}), selected);
+        drive.expect_clear(40, Driver::default(), selected);
+    }
+
+    // Even an explicit request for the current value cancels the previous one.
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    drive.expect_clear(29, Driver::default(), 52.);
+    drive.tick();
+    assert_eq!(
+        drive.nav(52., Driver::default(), |mut nav| {
+            nav.set_carrot_cmd_index(1);
+            nav.set_carrot_cmd("SPEED");
+            nav.set_carrot_arg("52");
+        }),
+        52.
+    );
+    drive.expect_clear(40, Driver::default(), 52.);
+}
+
+#[test]
+fn pedal_sync_during_hold_cancels_the_restore() {
+    let mut drive = Drive::tucson();
+    drive.cruise.params.put("AutoGasSyncSpeed", b"1").unwrap();
+    drive.hold(60., 52);
+    let gas = Driver {
+        gas: true,
+        override_long: true,
+        ..Default::default()
+    };
+    for _ in 0..40 {
+        assert_eq!(drive.nav(56., gas, |_| {}), 52.);
+    }
+    assert_eq!(drive.nav(56., gas, |_| {}), 56.);
+    drive.expect_clear(40, Driver::default(), 56.);
+}
+
+#[test]
+fn restore_needs_fresh_radar_and_clear_space_for_the_selected_speed() {
+    for blocked in [
+        Driver {
+            lead: Some((20., 38.)),
+            ..Default::default()
+        },
+        Driver {
+            lead: Some((15., 72.)),
+            ..Default::default()
+        },
+        Driver {
+            lead: Some((80., 40.)),
+            ..Default::default()
+        },
+        Driver {
+            lead: Some((f32::NAN, 70.)),
+            ..Default::default()
+        },
+        Driver {
+            no_radar: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(45, blocked, 52.);
+        let clear = Driver {
+            lead: Some((80., 70.)),
+            ..Default::default()
+        };
+        drive.expect_clear(30, clear, 52.);
+        drive.now += 0.2;
+        assert_eq!(drive.nav(52., clear, |_| {}), 60.);
+    }
+}
+
+#[test]
+fn missing_or_untrusted_navigation_cannot_confirm_a_passage() {
+    let mut drive = Drive::tucson();
+    drive.nav(60., Driver::default(), |_| {});
+    drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+    drive.now += 1.1;
+    for _ in 0..45 {
+        drive.tick();
+        assert_eq!(drive.step(52., Driver::default(), None), 52.);
+    }
+    drive.expect_clear(29, Driver::default(), 52.);
+    // Cached Clear frames, invalid camera reports and untrusted owners cannot
+    // advance the window with new radar samples alone.
+    for _ in 0..45 {
+        drive.tick();
+        assert_eq!(drive.step(52., Driver::default(), None), 52.);
+    }
+    for _ in 0..45 {
+        drive.tick();
+        assert_eq!(
+            drive.nav(52., Driver::default(), |mut nav| nav
+                .set_decel_reason("hda")),
+            52.
+        );
+        assert_eq!(
+            drive.nav(52., Driver::default(), |mut nav| nav
+                .set_navi_owner("stale")),
+            52.
+        );
+    }
+    drive.expect_clear(30, Driver::default(), 52.);
+    drive.now += 0.2;
+    assert_eq!(drive.nav(52., Driver::default(), |_| {}), 60.);
+}
+
+#[test]
+fn a_missing_reason_a_section_or_a_lower_navigation_target_blocks_restoration() {
+    for (reason, desired, section) in [
+        ("", 200, false),
+        ("none", 250, false),
+        ("unknown", 200, false),
+        ("road", 200, true),
+        ("section", 90, false),
+        ("route", 55, false),
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(52., Driver::default(), |mut nav| {
+                    nav.set_decel_reason(reason);
+                    nav.set_desired_speed(desired);
+                    nav.set_vehicle_navi_section_active(section);
+                }),
+                52.,
+                "reason={reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stop_or_traffic_light_does_not_count_towards_restore() {
+    for (ego, x_state) in [(0., 0), (35., 3), (0., 5)] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.cruise.s.x_state = x_state;
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(drive.nav(ego, Driver::default(), |_| {}), 52.);
+        }
+        drive.cruise.s.x_state = 2;
+        drive.expect_clear(30, Driver::default(), 52.);
+        drive.now += 0.2;
+        assert_eq!(drive.nav(52., Driver::default(), |_| {}), 60.);
+    }
+}
+
+#[test]
+fn restore_cannot_undo_an_active_negative_model_limit() {
+    let mut drive = Drive::tucson();
+    drive.cruise.params.put("ApplyModelSpeed", b"-100").unwrap();
+    drive.hold(60., 52);
+    drive.expect_clear(
+        40,
+        Driver {
+            model: Some(55.),
+            ..Default::default()
+        },
+        52.,
+    );
+}
+
+#[test]
+fn a_control_or_can_gap_restarts_confirmation_and_cancel_discards_the_selection() {
+    for gap in [
+        Driver {
+            bad_can: true,
+            ..Default::default()
+        },
+        Driver {
+            no_control: true,
+            ..Default::default()
+        },
+        Driver {
+            override_long: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(28, Driver::default(), 52.);
+        drive.now += 0.36;
+        drive.expect_clear(35, gap, 52.);
+        drive.expect_clear(30, Driver::default(), 52.);
+    }
+
+    for end in [
+        button(Button::Cancel, true),
+        Driver {
+            brake: true,
+            ..Default::default()
+        },
+        Driver {
+            disengaged: true,
+            ..Default::default()
+        },
+        Driver {
+            no_cruise: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = Drive::tucson();
+        drive.cruise.params.put("ApplyModelSpeed", b"0").unwrap();
+        drive.hold(60., 52);
+        drive.expect_clear(29, Driver::default(), 52.);
+        drive.tick();
+        assert_eq!(drive.nav(52., end, |_| {}), 52.);
+        assert!(!drive.cruise.s.camera_speed_hold.active());
+        drive.expect_clear(40, Driver::default(), 52.);
+    }
+}
+
+#[test]
+fn a_repeat_restarts_the_window_but_cannot_reapply_a_restored_cap() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    drive.expect_clear(29, Driver::default(), 52.);
+    drive.tick();
+    assert_eq!(
+        drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52)),
+        52.
+    );
+    drive.expect_clear(30, Driver::default(), 52.);
+    drive.now += 0.2;
+    assert_eq!(drive.nav(52., Driver::default(), |_| {}), 60.);
+    for _ in 0..2 {
+        assert_eq!(
+            drive.nav(52., Driver::default(), |nav| external_camera(nav, 52)),
+            60.
+        );
+        drive.expect_clear(40, Driver::default(), 60.);
+    }
+
+    assert_eq!(
+        drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 42)),
+        60.
+    );
+    assert_eq!(drive.nav(42., Driver::default(), |_| {}), 42.);
+    drive.expect_clear(29, Driver::default(), 42.);
+    drive.now += 0.2;
+    drive.expect_clear(10, Driver::default(), 60.);
+}
+
+#[test]
+fn a_new_camera_during_hold_only_restores_its_own_reduction() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    drive.expect_clear(29, Driver::default(), 52.);
+    drive.tick();
+    assert_eq!(
+        drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 42)),
+        52.
+    );
+    drive.expect_clear(30, Driver::default(), 42.);
+    drive.now += 0.2;
+    drive.expect_clear(40, Driver::default(), 52.);
+}
+
+#[test]
+fn a_road_or_navigation_session_change_discards_the_saved_speed() {
+    for new_session in [true, false] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(29, Driver::default(), 52.);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(52., Driver::default(), |mut nav| {
+                    if new_session {
+                        nav.set_navi_session_id("other");
+                    } else {
+                        nav.set_n_road_limit_speed(50);
+                    }
+                }),
+                52.
+            );
+        }
+        drive.expect_clear(40, Driver::default(), 52.);
+    }
+}
+
+#[test]
+fn no_restore_without_a_camera_reduction_or_when_pcm_supplies_speed() {
+    for speed in [50., 52.] {
+        let mut drive = Drive::tucson();
+        drive.hold(speed, 52);
+        drive.expect_clear(40, Driver::default(), f64::from(speed));
+    }
+    for (fingerprint, long, pcm, from_pcm, expected) in [
+        ("KIA_EV4", true, false, "0", 60.),
+        ("HYUNDAI_TUCSON_4TH_GEN", false, false, "0", 60.),
+        ("HYUNDAI_TUCSON_4TH_GEN", true, true, "1", 0.),
+        ("HYUNDAI_TUCSON_4TH_GEN", true, true, "0", 52.),
+    ] {
+        let mut drive = Drive::new(fingerprint, long);
+        drive.cruise.pcm_cruise = pcm;
+        drive
+            .cruise
+            .params
+            .put("SpeedFromPCM", from_pcm.as_bytes())
+            .unwrap();
+        drive.cruise.params.put("ApplyModelSpeed", b"0").unwrap();
+        drive.nav(60., Driver::default(), |_| {});
+        drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+        drive.expect_clear(40, Driver::default(), expected);
+    }
+}
+
+#[test]
+fn imperial_restore_preserves_the_fractional_setting_and_respects_the_maximum() {
+    for maximum in [58., 161.] {
+        let mut drive = Drive::tucson();
+        drive.cruise.params.put("ApplyModelSpeed", b"0").unwrap();
+        let mph = Driver {
+            imperial: true,
+            ..Default::default()
+        };
+        drive.nav(60., mph, |_| {});
+        for pressed in [true, false] {
+            drive.nav(
+                60.,
+                Driver {
+                    imperial: true,
+                    ..button(Button::AccelCruise, pressed)
+                },
+                |_| {},
+            );
+        }
+        let selected = drive.cruise.s.v_cruise_kph;
+        assert_eq!(selected.value, 38. * 1.609344);
+        drive.nav(52., mph, |nav| vehicle_camera(nav, 52));
+        assert_eq!(drive.nav(52., mph, |_| {}), 52.);
+        drive.cruise.s._cruise_speed_max = maximum;
+        drive.expect_clear(29, mph, 52.);
+        drive.now += 0.2;
+        drive.tick();
+        drive.nav(52., mph, |_| {});
+        let expected = selected.clip(5., maximum);
+        assert_eq!(
+            drive.cruise.s.v_cruise_kph.to_string(),
+            expected.to_string()
+        );
     }
 }
 

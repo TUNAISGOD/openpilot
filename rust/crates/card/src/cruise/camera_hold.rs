@@ -1,4 +1,4 @@
-use super::Number;
+use super::{CruiseCarrot, Number};
 use openpilot_cereal::custom_capnp::carrot_man;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -53,11 +53,13 @@ pub(super) enum CameraSpeedHold {
     Tracking {
         limit: f64,
         adjusted: bool,
+        restore: Option<Number>,
         road: Option<RoadLimit>,
     },
     Holding {
         limit: f64,
         adjusted: bool,
+        restore: Option<Number>,
         recovery: Recovery,
     },
 }
@@ -74,21 +76,27 @@ impl CameraSpeedHold {
         road_limit: Option<RoadLimit>,
         manual: bool,
     ) -> Number {
+        // A press can precede the button's speed change by several frames.
+        if manual {
+            self.preserve_selection();
+        }
         match input {
             CameraInput::Limit(limit) => {
-                let adjusted = match self {
+                let (adjusted, restore) = match self {
                     Self::Tracking {
                         limit: previous,
                         adjusted,
+                        restore: pending,
                         ..
                     }
                     | Self::Holding {
                         limit: previous,
                         adjusted,
+                        restore: pending,
                         ..
                     } if *previous == limit => {
-                        // A source handoff or short clear can report the same camera again.
-                        *adjusted || manual
+                        // Keep the selection across handoffs, but restart confirmation.
+                        (*adjusted, *pending)
                     }
                     Self::Tracking {
                         limit: previous,
@@ -98,9 +106,9 @@ impl CameraSpeedHold {
                         if *previous < limit && !manual && !*adjusted {
                             speed = speed.min(Number::float(*previous));
                         }
-                        manual
+                        (manual, None)
                     }
-                    _ => manual,
+                    _ => (manual, None),
                 };
                 let road = match self {
                     Self::Tracking { road, .. } => *road,
@@ -112,6 +120,7 @@ impl CameraSpeedHold {
                 *self = Self::Tracking {
                     limit,
                     adjusted,
+                    restore,
                     road,
                 };
             }
@@ -119,11 +128,13 @@ impl CameraSpeedHold {
                 if let Self::Tracking {
                     limit,
                     adjusted,
+                    restore,
                     road,
                 } = self
                 {
-                    if !manual && !*adjusted {
-                        speed = speed.min(Number::float(*limit));
+                    if !*adjusted && speed.value > *limit {
+                        *restore = Some(speed);
+                        speed = Number::float(*limit);
                     }
                     // Missing data can remove the planner's cap before the
                     // camera disappears. Retain its identity across the gap.
@@ -131,6 +142,7 @@ impl CameraSpeedHold {
                         *self = Self::Holding {
                             limit: *limit,
                             adjusted: *adjusted,
+                            restore: *restore,
                             recovery: Recovery {
                                 road_limit: *road,
                                 ..Default::default()
@@ -143,19 +155,26 @@ impl CameraSpeedHold {
         speed
     }
 
-    pub(super) fn driver_adjusted(&mut self) {
+    // Both a driver adjustment and a completed restore protect the selected
+    // speed from a repeat report of this camera. Keep stale requests blocked.
+    pub(super) fn preserve_selection(&mut self) {
         match self {
-            Self::Tracking { adjusted, .. } => *adjusted = true,
-            Self::Holding {
-                adjusted, recovery, ..
+            Self::Tracking {
+                adjusted, restore, ..
+            }
+            | Self::Holding {
+                adjusted, restore, ..
             } => {
                 *adjusted = true;
-                recovery.model_reference = None;
-                recovery.model = Default::default();
-                recovery.lead = Default::default();
-                recovery.road.reset();
+                *restore = None;
             }
-            Self::Off => {}
+            Self::Off => return,
+        }
+        if let Self::Holding { recovery, .. } = self {
+            *recovery = Recovery {
+                road_limit: recovery.road_limit,
+                ..Default::default()
+            };
         }
     }
 
@@ -188,6 +207,71 @@ impl CameraSpeedHold {
                 lead_requested,
             ),
         }
+    }
+}
+
+impl CruiseCarrot {
+    // Run after buttons, pedal sync, automatic reductions and session cancellation.
+    // Only the camera's own reduction is reversible.
+    pub(super) fn restore_camera_speed(&mut self, speed: Number, inputs: SpeedInputs) -> Number {
+        if self.pcm_cruise || !self.s.camera_speed_hold.active() {
+            return speed;
+        }
+        let outside_range = self.lead_outside_range();
+        let model_limit = if self.s.apply_model_speed < 0. {
+            self.model_speed_target().filter(|_| inputs.model.is_some())
+        } else {
+            None
+        };
+        let CameraSpeedHold::Holding {
+            limit,
+            adjusted: false,
+            restore,
+            recovery,
+        } = &mut self.s.camera_speed_hold
+        else {
+            return speed;
+        };
+        let Some(selected) = *restore else {
+            return speed;
+        };
+        if speed.value != *limit
+            || inputs
+                .road_sample()
+                .is_some_and(|(road, _)| Some(road) != recovery.road_limit)
+        {
+            *restore = None;
+            return speed;
+        }
+
+        // A slow lead also counts as "quiet" for rearming lead requests.
+        // Here require no lead, or one outside the range and moving fast enough.
+        let lead_clear =
+            outside_range && (self.s.d_rel == 0. || self.s.v_lead_kph >= selected.value);
+        let allowed = lead_clear
+            && inputs.nav.is_some_and(|nav| nav.restore_allowed)
+            && self.s.desired_speed >= selected.value
+            && self.s.v_ego_kph_set > 0.
+            && !matches!(self.s.x_state, 3 | 5)
+            && self.s._gas_pressed_count < 0
+            && !self.s._pause_auto_speed_up
+            && !self.s._paddle_decel_active
+            && !self.s._steering_interlock_active
+            && self.s._soft_hold_active == 0
+            && (self.s.apply_model_speed >= 0. || model_limit.is_some_and(|v| v >= selected.value));
+
+        // Holding + a valid nav sample means Clear. The existing road window
+        // and a separate radar window must both advance on fresh timestamps.
+        let radar = inputs.radar.filter(|_| allowed).map(|stamp| ((), stamp));
+        if recovery
+            .clear_lead
+            .observe(radar, QUIET_SECS, MOTION_MAX_AGE)
+            && recovery.road.confirmed(QUIET_SECS)
+        {
+            self.s.camera_speed_hold.preserve_selection();
+            return self.limit_set_speed(selected).min(selected);
+        }
+        speed
     }
 }
 
@@ -230,6 +314,7 @@ pub(super) struct RoadLimit {
 pub(super) struct NavSample {
     stamp: f64,
     source: u64,
+    restore_allowed: bool,
 }
 
 impl NavSample {
@@ -243,9 +328,26 @@ impl NavSample {
         }
         let mut source = DefaultHasher::new();
         (owner, session).hash(&mut source);
+        // Only known non-camera guidance confirms release. An empty reason,
+        // lost guidance, a gas override or a section limit cannot do that.
+        let reason = cm.get_decel_reason().ok()?.to_str().ok()?;
         Some(Self {
             stamp,
             source: source.finish(),
+            restore_allowed: !cm.get_vehicle_navi_section_active()
+                && matches!(
+                    reason,
+                    "road"
+                        | "route"
+                        | "vturn"
+                        | "gap"
+                        | "atc"
+                        | "atc2"
+                        | "hda_curve"
+                        | "hda_ramp"
+                        | "stock_turn"
+                        | "stock_ramp"
+                ),
         })
     }
 }
@@ -280,6 +382,7 @@ impl Increase {
 pub(super) struct Recovery {
     road_limit: Option<RoadLimit>,
     road: Confirmation<RoadLimit>,
+    clear_lead: Confirmation<()>,
     model_reference: Option<f64>,
     model: RequestRecovery,
     lead: RequestRecovery,
@@ -377,7 +480,12 @@ impl<T: Copy + PartialEq> Confirmation<T> {
             stamp
         };
         self.samples = Some((value, first, stamp));
-        stamp - first >= duration
+        self.confirmed(duration)
+    }
+
+    fn confirmed(&self, duration: f64) -> bool {
+        self.samples
+            .is_some_and(|(_, first, last)| last - first >= duration)
     }
 }
 

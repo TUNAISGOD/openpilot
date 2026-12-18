@@ -246,6 +246,7 @@ impl CruiseCarrot {
         {
             self.s.camera_speed_hold = Default::default();
         }
+        speed = self.restore_camera_speed(speed, speed_inputs);
         if self.assistant_speed.active() {
             // A speed request must not enable lateral control.
             self.s._lat_enabled = previous_lat_enabled;

@@ -418,14 +418,11 @@ impl CruiseCarrot {
         }
         Ok((speed, gas_adjusted))
     }
-    pub(super) fn auto_speed_up(
-        &mut self,
-        mut speed: Number,
-        inputs: SpeedInputs,
-        command: bool,
-    ) -> (Number, bool) {
-        let camera_active = self.s.camera_speed_hold.active();
-        let model_target = (self.s.apply_model_speed != 0.).then(|| {
+    pub(super) fn lead_outside_range(&self) -> bool {
+        self.s.d_rel == 0. || self.s.d_rel >= 65.
+    }
+    pub(super) fn model_speed_target(&self) -> Option<f64> {
+        (self.s.apply_model_speed != 0.).then(|| {
             let model = self.s.model_v_kph * self.s.apply_model_speed.abs();
             // carrot capped with `nRoadLimitSpeed * 1.1` unconditionally; with no
             // road limit (0) a negative ApplyModelSpeed set the cruise speed to 0,
@@ -442,10 +439,19 @@ impl CruiseCarrot {
             } else {
                 apply
             }
-        });
+        })
+    }
+    pub(super) fn auto_speed_up(
+        &mut self,
+        mut speed: Number,
+        inputs: SpeedInputs,
+        command: bool,
+    ) -> (Number, bool) {
+        let camera_active = self.s.camera_speed_hold.active();
+        let model_target = self.model_speed_target();
         let limit = self.s.n_road_limit_speed * self.s.auto_speed_upto_road_speed_limit;
         let lead_ceiling = self.s.v_lead_kph + 5.;
-        let lead_outside_range = self.s.d_rel == 0. || self.s.d_rel >= 65.;
+        let lead_outside_range = self.lead_outside_range();
         let increases = if command && camera_active {
             Increase::explicit(inputs)
         } else {
@@ -598,6 +604,7 @@ pub(super) mod tests {
         c.s.camera_speed_hold = super::super::camera_hold::CameraSpeedHold::Tracking {
             limit: 100.,
             adjusted: false,
+            restore: None,
             road: None,
         };
         let inputs = SpeedInputs {
