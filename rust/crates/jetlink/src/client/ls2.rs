@@ -17,7 +17,7 @@ use std::{
 // Older hosts only list models with valid sidecars. That inventory cannot
 // reveal hidden .plan files, so also check the artifact count when offered.
 const KEEP_PLANS: usize = 6;
-const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+pub(super) const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 #[cfg(not(test))]
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
 #[cfg(test)]
@@ -334,7 +334,7 @@ impl<T: Transport> Client<T> {
         }
         let (seq, mut state) = self.request_parked_engine(spec, Some(until))?;
         if spec.sha256 == LS2_SHA {
-            state = self.wait_ls2(spec, state, Some(seq), until)?;
+            state = self.wait_parked_engine(spec, state, Some(seq), until)?;
         }
         if !matches!(Self::verified_orin(state, spec)?, OrinEngine::Ready(_)) {
             return Err(Error::Contract("Orin model changed after recovery HELLO"));
@@ -423,14 +423,19 @@ impl<T: Transport> Client<T> {
             return Ok(None);
         }
         if !parked {
-            app.ls2_pending = true;
+            app.orin_pending = true;
             return Ok(None);
         }
         app.parked_setup = true;
         // Never let the saved choice rely on a stale "loaded" after our probe.
         hello["loaded"] = Value::Null;
         self.ls2_stage("building");
+        self.app.as_mut().ok_or(Error::Closed)?.ls2_installing = true;
         let result = self.install_ls2(&spec, LS2_URL);
+        let app = self.app.as_mut().ok_or(Error::Closed)?;
+        app.ls2_installing = false;
+        // Apply a pick made during the install without another reconnect.
+        app.orin_key = Some(jetson_pick::read(&app.cache)?);
         self.require_upload()?;
         match result {
             Ok(OrinEngine::Ready(state)) => {
@@ -489,10 +494,10 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    // A queued LS2 request can first report another engine's preload. New
-    // hosts start LS2 themselves. Older ones may only announce that preload's
-    // completion. Reassert LS2 once, while parked, within the original budget.
-    pub(super) fn wait_ls2(
+    // A queued request can first report another engine's preload. New
+    // hosts start the requested engine themselves. Older ones may only
+    // announce the preload's completion. Reassert once within budget.
+    pub(super) fn wait_parked_engine(
         &mut self,
         spec: &ModelSpec,
         mut state: Value,
@@ -535,7 +540,7 @@ impl<T: Transport> Client<T> {
         let mut downloaded = None;
         let mut deadline = Deadline::after(BUILD_TIMEOUT)?;
         loop {
-            state = self.wait_ls2(spec, state, reply_seq, deadline)?;
+            state = self.wait_parked_engine(spec, state, reply_seq, deadline)?;
             self.require_upload()?;
             if state["sha256"] != spec.sha256 {
                 return Ok(OrinEngine::Unavailable("orin_engine_rejected"));

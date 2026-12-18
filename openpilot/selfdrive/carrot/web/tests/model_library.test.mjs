@@ -407,6 +407,35 @@ test('Springbok is Orin-only and shows NOO and the reason selection is blocked',
   assert.deepEqual(calls.at(-1), ['/api/egpu/model/library', { action: 'orin', model: 'n16-kr-t6w5' }]);
 });
 
+test('a cached LS2 can be selected directly while N16 is loading without claiming readiness', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const ls2 = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav v2 A0', sha256: 'a'.repeat(64),
+    stage: 'cached', available: true, can_verify: false };
+  const library = { ...data, orin_model: 'n16', orin_models: [data.models[0], ls2] };
+  const host = { state: 'loading', transport: 'usb' };
+  const calls = [];
+  globalThis.postJson = async (_url, body) => {
+    calls.push(body);
+    return { library: { ...library, orin_model: body.model } };
+  };
+  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  renderLibrary(library, true, host);
+  const select = editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  assert.equal(select.value, 'n16');
+  assert.equal(select.children[1].disabled, false);
+  assert.equal(editor.querySelector('button'), undefined);
+  renderLibrary(library, false, { ...host, preparation: { stage: 'load', fraction: 0.75 } });
+  assert.equal(editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0], select);
+  assert.match(lines(), /Select LS2 while parked.*still need verification/);
+  assert.doesNotMatch(lines(), /Ready\.|host running: LS2/);
+  select.value = ls2.id;
+  await select.events.change();
+  assert.deepEqual(calls, [{ action: 'orin', model: ls2.id }]);
+  assert.match(lines(), /Saved Jetson choice: LS2 Nav v2 A0 · waiting for reconnect/);
+});
+
 test('LS2 preparation preserves V8 until a parked manual selection and a ready USB session', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));

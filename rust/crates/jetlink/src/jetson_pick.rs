@@ -143,8 +143,16 @@ pub(crate) fn health_error(value: &Value) -> bool {
     value["severity"] == "error" || value["telemetry"]["carrot_health"]["severity"] == "error"
 }
 
+fn loading_usb(link: &Value) -> bool {
+    link["state"] == "loading"
+        && link["transport"] == "usb"
+        && link["orin_hello_error"] != true
+        && !health_error(link)
+}
+
 fn ready_usb(link: &Value) -> bool {
-    link["state"] == "ready" && link["transport"] == "usb" && !health_error(link)
+    loading_usb(link)
+        || (link["state"] == "ready" && link["transport"] == "usb" && !health_error(link))
 }
 
 fn engine_error(error: &Value) -> Option<&'static str> {
@@ -190,7 +198,9 @@ pub fn ls2_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
     {
         return None;
     }
-    error.or_else(|| (stage != "ready").then_some("orin_engine_unavailable"))
+    error.or_else(|| {
+        (!matches!(stage.as_str(), Some("ready" | "cached"))).then_some("orin_engine_unavailable")
+    })
 }
 
 // Only LS2 wraps an existing Springbok choice. Upstream also stored a bare
@@ -227,8 +237,8 @@ pub fn save_ls2(cache: &Path, link: &Value, parked: bool) -> Result<(), Error> {
     store_ls2(cache)
 }
 
-// Inventory is not proof that TensorRT can load a plan. A separate explicit
-// request queues validation and warmup. It never grants driving approval.
+// Compatibility with older web clients that POST verify_ls2 for a cached
+// plan. Both actions save a preference, never driving approval.
 pub fn can_verify_ls2(link: &Value, parked: bool) -> bool {
     parked
         && ready_usb(link)
@@ -271,6 +281,8 @@ pub fn save_springbok(cache: &Path, link: &Value, parked: bool) -> Result<(), Er
 /// All choices come from one atomic read of orin-model. A concurrent web
 /// selection must never mix a new primary with an unrelated fallback.
 pub(crate) struct OrinChoices {
+    /// The saved primary is in the inventory but cannot be resumed in motion.
+    pub pending: bool,
     pub ls2_requested: bool,
     pub ls2_warmup_failed: bool,
     pub ls2: Option<AppPick>,
@@ -292,7 +304,8 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
     } else {
         None
     };
-    let pinned = |id: &str, name: &str, spec: ModelSpec| {
+    let mut pending = false;
+    let mut pinned = |id: &str, name: &str, spec: ModelSpec| {
         // On a moving reconnect only resume the exact already approved engine.
         if !parked
             && (hello["loaded"] != spec.sha256
@@ -300,6 +313,8 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
                     .as_ref()
                     .is_some_and(|old| same_contract(old, &spec)))
         {
+            // A nested fallback must not make a working primary reconnect.
+            pending |= saved.split(':').next() == Some(id);
             return None;
         }
         Some(AppPick {
@@ -357,6 +372,7 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
         }
     }
     Ok(OrinChoices {
+        pending,
         ls2_requested,
         ls2_warmup_failed,
         ls2,
@@ -417,8 +433,7 @@ pub(crate) fn t6w5_cached_on_peer(hello: &Value) -> bool {
 pub fn t6w5_blocked_reason(link: &Value) -> Option<&'static str> {
     if t6w5_spec().is_err() {
         Some("orin_contract_unverified")
-    } else if !(link["state"] == "ready"
-        && link["transport"] == "usb"
+    } else if !((loading_usb(link) || (link["state"] == "ready" && link["transport"] == "usb"))
         && link["orin_t6w5_cached"] == true)
     {
         Some("orin_engine_unavailable")
@@ -545,14 +560,14 @@ mod tests {
         assert!(save(cache, LS2_ID).is_err());
         assert!(save_ls2(cache, &ls2_link(), false).is_err());
         for (key, bad) in [
-            ("state", json!("loading")),
+            ("state", json!("connecting")),
+            ("state", json!("error")),
             ("transport", json!("tcp")),
             ("severity", json!("error")),
             ("telemetry", json!({"carrot_health":{"severity":"error"}})),
             ("orin_ls2_cached", json!(false)),
             ("orin_ls2_error", json!("orin_engine_rejected")),
             ("orin_ls2_error", json!("unknown")),
-            ("orin_ls2_stage", json!("cached")),
             ("orin_ls2_stage", Value::Null),
             ("orin_ls2_stage", json!("downloading")),
             ("orin_ls2_stage", json!("uploading")),
@@ -732,6 +747,46 @@ mod tests {
 
         save(cache, "n16-kr-v8").unwrap();
         assert_eq!(read(cache).unwrap(), "n16-kr-v8");
+    }
+
+    #[test]
+    fn direct_orin_model_switches_work_from_n16_and_while_loading_when_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let mut link = ls2_link();
+        link["state"] = json!("loading");
+        link["orin_ls2_stage"] = json!("cached");
+
+        save(cache, "n16").unwrap();
+        assert_eq!(read(cache).unwrap(), "n16");
+        assert!(ls2_blocked_reason(&link, true).is_none());
+        assert!(springbok_blocked_reason(&link, true).is_none());
+        assert!(t6w5_blocked_reason(&link).is_none());
+
+        // Direct switch N16 -> LS2 without sequential intermediate models.
+        save_ls2(cache, &link, true).unwrap();
+        assert_eq!(read(cache).unwrap(), LS2_ID);
+        assert_eq!(
+            read_preference(cache).unwrap(),
+            format!("{LS2_PREFERENCE}n16")
+        );
+
+        // Direct switches between any cached models work immediately while parked.
+        save_springbok(cache, &link, true).unwrap();
+        assert_eq!(read(cache).unwrap(), SPRINGBOK_ID);
+        save_t6w5(cache, &link).unwrap();
+        assert_eq!(read(cache).unwrap(), T6W5_ID);
+        save(cache, "n16").unwrap();
+        assert_eq!(read(cache).unwrap(), "n16");
+        save_ls2(cache, &link, true).unwrap();
+        assert_eq!(read(cache).unwrap(), LS2_ID);
+
+        // Moving still blocks LS2 and Springbok.
+        assert_eq!(ls2_blocked_reason(&link, false), Some("orin_park_required"));
+        assert_eq!(
+            springbok_blocked_reason(&link, false),
+            Some("orin_park_required")
+        );
     }
 
     #[test]

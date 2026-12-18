@@ -188,7 +188,8 @@ fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
         {"id": jetson_pick::LS2_ID, "name": jetson_pick::LS2_NAME,
          "sha256": jetson_pick::LS2_SHA, "noo": true, "available": ls2.is_none(),
          "blocked_reason": ls2, "stage": link["orin_ls2_stage"],
-         "can_verify": jetson_pick::can_verify_ls2(link, parked),
+         // Older clients checked this flag for a separate verification button.
+         "can_verify": false,
          "preparation_error": link["orin_ls2_error"].as_str().filter(|reason|
              matches!(*reason, "orin_cache_full" | "orin_download_failed" | "orin_warmup_failed"))},
     ])
@@ -431,14 +432,23 @@ mod tests {
         assert_eq!(entry(&full)["preparation_error"], "orin_download_failed");
         link["orin_ls2_cached"] = serde_json::json!(true);
         link["orin_ls2_stage"] = serde_json::json!("cached");
-        assert_eq!(entry(&link)["available"], false);
-        assert_eq!(entry(&link)["can_verify"], true);
-        assert!(save_orin(dir, id, &link, true).is_err());
+        assert_eq!(entry(&link)["available"], true);
+        assert_eq!(entry(&link)["can_verify"], false);
+        assert!(save_orin(dir, id, &link, false).is_err());
         assert!(jetson_pick::request_ls2_verification(dir, &link, false).is_err());
         let mut error = link.clone();
         error["orin_ls2_error"] = serde_json::json!("orin_engine_error");
+        assert_eq!(entry(&error)["available"], false);
+        assert!(save_orin(dir, id, &error, true).is_err());
         assert!(jetson_pick::request_ls2_verification(dir, &error, true).is_err());
         assert_eq!(jetson_pick::read(dir).unwrap(), "n16-kr-v8");
+        let direct = tempfile::tempdir().unwrap();
+        link["state"] = serde_json::json!("loading");
+        assert_eq!(entry(&link)["available"], true);
+        assert_eq!(entry(&link)["can_verify"], false);
+        save_orin(direct.path(), "n16", &link, true).unwrap();
+        save_orin(direct.path(), id, &link, true).unwrap();
+        assert_eq!(jetson_pick::read(direct.path()).unwrap(), id);
         let pending = tempfile::tempdir().unwrap();
         jetson_pick::request_ls2_verification(pending.path(), &link, true).unwrap();
         assert_eq!(jetson_pick::read(pending.path()).unwrap(), id);

@@ -165,8 +165,10 @@ struct AppSelection {
     pick_at: Option<f64>,
     /// The saved preference, even if this connection had to use a fallback.
     orin_key: Option<String>,
+    /// An LS2 install gets one attempt per boot, so a new pick waits for it.
+    ls2_installing: bool,
     /// The first eligible USB HELLO arrived before the car was parked.
-    ls2_pending: bool,
+    orin_pending: bool,
     /// An explicit retry clears the failure without changing the saved key.
     ls2_retry: bool,
     /// Keep the parked guard through a build, restoration and warmup.
@@ -178,16 +180,18 @@ impl AppSelection {
         (self.parked)() || crate::park::in_park()
     }
 
+    fn orin_selection_changed(&self) -> bool {
+        self.orin_key.as_ref().is_some_and(|saved| {
+            crate::jetson_pick::read(&self.cache).is_ok_and(|current| &current != saved)
+        }) || (self.ls2_retry
+            && matches!(
+                crate::jetson_pick::ls2_warmup_blocked(&self.cache),
+                Ok(false)
+            ))
+    }
+
     fn orin_changed(&self) -> bool {
-        self.ls2_pending
-            || (self.ls2_retry
-                && matches!(
-                    crate::jetson_pick::ls2_warmup_blocked(&self.cache),
-                    Ok(false)
-                ))
-            || self.orin_key.as_ref().is_some_and(|saved| {
-                crate::jetson_pick::read(&self.cache).is_ok_and(|current| &current != saved)
-            })
+        self.orin_pending || self.orin_selection_changed()
     }
 }
 /// `at` of the pick named in the last hello of this process, as f64 bits;
@@ -283,7 +287,8 @@ impl<T: Transport> Client<T> {
             released: false,
             pick_at: None,
             orin_key: None,
-            ls2_pending: false,
+            ls2_installing: false,
+            orin_pending: false,
             ls2_retry: false,
             parked_setup: false,
         });
@@ -308,10 +313,13 @@ impl<T: Transport> Client<T> {
                 value["orin_ls2_cached"] = json!(cached);
                 value["orin_ls2_error"] = Value::Null;
                 value["orin_ls2_stage"] = json!(cached.then_some("cached"));
-                if self.transport.gadget()
+                // While loading there may be no fresh STATE or inference
+                // telemetry yet. Keep a negative HELLO visible to selectors.
+                let unhealthy = self.transport.gadget()
                     && peer["carrot_host"] == "jetson"
-                    && crate::jetson_pick::health_error(peer)
-                {
+                    && crate::jetson_pick::health_error(peer);
+                value["orin_hello_error"] = json!(unhealthy);
+                if unhealthy {
                     value["orin_ls2_stage"] = json!("failed");
                     value["orin_ls2_error"] = json!("orin_engine_unavailable");
                 }
@@ -603,6 +611,9 @@ impl<T: Transport> Client<T> {
         }
         if app.parked_setup && !app.parked() {
             return Err(Error::Contract("park until the Jetson model is prepared"));
+        }
+        if !app.ls2_installing && app.orin_selection_changed() && app.parked() {
+            return Err(Error::Contract("Orin selection changed during preparation"));
         }
         Ok(())
     }
@@ -981,13 +992,18 @@ impl<T: Transport> Client<T> {
     fn prepare_orin(
         &mut self,
         pick: &crate::app_pick::AppPick,
-        deadline: Deadline,
+        restore_until: Option<Deadline>,
     ) -> Result<OrinEngine, Error> {
+        let parked = self.app.as_ref().is_some_and(|app| app.parked_setup);
+        let mut deadline = restore_until.unwrap_or(Deadline::after(if parked {
+            ls2::LOAD_TIMEOUT
+        } else {
+            Duration::from_secs(60)
+        })?);
+        let queued_until = restore_until.unwrap_or(Deadline::after(ls2::BUILD_TIMEOUT)?);
         let request = json!({"sha256":pick.spec.sha256,"nbytes":pick.spec.nbytes,
             "frame_skip":pick.spec.frame_skip});
-        let write_until = if pick.spec.sha256 == crate::jetson_pick::LS2_SHA
-            || self.app.as_ref().is_some_and(|app| app.parked_setup)
-        {
+        let write_until = if pick.spec.sha256 == crate::jetson_pick::LS2_SHA || parked {
             Deadline(deadline.0.min(Deadline::after(Duration::from_secs(2))?.0))
         } else {
             deadline
@@ -1021,11 +1037,20 @@ impl<T: Transport> Client<T> {
             let Ok(state) = serde_json::from_slice::<Value>(&message.payload) else {
                 return Ok(OrinEngine::Unavailable("orin_engine_error"));
             };
-            let state = if pick.spec.sha256 == crate::jetson_pick::LS2_SHA
-                && self.app.as_ref().is_some_and(|app| app.parked_setup)
+            let state = if parked
+                && ls2::preparing(&state)
                 && (message.header.sequence == seq || state["sha256"] == pick.spec.sha256)
             {
-                match self.wait_ls2(&pick.spec, state, Some(seq), deadline) {
+                // EngineHost reports our SHA even while another build owns
+                // the GPU. Older hosts name the outstanding job instead.
+                if state["sha256"] != pick.spec.sha256
+                    || state["detail"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("another build is in progress"))
+                {
+                    deadline = queued_until;
+                }
+                match self.wait_parked_engine(&pick.spec, state, Some(seq), deadline) {
                     Err(Error::Contract("preparation peer error")) => {
                         return Ok(OrinEngine::Unavailable("orin_engine_error"));
                     }
@@ -1153,25 +1178,32 @@ impl<T: Transport> Client<T> {
         let mut orin_ready = None;
         let mut springbok_setup = false;
         let mut ls2_setup = false;
-        let mut guarded_fallback = false;
+        let orin_usb = path == "usb"
+            && hello["carrot_host"] == "jetson"
+            && hello["backend"] == "trt"
+            && crate::physical::legacy_usb_peer(&hello);
         let restore_until = if path == "usb" && !follows_app {
             self.ls2_restore_deadline(&hello)?
         } else {
             None
         };
-        let orin = if path == "usb"
-            && hello["carrot_host"] == "jetson"
-            && hello["backend"] == "trt"
-            && crate::physical::legacy_usb_peer(&hello)
-        {
+        let orin = if orin_usb {
             let app = self
                 .app
                 .as_mut()
                 .ok_or(Error::Contract("missing Orin selection"))?;
             let parked = app.parked();
             app.orin_key = Some(crate::jetson_pick::read(&app.cache)?);
-            // Reject an unreadable prior approval before switching engines.
-            crate::selection::approved(&app.cache)?;
+            // A cancelled load can finish on the host after the driver leaves
+            // park. Do not replace a prior approval with that engine in motion.
+            if crate::selection::approved(&app.cache)?
+                .is_some_and(|old| hello["loaded"] != old.sha256)
+            {
+                if !parked {
+                    return Err(Error::Contract("park before changing the Orin model"));
+                }
+                app.parked_setup = true;
+            }
             let mut installed = if let Some(until) = restore_until {
                 self.require_upload()?;
                 self.wait_ls2_inventory(&payload, &mut hello, until)?;
@@ -1181,11 +1213,9 @@ impl<T: Transport> Client<T> {
             };
             let app = self.app.as_mut().ok_or(Error::Closed)?;
             let choices = crate::jetson_pick::choices(&app.cache, &hello, parked)?;
-            guarded_fallback = choices.springbok_requested
-                || choices.ls2_requested
-                || app.parked_setup
-                || hello["loaded"] == crate::jetson_pick::LS2_SHA;
-            app.parked_setup |= parked && choices.ls2_requested;
+            app.parked_setup |= parked
+                && (choices.ls2_requested || choices.springbok_requested || choices.t6w5.is_some());
+            app.orin_pending |= choices.pending;
             app.ls2_retry = choices.ls2_warmup_failed;
             if choices.ls2_warmup_failed {
                 self.ls2_failed("orin_warmup_failed");
@@ -1200,10 +1230,7 @@ impl<T: Transport> Client<T> {
                 .into_iter()
                 .flatten()
             {
-                let app = self.app.as_ref().ok_or(Error::Closed)?;
-                if parked && !app.parked() {
-                    return Err(Error::Contract("park before preparing the Orin model"));
-                }
+                self.require_setup()?;
                 let ls2 = candidate.spec.sha256 == crate::jetson_pick::LS2_SHA;
                 if ls2 {
                     self.ls2_stage("building");
@@ -1211,15 +1238,7 @@ impl<T: Transport> Client<T> {
                 let engine = if let Some(state) = installed.take().filter(|_| ls2) {
                     OrinEngine::Ready(state)
                 } else {
-                    // EngineHost._serve_pending starts this exact request once
-                    // the outstanding build frees the GPU. Give LS2 a longer
-                    // load window and never fall back to Springbok on timeout.
-                    let deadline = restore_until.unwrap_or(Deadline::after(if ls2 && parked {
-                        ls2::LOAD_TIMEOUT
-                    } else {
-                        Duration::from_secs(60)
-                    })?);
-                    self.prepare_orin(&candidate, deadline)?
+                    self.prepare_orin(&candidate, restore_until)?
                 };
                 match engine {
                     OrinEngine::Ready(state) => {
@@ -1252,24 +1271,13 @@ impl<T: Transport> Client<T> {
                             status[field] = json!(reason);
                         }
                         let app = self.app.as_ref().ok_or(Error::Closed)?;
-                        guarded_fallback |= app.parked_setup;
-                        if guarded_fallback && (!parked || !app.parked()) {
+                        if !parked || !app.parked() {
                             return Err(Error::Contract(reason));
                         }
                         // ENGINE_REQ may have changed the host's loaded model.
                         hello["loaded"] = Value::Null;
                     }
                 }
-            }
-            if choices.ls2_requested
-                && !choices.ls2_warmup_failed
-                && !parked
-                && crate::jetson_pick::ls2_cached_on_peer(&hello)
-                && chosen
-                    .as_ref()
-                    .is_none_or(|model| model.spec.sha256 != crate::jetson_pick::LS2_SHA)
-            {
-                self.app.as_mut().ok_or(Error::Closed)?.ls2_pending = true;
             }
             chosen
         } else {
@@ -1281,10 +1289,6 @@ impl<T: Transport> Client<T> {
                     || (model.spec.navigation() && hello["carrot_nav_u8_v1"] != true))
             {
                 return Err(Error::Contract("Orin host lacks v2 model support"));
-            }
-            let app = self.app.as_ref().ok_or(Error::Closed)?;
-            if hello["loaded"] != model.spec.sha256 && !(app.parked)() && !crate::park::in_park() {
-                return Err(Error::Contract("park before preparing the Orin model"));
             }
         }
         let ours = orin
@@ -1345,6 +1349,11 @@ impl<T: Transport> Client<T> {
         }
         let preloaded = hello["loaded"] == selected;
         if !preloaded {
+            // This includes a direct N16 pick and the implicit Cinque
+            // default. Neither may switch engines after a shift out of P.
+            if orin_usb {
+                self.app.as_mut().ok_or(Error::Closed)?.parked_setup = true;
+            }
             self.require_setup()?;
         }
         if follows_app && ours.is_none() {
@@ -1366,16 +1375,9 @@ impl<T: Transport> Client<T> {
         let mut state: Value = if let Some(state) = orin_ready {
             state
         } else {
-            // The default Cinque fallback has no Orin pick of its own. Before
-            // requesting any new engine, recheck park after the first attempt.
-            if guarded_fallback && !preloaded {
-                let app = self.app.as_ref().ok_or(Error::Closed)?;
-                if !(app.parked)() && !crate::park::in_park() {
-                    return Err(Error::Contract("park before preparing the Orin model"));
-                }
-            }
+            let switching = orin_usb && !preloaded;
             let deadline = restore_until.unwrap_or(Deadline::after(Duration::from_secs(60))?);
-            let write_until = if restore_until.is_some() {
+            let write_until = if switching || restore_until.is_some() {
                 Deadline(deadline.0.min(Deadline::after(Duration::from_secs(2))?.0))
             } else {
                 deadline
@@ -1385,7 +1387,16 @@ impl<T: Transport> Client<T> {
                 &serde_json::to_vec(&json!({"sha256":selected,"nbytes":bytes,"frame_skip":4}))?,
                 write_until,
             )?;
-            serde_json::from_slice(&self.expect_setup(4, seq, deadline)?.payload)?
+            let state = serde_json::from_slice(&self.expect_setup(4, seq, deadline)?.payload)?;
+            if switching && ls2::preparing(&state) {
+                // A queued N16 or Cinque may still need its upload once the
+                // old build finishes. Resolve the queue before deciding that.
+                let spec = orin.as_ref().map_or(&fallback, |pick| &pick.spec);
+                let until = restore_until.unwrap_or(Deadline::after(ls2::BUILD_TIMEOUT)?);
+                self.wait_parked_engine(spec, state, Some(seq), until)?
+            } else {
+                state
+            }
         };
         let uploading = state["state"] == "need_upload";
         if uploading {
@@ -1410,9 +1421,9 @@ impl<T: Transport> Client<T> {
                 state = self.prepare_legacy_model(&fallback)?;
             }
         }
-        let deadline = restore_until.unwrap_or(Deadline::after(Duration::from_secs(900))?);
+        let deadline = restore_until.unwrap_or(Deadline::after(ls2::BUILD_TIMEOUT)?);
         loop {
-            if self.jetson_peer && (uploading || (guarded_fallback && !preloaded)) {
+            if self.jetson_peer && (uploading || (orin_usb && !preloaded)) {
                 self.require_upload()?;
             }
             match state["state"].as_str() {
@@ -1911,13 +1922,26 @@ impl<T: Transport> Backend for Client<T> {
                     status["orin_ls2_stage"].as_str(),
                     Some("downloading" | "uploading" | "building")
                 ) {
-                    status["orin_ls2_stage"] = json!("failed");
-                    status["orin_ls2_error"] = json!(match err {
-                        Error::Deadline => "orin_engine_timeout",
-                        Error::Contract("park until the Jetson model is prepared") =>
-                            "orin_park_required",
-                        _ => "orin_engine_error",
-                    });
+                    if matches!(
+                        err,
+                        Error::Contract(
+                            "Orin selection changed during preparation"
+                                | "Orin selection changed during warmup"
+                                | "Orin selection changed during recovery"
+                        )
+                    ) {
+                        status["orin_ls2_stage"] =
+                            json!((status["orin_ls2_cached"] == true).then_some("cached"));
+                        status["orin_ls2_error"] = Value::Null;
+                    } else {
+                        status["orin_ls2_stage"] = json!("failed");
+                        status["orin_ls2_error"] = json!(match err {
+                            Error::Deadline => "orin_engine_timeout",
+                            Error::Contract("park until the Jetson model is prepared") =>
+                                "orin_park_required",
+                            _ => "orin_engine_error",
+                        });
+                    }
                 }
             }
             self.close();
@@ -3038,7 +3062,7 @@ mod tests {
         let mut client = Client::app(wire, cache.path().to_owned());
         assert!(matches!(
             client
-                .prepare_orin(&pick, Deadline::after(Duration::ZERO).unwrap())
+                .prepare_orin(&pick, Some(Deadline::after(Duration::ZERO).unwrap()))
                 .unwrap(),
             OrinEngine::Unavailable("orin_engine_timeout")
         ));

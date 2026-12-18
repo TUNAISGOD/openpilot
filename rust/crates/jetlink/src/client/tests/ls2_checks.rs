@@ -330,7 +330,7 @@ fn ls2_counts_hidden_plans_and_fails_closed_on_malformed_counts() {
         let mut client = usb(dir.path(), peer.clone(), false);
         client.jetson_peer = true;
         client.ensure_ls2(&mut peer, false).unwrap();
-        assert_eq!(client.app.as_ref().unwrap().ls2_pending, count == 5);
+        assert_eq!(client.app.as_ref().unwrap().orin_pending, count == 5);
         assert_eq!(
             client.status.lock().unwrap()["orin_ls2_error"] == "orin_cache_full",
             count != 5
@@ -1166,7 +1166,7 @@ fn ls2_waits_through_another_engine_loading_and_progress_without_falling_back_to
 }
 
 #[test]
-fn ls2_moving_with_resident_springbok_marks_ls2_pending_for_next_park() {
+fn ls2_moving_with_resident_springbok_marks_orin_pending_for_next_park() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();
     let old = jetson_pick::springbok_spec().unwrap();
@@ -1182,7 +1182,7 @@ fn ls2_moving_with_resident_springbok_marks_ls2_pending_for_next_park() {
     warmup(&mut moving, 2, &old, 10);
     assert_eq!(moving.connect().unwrap()["artifact_sha256"], SPRINGBOK_SHA);
     assert_eq!(requested(&moving), [SPRINGBOK_SHA]);
-    assert!(moving.app.as_ref().unwrap().ls2_pending);
+    assert!(moving.app.as_ref().unwrap().orin_pending);
     moving.app.as_mut().unwrap().parked = Arc::new(|| true);
     moving.idle_at = 0;
     assert!(matches!(
@@ -1354,4 +1354,359 @@ fn interrupted_ls2_checks_idle_and_a_fresh_inventory_before_restoring_a_missing_
         assert_eq!(jetson_pick::read(cache).unwrap(), LS2_ID);
         assert!(!cache.join("ls2-install-boot").exists());
     }
+}
+
+struct SwitchOnProgress {
+    wire: AppWire,
+    cache: std::path::PathBuf,
+    target: &'static str,
+    switched: bool,
+}
+impl Transport for SwitchOnProgress {
+    fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+        self.wire.send(bytes, deadline)
+    }
+    fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+        let msg = self.wire.receive(deadline)?;
+        if !self.switched && msg.header.kind == 7 {
+            self.switched = true;
+            if self.target == LS2_ID {
+                jetson_pick::save_ls2(&self.cache, &link(), true).unwrap();
+            } else {
+                jetson_pick::save(&self.cache, self.target).unwrap();
+            }
+        }
+        Ok(msg)
+    }
+    fn close(&mut self) {
+        self.wire.close();
+    }
+}
+
+#[test]
+fn a_loading_hello_does_not_offer_cached_engines_while_the_host_reports_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut peer = hello(KR_V8_SHA, &[LS2_SHA, SPRINGBOK_SHA, T6W5_SHA]);
+    let client = usb(dir.path(), peer.clone(), true);
+    for severity in ["error", "ok"] {
+        peer["telemetry"] = json!({"carrot_health":{"severity":severity}});
+        client.report("loading", "hello", Some(&peer), None);
+        let mut status = client.status.lock().unwrap().clone();
+        status["transport"] = json!("usb");
+        let blocked = severity == "error";
+        assert_eq!(
+            jetson_pick::ls2_blocked_reason(&status, true).is_some(),
+            blocked
+        );
+        assert_eq!(
+            jetson_pick::springbok_blocked_reason(&status, true).is_some(),
+            blocked
+        );
+        assert_eq!(jetson_pick::t6w5_blocked_reason(&status).is_some(), blocked);
+    }
+}
+
+#[test]
+fn parked_orin_selection_change_aborts_in_flight_load_without_marking_ls2_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let old = jetson_pick::springbok_spec().unwrap();
+    jetson_pick::save_springbok(cache, &link(), true).unwrap();
+    selection::remember(cache, &old).unwrap();
+    jetson_pick::save_ls2(cache, &link(), true).unwrap();
+
+    let mut wire = usb(cache, hello(SPRINGBOK_SHA, &[SPRINGBOK_SHA, LS2_SHA]), true).transport;
+    wire.replies.extend([
+        json_reply(4, 2, json!({"state":"building","sha256":LS2_SHA})),
+        json_reply(7, 0, json!({"stage":"load","frac":0.25})),
+    ]);
+    let mut client = Client::app(
+        SwitchOnProgress {
+            wire,
+            cache: cache.to_owned(),
+            target: "n16",
+            switched: false,
+        },
+        cache.to_owned(),
+    );
+    client.app.as_mut().unwrap().parked = Arc::new(|| true);
+    assert!(matches!(
+        client.connect(),
+        Err(Error::Contract("Orin selection changed during preparation"))
+    ));
+    assert!(client.transport.wire.closed);
+    let status = client.status.lock().unwrap();
+    assert_eq!(status["orin_ls2_cached"], true);
+    assert_eq!(status["orin_ls2_stage"], "cached");
+    assert!(status["orin_ls2_error"].is_null());
+    assert_eq!(status["orin_ls2_health_hold"], false);
+    assert!(!jetson_pick::ls2_warmup_blocked(cache).unwrap());
+    assert_eq!(selection::approved(cache).unwrap().unwrap(), old);
+    drop(status);
+
+    // The Jetson is still loading LS2. The current server reports the new
+    // request's SHA, then a sequence-zero update when the queued model lands.
+    let n16 = jetson_pick::resolve(cache).unwrap().unwrap().spec;
+    let mut peer = hello("", &[SPRINGBOK_SHA, LS2_SHA, &n16.sha256]);
+    peer["loaded"] = Value::Null;
+    let mut reconnect = usb(cache, peer, true);
+    reconnect.transport.replies.extend([
+        json_reply(
+            4,
+            2,
+            json!({"state":"building","sha256":n16.sha256,
+            "detail":"another build is in progress (27760d1f4b506c40)"}),
+        ),
+        ready(0, &n16),
+    ]);
+    warmup_frames(&mut reconnect, 2, &n16, 10);
+    assert_eq!(reconnect.connect().unwrap()["artifact_sha256"], n16.sha256);
+    assert_eq!(requested(&reconnect), [n16.sha256.as_str()]);
+    assert!(!reconnect.app.as_ref().unwrap().orin_changed());
+}
+
+#[test]
+fn a_pick_made_during_the_ls2_install_waits_for_it_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    jetson_pick::save(cache, "n16-kr-v8").unwrap();
+    let mut wire = usb(cache, hello(KR_V8_SHA, &[KR_V8_SHA]), true).transport;
+    wire.replies.extend([
+        json_reply(4, 2, json!({"state":"building","sha256":LS2_SHA})),
+        json_reply(7, 0, json!({"stage":"build","frac":0.25})),
+        ready(0, &jetson_pick::ls2_spec().unwrap()),
+    ]);
+    let mut client = Client::app(
+        SwitchOnProgress {
+            wire,
+            cache: cache.to_owned(),
+            target: "n16",
+            switched: false,
+        },
+        cache.to_owned(),
+    );
+    client.app.as_mut().unwrap().parked = Arc::new(|| true);
+    let spec = ModelSpec::parse(include_bytes!("../../../data/n16.json")).unwrap();
+    client.transport.wire.replies.push_back(ready(3, &spec));
+    let output = vec![0.; spec.output_count().unwrap()];
+    for frame in 0..10 {
+        client
+            .transport
+            .wire
+            .replies
+            .push_back(reply(4 + frame, frame, 0, &output));
+    }
+    assert_eq!(client.connect().unwrap()["artifact_sha256"], spec.sha256);
+    assert_eq!(
+        requested_on(&client.transport.wire),
+        [LS2_SHA, spec.sha256.as_str()]
+    );
+    assert_eq!(selection::approved(cache).unwrap().unwrap(), spec);
+    assert!(!client.app.as_ref().unwrap().orin_changed());
+    assert!(!cache.join("ls2-install-boot").exists());
+}
+
+#[test]
+fn queued_parked_picks_wait_for_the_previous_build_then_warm_the_selected_engine() {
+    struct Queue(AppWire);
+    impl Transport for Queue {
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+            self.0.send(bytes, deadline)
+        }
+        fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+            let msg = self.0.receive(deadline)?;
+            if msg.header.kind == 7 {
+                // The next poll has the queued build budget (one second per
+                // poll), not the short test LOAD_TIMEOUT for a single load.
+                assert!(deadline.remaining()? > ls2::LOAD_TIMEOUT);
+            }
+            Ok(msg)
+        }
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+    for spec in [
+        jetson_pick::ls2_spec().unwrap(),
+        jetson_pick::springbok_spec().unwrap(),
+        jetson_pick::t6w5_spec().unwrap(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        jetson_pick::save(cache, "n16").unwrap();
+        let old = jetson_pick::resolve(cache).unwrap().unwrap().spec;
+        selection::remember(cache, &old).unwrap();
+        match spec.sha256.as_str() {
+            LS2_SHA => jetson_pick::save_ls2(cache, &link(), true).unwrap(),
+            SPRINGBOK_SHA => jetson_pick::save_springbok(cache, &link(), true).unwrap(),
+            _ => jetson_pick::save_t6w5(cache, &link()).unwrap(),
+        }
+        let mut peer = hello("", &[LS2_SHA, SPRINGBOK_SHA, T6W5_SHA, &old.sha256]);
+        peer["loaded"] = Value::Null;
+        let mut fixture = usb(cache, peer, true);
+        fixture.transport.replies.extend([
+            json_reply(
+                4,
+                2,
+                json!({"state":"building","sha256":spec.sha256,
+                "detail":"another build is in progress (01effc679eb46d60)"}),
+            ),
+            json_reply(7, 0, json!({"frac":0.2})),
+            json_reply(4, 0, json!({"state":"building","sha256":spec.sha256})),
+            ready(0, &spec),
+        ]);
+        warmup_frames(&mut fixture, 2, &spec, 10);
+        let mut client = Client::app(Queue(fixture.transport), cache.to_owned());
+        client.app.as_mut().unwrap().parked = Arc::new(|| true);
+        assert_eq!(client.connect().unwrap()["artifact_sha256"], spec.sha256);
+        assert_eq!(requested_on(&client.transport.0), [spec.sha256.as_str()]);
+        assert_eq!(selection::approved(cache).unwrap().unwrap(), spec);
+        assert!(!client.app.as_ref().unwrap().orin_changed());
+    }
+}
+
+#[test]
+fn explicit_ls2_retry_interrupts_the_fallback_even_with_the_same_saved_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let old = jetson_pick::springbok_spec().unwrap();
+    jetson_pick::save_springbok(cache, &link(), true).unwrap();
+    selection::remember(cache, &old).unwrap();
+    jetson_pick::save_ls2(cache, &link(), true).unwrap();
+    jetson_pick::ls2_warmup_failed(cache).unwrap();
+    let peer = hello(LS2_SHA, &[SPRINGBOK_SHA, LS2_SHA]);
+    let mut wire = usb(cache, peer.clone(), true).transport;
+    wire.replies.extend([
+        json_reply(4, 2, json!({"state":"building","sha256":SPRINGBOK_SHA})),
+        json_reply(7, 0, json!({"frac":0.4})),
+    ]);
+    let mut client = Client::app(
+        SwitchOnProgress {
+            wire,
+            cache: cache.to_owned(),
+            target: LS2_ID,
+            switched: false,
+        },
+        cache.to_owned(),
+    );
+    client.app.as_mut().unwrap().parked = Arc::new(|| true);
+    assert!(matches!(
+        client.connect(),
+        Err(Error::Contract("Orin selection changed during preparation"))
+    ));
+    assert_eq!(requested_on(&client.transport.wire), [SPRINGBOK_SHA]);
+    assert!(!jetson_pick::ls2_warmup_blocked(cache).unwrap());
+    assert!(!cache.join("springbok-warmup-failed").exists());
+    assert!(client.status.lock().unwrap()["orin_springbok_error"].is_null());
+    let mut retry = usb(cache, peer, true);
+    warmup(&mut retry, 2, &jetson_pick::ls2_spec().unwrap(), 10);
+    assert_eq!(retry.connect().unwrap()["artifact_sha256"], LS2_SHA);
+    assert!(!retry.app.as_ref().unwrap().orin_changed());
+}
+
+#[test]
+fn moving_reconnect_defers_springbok_and_t6w5_until_park_without_a_rejoin_loop() {
+    for springbok in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        jetson_pick::save(cache, "n16").unwrap();
+        let old = jetson_pick::resolve(cache).unwrap().unwrap().spec;
+        selection::remember(cache, &old).unwrap();
+        let new = if springbok {
+            jetson_pick::save_springbok(cache, &link(), true).unwrap();
+            jetson_pick::springbok_spec().unwrap()
+        } else {
+            jetson_pick::save_t6w5(cache, &link()).unwrap();
+            jetson_pick::t6w5_spec().unwrap()
+        };
+        let peer = hello(&old.sha256, &[LS2_SHA, &new.sha256, &old.sha256]);
+        let mut moving = usb(cache, peer.clone(), false);
+        warmup(&mut moving, 2, &old, 10);
+        assert_eq!(moving.connect().unwrap()["artifact_sha256"], old.sha256);
+        assert_eq!(requested(&moving), [old.sha256.as_str()]);
+        moving.app.as_mut().unwrap().parked = Arc::new(|| true);
+        moving.idle_at = 0;
+        assert!(matches!(
+            moving.idle(),
+            Err(Error::Contract("parked Orin model preparation requested"))
+        ));
+        let mut parked = usb(cache, peer, true);
+        warmup(&mut parked, 2, &new, 10);
+        assert_eq!(parked.connect().unwrap()["artifact_sha256"], new.sha256);
+        assert!(!parked.app.as_ref().unwrap().orin_changed());
+    }
+}
+
+#[test]
+fn leaving_park_during_a_direct_load_never_approves_the_new_or_default_engine_in_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let old = jetson_pick::springbok_spec().unwrap();
+    selection::remember(cache, &old).unwrap();
+    jetson_pick::save(cache, "n16").unwrap();
+    let next = jetson_pick::resolve(cache).unwrap().unwrap().spec;
+    let mut client = usb(
+        cache,
+        hello(SPRINGBOK_SHA, &[LS2_SHA, SPRINGBOK_SHA, &next.sha256]),
+        true,
+    );
+    warmup(&mut client, 2, &next, 10);
+    let status = Arc::clone(&client.status);
+    client.app.as_mut().unwrap().parked =
+        Arc::new(move || status.lock().unwrap()["preparation"]["stage"] != "warmup");
+    assert!(client.connect().is_err());
+    assert_eq!(selection::approved(cache).unwrap().unwrap(), old);
+    let mut moving = usb(cache, hello(&next.sha256, &[LS2_SHA, &next.sha256]), false);
+    assert!(moving.connect().is_err());
+    assert!(requested(&moving).is_empty());
+    jetson_pick::save(cache, "default").unwrap();
+    let mut moving = usb(
+        cache,
+        hello(SPRINGBOK_SHA, &[LS2_SHA, SPRINGBOK_SHA]),
+        false,
+    );
+    assert!(moving.connect().is_err());
+    assert!(requested(&moving).is_empty());
+    assert_eq!(selection::approved(cache).unwrap().unwrap(), old);
+}
+
+#[test]
+fn a_partial_write_when_reasserting_a_parked_pick_never_appends_a_fallback() {
+    struct Partial(AppWire);
+    impl Transport for Partial {
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+            self.0.send(bytes, deadline)?;
+            if self.0.sent.len() == 3 {
+                assert!(deadline.remaining()? <= Duration::from_secs(2));
+                return Err(Error::Deadline);
+            }
+            Ok(())
+        }
+        fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+            self.0.receive(deadline)
+        }
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let old = jetson_pick::springbok_spec().unwrap();
+    selection::remember(cache, &old).unwrap();
+    jetson_pick::save_t6w5(cache, &link()).unwrap();
+    let mut peer = hello("", &[T6W5_SHA, SPRINGBOK_SHA, LS2_SHA]);
+    peer["loaded"] = Value::Null;
+    let mut wire = usb(cache, peer, true).transport;
+    wire.replies.extend([
+        json_reply(4, 2, json!({"state":"loading","sha256":SPRINGBOK_SHA})),
+        ready(0, &old),
+    ]);
+    let mut client = Client::app(Partial(wire), cache.to_owned());
+    client.app.as_mut().unwrap().parked = Arc::new(|| true);
+    assert!(matches!(client.connect(), Err(Error::Deadline)));
+    assert!(client.transport.0.closed);
+    assert_eq!(requested_on(&client.transport.0), [T6W5_SHA; 2]);
+    assert!(client.status.lock().unwrap()["orin_t6w5_error"].is_null());
+    assert_eq!(selection::approved(cache).unwrap().unwrap(), old);
 }

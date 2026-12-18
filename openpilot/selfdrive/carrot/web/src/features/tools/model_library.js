@@ -15,7 +15,7 @@ const EN = {
   noo: "NOO supported", no_noo: "NOO not supported", shared: "N16 supports navigation inputs. Flip Flop, Light speed and Light speed 2 do not.",
   orin_label: "Jetson Orin USB · reconnect after parking", orin_default: "Existing connection",
   orin_trial: "trial", orin_pending: "waiting for reconnect",
-  orin_saved: "Saved. Jetson USB applies the model when it reconnects while parked.",
+  orin_saved: "Saved. Jetson USB applies the model when preparation finishes while parked.",
   orin_contract_unverified: "Jetson model contract unverified",
   orin_engine_unavailable: "Prepared engine unavailable on Jetson USB",
   orin_engine_rejected: "Jetson engine failed verification",
@@ -30,11 +30,11 @@ const EN = {
   ls2_waiting: "Connect a compatible Orin over USB while parked to download and install automatically. Your selection stays unchanged.",
   ls2_downloading: "Downloading model",
   ls2_uploading: "Transferring model to Orin over USB",
-  ls2_building: "Building the engine on Orin",
+  ls2_building: "Building or loading the engine on Orin",
   ls2_failed: "Preparation failed. Check the USB connection and Orin storage while parked.",
   orin_download_failed: "LS2 download or verification failed. Check the internet connection and free space on the comma. Automatic retry on the next parked boot.",
   orin_cache_full: "Automatic installation stopped because Orin already has 6 or more engines. Your selection stays unchanged.",
-  ls2_cached: "Engine files found. Loading and initial inference still need verification.",
+  ls2_cached: "Engine files found. Select LS2 while parked. Loading and initial inference still need verification before use.",
   ls2_verify: "Verify and use LS2 on the next parked connection",
   ls2_ready: "Ready. Select manually while parked to apply on the next USB connection.",
   ls2_retry: "Initial inference failed. Reconfirm LS2 while parked to retry on the next USB connection.",
@@ -187,7 +187,9 @@ export function renderLibrary(library, force = false, host = null) {
   const signature = JSON.stringify([library.models, library.selected, library.effective,
     library.effective_name, library.effective_noo, library.reboot_required, library.app_pick, library.orin_model,
     library.orin_models, internal,
-    host?.transport, host?.sha256, host?.state, host?.severity, host?.preparation, t("title")]);
+    // Progress without a reported model has no visible host line. Replacing
+    // the open selector on every such poll interrupts a parked pick.
+    host?.transport, host?.sha256, host?.state, host?.severity, hostText, t("title")]);
   if (!force && editor.dataset.signature === signature) return;
   editor.dataset.signature = signature;
   editor.replaceChildren();
@@ -286,10 +288,11 @@ export function renderLibrary(library, force = false, host = null) {
     const ls2 = choices.find(model => model.id === LS2);
     const retry = ls2?.preparation_error === "orin_warmup_failed" && selectable(ls2);
     if (ls2 && (orinChoice !== ls2 || retry)) {
-      const ready = retry ? t("ls2_retry") : t("ls2_ready");
+      const ready = retry ? t("ls2_retry") : t(ls2.stage === "cached" ? "ls2_cached" : "ls2_ready");
       editor.append(text("p", `${ls2.name} · ${selectable(ls2) ? ready : unavailableReason(ls2)}`));
     }
-    if (ls2?.stage === "cached" && ls2.can_verify === true && orinChoice !== ls2) {
+    // Older servers exposed verification as a separate action.
+    if (ls2?.stage === "cached" && !selectable(ls2) && ls2.can_verify === true && orinChoice !== ls2) {
       const verify = text("button", t("ls2_verify"));
       verify.type = "button";
       verify.className = "btn";
