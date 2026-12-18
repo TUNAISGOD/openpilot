@@ -48,6 +48,18 @@ struct Driver {
     no_model: bool,
     lead: Option<(f32, f32)>,
     no_radar: bool,
+    stock_off: bool,
+    standstill: bool,
+    no_plan: bool,
+    invalid_plan: bool,
+    stop: bool,
+    red: bool,
+    fcw: bool,
+    decel: bool,
+    model_stop: bool,
+    model_decel: bool,
+    lead_accel: f32,
+    lead_relative: f32,
 }
 
 struct Drive {
@@ -116,11 +128,23 @@ impl Drive {
                 controls.set_long_active(!driver.disengaged && !driver.override_long);
             }));
         }
+        if !driver.no_plan {
+            inputs.push(event_bytes(!driver.invalid_plan, |e| {
+                let mut plan = e.init_longitudinal_plan();
+                plan.set_x_state(self.cruise.s.x_state);
+                plan.set_traffic_state(i32::from(driver.red));
+                plan.set_should_stop(driver.stop);
+                plan.set_fcw(driver.fcw);
+                plan.set_allow_throttle(true);
+                plan.set_a_target(if driver.decel { -1. } else { 0. });
+            }));
+        }
         if !driver.no_model {
             inputs.push(event_bytes(true, |e| {
-                e.init_driving_model_data()
-                    .init_action()
-                    .set_desired_velocity(driver.model.unwrap_or(120.894) / 3.6);
+                let mut action = e.init_driving_model_data().init_action();
+                action.set_should_stop(driver.model_stop);
+                action.set_desired_acceleration(if driver.model_decel { -1. } else { 0. });
+                action.set_desired_velocity(driver.model.unwrap_or(120.894) / 3.6);
             }));
         }
         if !driver.no_radar {
@@ -130,6 +154,8 @@ impl Drive {
                     lead.set_status(true);
                     lead.set_d_rel(distance);
                     lead.set_v_lead_k(speed / 3.6);
+                    lead.set_a_lead_k(driver.lead_accel);
+                    lead.set_v_rel(driver.lead_relative);
                 }
             }));
         }
@@ -143,9 +169,10 @@ impl Drive {
         cs.set_gear_shifter(car_state::GearShifter::Drive);
         cs.set_gas_pressed(driver.gas);
         cs.set_brake_pressed(driver.brake);
-        cs.reborrow()
-            .init_cruise_state()
-            .set_available(!driver.no_cruise);
+        cs.set_standstill(driver.standstill);
+        let mut cruise = cs.reborrow().init_cruise_state();
+        cruise.set_available(!driver.no_cruise);
+        cruise.set_enabled(!driver.stock_off);
         if let Some((button, pressed)) = driver.button {
             let mut event = cs.reborrow().init_button_events(1).get(0);
             event.set_type(button);
@@ -1309,4 +1336,286 @@ fn the_hold_ignores_other_vehicles_and_untrusted_or_non_camera_navigation() {
         })),
     );
     assert!(!drive.cruise.s.camera_speed_hold.active());
+}
+
+#[test]
+fn camera_restore_waits_for_normal_guidance_even_with_a_high_target() {
+    for reason in [
+        "route",
+        "vturn",
+        "gap",
+        "atc",
+        "atc2",
+        "hda_curve",
+        "hda_ramp",
+        "stock_turn",
+        "stock_ramp",
+        "hda_bump",
+        "bump",
+        "school",
+        "gas",
+        "hda_section",
+        "section",
+        "police",
+        "waze",
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(52., Driver::default(), |mut nav| nav
+                    .set_decel_reason(reason)),
+                52.,
+                "{reason}"
+            );
+        }
+        drive.expect_clear(30, Driver::default(), 52.);
+        drive.now += 0.2;
+        drive.expect_clear(1, Driver::default(), 60.);
+    }
+}
+
+#[test]
+fn camera_restore_checks_hazards_masked_by_a_road_target() {
+    for active in [3, 4, 5, 6] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(52., Driver::default(), |mut nav| nav
+                    .set_active_carrot(active)),
+                52.,
+                "active={active}"
+            );
+        }
+    }
+}
+
+#[test]
+fn camera_restore_checks_the_live_stop_plan_and_model() {
+    for blocked in [
+        Driver {
+            no_plan: true,
+            ..Default::default()
+        },
+        Driver {
+            invalid_plan: true,
+            ..Default::default()
+        },
+        Driver {
+            stop: true,
+            ..Default::default()
+        },
+        Driver {
+            red: true,
+            ..Default::default()
+        },
+        Driver {
+            fcw: true,
+            ..Default::default()
+        },
+        Driver {
+            decel: true,
+            ..Default::default()
+        },
+        Driver {
+            no_model: true,
+            ..Default::default()
+        },
+        Driver {
+            model_stop: true,
+            ..Default::default()
+        },
+        Driver {
+            model_decel: true,
+            ..Default::default()
+        },
+        Driver {
+            standstill: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(45, blocked, 52.);
+        drive.expect_clear(30, Driver::default(), 52.);
+        drive.now += 0.2;
+        drive.expect_clear(1, Driver::default(), 60.);
+    }
+}
+
+#[test]
+fn camera_restore_does_not_race_signal_stop_preparation() {
+    for state in [4, 6, 99] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.cruise.s.x_state = state;
+        drive.expect_clear(40, Driver::default(), 52.);
+    }
+}
+
+#[test]
+fn camera_restore_rejects_a_braking_or_closing_distant_lead_and_late_cut_in() {
+    for (distance, accel, closing) in [
+        (80., -2., 0.),
+        (65., f32::NAN, 0.),
+        (70., 0., -2.),
+        (64.9, 0., 0.),
+    ] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(28, Driver::default(), 52.);
+        drive.expect_clear(
+            8,
+            Driver {
+                lead: Some((distance, 75.)),
+                lead_accel: accel,
+                lead_relative: closing,
+                ..Default::default()
+            },
+            52.,
+        );
+        drive.expect_clear(30, Driver::default(), 52.);
+        drive.now += 0.2;
+        drive.expect_clear(
+            1,
+            Driver {
+                lead: Some((65., 75.)),
+                ..Default::default()
+            },
+            60.,
+        );
+    }
+}
+
+#[test]
+fn camera_restore_discards_an_interrupted_stock_cruise_session() {
+    for before_clear in [false, true] {
+        let mut drive = Drive::tucson();
+        drive.hold(60., 52);
+        drive.expect_clear(28, Driver::default(), 52.);
+        let off = Driver {
+            stock_off: true,
+            ..Default::default()
+        };
+        if before_clear {
+            drive.nav(52., off, |nav| vehicle_camera(nav, 52));
+        } else {
+            drive.nav(52., off, |_| {});
+        }
+        drive.expect_clear(45, Driver::default(), 52.);
+    }
+}
+
+#[test]
+fn camera_restore_cannot_outlive_a_transient_context_change_during_tracking() {
+    for repeat in [true, false] {
+        for change_owner in [true, false] {
+            let mut drive = Drive::tucson();
+            drive.nav(60., Driver::default(), |_| {});
+            drive.nav(52., Driver::default(), |nav| external_camera(nav, 52));
+            if repeat {
+                drive.nav(52., Driver::default(), |_| {});
+            }
+            drive.nav(52., Driver::default(), |mut nav| {
+                if change_owner {
+                    nav.set_navi_session_id("changed");
+                } else {
+                    nav.set_n_road_limit_speed(80);
+                }
+                vehicle_camera(nav, 52);
+            });
+            drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+            drive.expect_clear(45, Driver::default(), 52.);
+        }
+    }
+}
+
+#[test]
+fn camera_restore_does_not_credit_cached_guidance_after_a_block() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    for _ in 0..20 {
+        drive.tick();
+        drive.nav(52., Driver::default(), |mut nav| nav.set_desired_speed(55));
+    }
+    drive.expect_clear(27, Driver::default(), 52.);
+    for _ in 0..6 {
+        drive.tick();
+        assert_eq!(drive.step(52., Driver::default(), None), 52.);
+    }
+    drive.expect_clear(1, Driver::default(), 60.);
+}
+
+#[test]
+fn camera_restore_uses_source_time_at_twenty_hz_on_a_hundred_hz_loop() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 52);
+    drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+    for frame in 0..=360 {
+        drive.now = 10. + f64::from(frame) / 100.;
+        let speed = if frame % 5 == 0 {
+            drive.nav(52., Driver::default(), |_| {})
+        } else {
+            drive.step(
+                52.,
+                Driver {
+                    no_model: true,
+                    no_radar: true,
+                    no_plan: true,
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        assert_eq!(speed, if frame < 300 { 52. } else { 60. }, "frame {frame}");
+    }
+}
+
+#[test]
+fn camera_restore_restarts_after_a_turn_or_gas_without_speed_sync() {
+    for gas in [false, true] {
+        let mut drive = Drive::tucson();
+        drive.cruise.params.put("AutoGasSyncSpeed", b"0").unwrap();
+        drive.cruise.params.put("AutoGasTokSpeed", b"160").unwrap();
+        drive.hold(60., 52);
+        drive.expect_clear(29, Driver::default(), 52.);
+        for _ in 0..5 {
+            drive.tick();
+            assert_eq!(
+                drive.nav(
+                    52.,
+                    Driver {
+                        gas,
+                        ..Default::default()
+                    },
+                    |mut nav| {
+                        if !gas {
+                            nav.set_atc_type("turn left");
+                        }
+                    }
+                ),
+                52.
+            );
+        }
+        drive.expect_clear(30, Driver::default(), 52.);
+        drive.now += 0.2;
+        drive.expect_clear(1, Driver::default(), 60.);
+    }
+}
+
+#[test]
+fn camera_restore_discards_a_changed_set_speed_during_navigation_loss() {
+    let mut drive = Drive::tucson();
+    drive.nav(60., Driver::default(), |_| {});
+    drive.nav(52., Driver::default(), |nav| vehicle_camera(nav, 52));
+    drive.now += 1.2;
+    assert_eq!(drive.step(52., Driver::default(), None), 52.);
+    // A separate reduction, then a return to the cap, cannot revive 60.
+    drive.cruise.s.v_cruise_kph = super::Number::int(50.);
+    assert_eq!(drive.step(52., Driver::default(), None), 50.);
+    drive.cruise.s.v_cruise_kph = super::Number::int(52.);
+    drive.expect_clear(45, Driver::default(), 52.);
 }

@@ -202,6 +202,8 @@ impl CruiseCarrot {
         let previous_lat_enabled = self.s._lat_enabled;
         let mut cruise_speed = self.s.v_cruise_kph;
         let can_valid = cs.get_can_valid();
+        let observed_road = speed_inputs.road_sample().map(|(road, _)| road);
+        speed_inputs.motion_clear &= !cs.get_standstill() && cs.get_v_ego() > 0.;
         let camera_session_ended = !self.camera_hold_supported()
             || (control_valid && !cc.get_enabled())
             || (can_valid
@@ -215,12 +217,10 @@ impl CruiseCarrot {
             self.s.camera_speed_hold = Default::default();
         } else if control_valid && can_valid && self.long_active {
             let manual = self.speed_button_pending(cs)? || self.pending_speed_command().is_some();
-            cruise_speed = self.s.camera_speed_hold.update(
-                camera,
-                cruise_speed,
-                speed_inputs.road_sample().map(|(road, _)| road),
-                manual,
-            );
+            cruise_speed =
+                self.s
+                    .camera_speed_hold
+                    .update(camera, cruise_speed, observed_road, manual);
         } else {
             // Freeze tracking through transport gaps and overrides such as
             // gas, where controls remain enabled with longitudinal inactive.
@@ -246,7 +246,12 @@ impl CruiseCarrot {
         {
             self.s.camera_speed_hold = Default::default();
         }
-        speed = self.restore_camera_speed(speed, speed_inputs);
+        self.s.camera_speed_hold.validate_restore(
+            observed_road,
+            can_valid && !cruise.get_enabled(),
+            speed,
+        );
+        speed = self.restore_camera_speed(speed, speed_inputs, now);
         if self.assistant_speed.active() {
             // A speed request must not enable lateral control.
             self.s._lat_enabled = previous_lat_enabled;
@@ -382,16 +387,27 @@ impl CruiseCarrot {
             self.s.carrot_cmd.clear();
             self.s.carrot_arg.clear();
         }
-        if sm.topic("longitudinalPlan")?.alive {
-            let event::Which::LongitudinalPlan(lp) =
-                sm.topic("longitudinalPlan")?.event()?.which()?
-            else {
+        // Match the lead braking threshold in plannerd/lead_close_brake.rs.
+        // These additional guards apply only to camera restoration.
+        const BRAKING: f32 = -0.5;
+        let plan = sm.topic("longitudinalPlan")?;
+        if plan.alive {
+            let event::Which::LongitudinalPlan(lp) = plan.event()?.which()? else {
                 return Err(Error::Event("longitudinalPlan"));
             };
             let lp = lp?;
             self.s.x_state = lp.get_x_state();
             self.s.traffic_state = lp.get_traffic_state();
             self.s.a_target = f64::from(lp.get_a_target());
+            // Only lead, cruise and E2E cruise, with no red light or stop.
+            speeds.motion_clear = fresh_motion(plan, now).is_some()
+                && (0..=2).contains(&self.s.x_state)
+                && matches!(self.s.traffic_state, 0 | 2)
+                && !lp.get_should_stop()
+                && !lp.get_fcw()
+                && lp.get_allow_throttle()
+                && lp.get_a_target().is_finite()
+                && lp.get_a_target() >= BRAKING;
         }
         let radar = sm.topic("radarState")?;
         if radar.alive {
@@ -420,6 +436,12 @@ impl CruiseCarrot {
                     && (0. ..=250.).contains(&self.s.v_lead_kph))
             {
                 speeds.radar = fresh_motion(radar, now);
+                speeds.motion_clear &= !l.get_status()
+                    || (!l.get_fcw()
+                        && l.get_a_lead_k().is_finite()
+                        && l.get_a_lead_k() >= BRAKING
+                        && self.s.v_rel.is_finite()
+                        && self.s.v_rel >= 0.);
             }
         }
         let model = sm.topic("drivingModelData")?;
@@ -427,11 +449,16 @@ impl CruiseCarrot {
             let event::Which::DrivingModelData(m) = model.event()?.which()? else {
                 return Err(Error::Event("drivingModelData"));
             };
-            self.s.model_v_kph = f64::from(m?.get_action()?.get_desired_velocity()) * 3.6;
+            let action = m?.get_action()?;
+            self.s.model_v_kph = f64::from(action.get_desired_velocity()) * 3.6;
+            speeds.motion_clear &= !action.get_should_stop()
+                && action.get_desired_acceleration().is_finite()
+                && action.get_desired_acceleration() >= BRAKING;
             if (0. ..=250.).contains(&self.s.model_v_kph) && self.s.model_v_kph > 0. {
                 speeds.model = fresh_motion(model, now);
             }
         }
+        speeds.motion_clear &= speeds.model.is_some();
         Ok((camera, speeds))
     }
     pub fn project(&self, mut cs: car_state::Builder<'_>) -> Result<(), Error> {

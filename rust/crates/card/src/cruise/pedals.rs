@@ -604,7 +604,7 @@ pub(super) mod tests {
         c.s.camera_speed_hold = super::super::camera_hold::CameraSpeedHold::Tracking {
             limit: 100.,
             adjusted: false,
-            restore: None,
+            restore: Default::default(),
             road: None,
         };
         let inputs = SpeedInputs {

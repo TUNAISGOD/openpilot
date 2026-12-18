@@ -46,6 +46,16 @@ impl CameraInput {
     }
 }
 
+// A lost session can invalidate a selection before the cap is applied.
+// Do not treat the next report of the same camera as a new selection.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Restore {
+    AwaitingCap,
+    Saved(Number),
+    #[default]
+    Discarded,
+}
+
 #[derive(Default)]
 pub(super) enum CameraSpeedHold {
     #[default]
@@ -53,13 +63,13 @@ pub(super) enum CameraSpeedHold {
     Tracking {
         limit: f64,
         adjusted: bool,
-        restore: Option<Number>,
+        restore: Restore,
         road: Option<RoadLimit>,
     },
     Holding {
         limit: f64,
         adjusted: bool,
-        restore: Option<Number>,
+        restore: Restore,
         recovery: Recovery,
     },
 }
@@ -106,9 +116,9 @@ impl CameraSpeedHold {
                         if *previous < limit && !manual && !*adjusted {
                             speed = speed.min(Number::float(*previous));
                         }
-                        (manual, None)
+                        (manual, Restore::AwaitingCap)
                     }
-                    _ => (manual, None),
+                    _ => (manual, Restore::AwaitingCap),
                 };
                 let road = match self {
                     Self::Tracking { road, .. } => *road,
@@ -133,7 +143,9 @@ impl CameraSpeedHold {
                 } = self
                 {
                     if !*adjusted && speed.value > *limit {
-                        *restore = Some(speed);
+                        if matches!(restore, Restore::AwaitingCap) {
+                            *restore = Restore::Saved(speed);
+                        }
                         speed = Number::float(*limit);
                     }
                     // Missing data can remove the planner's cap before the
@@ -155,6 +167,39 @@ impl CameraSpeedHold {
         speed
     }
 
+    // Check even during handoffs, longitudinal overrides and missing guidance.
+    // Revoking a restore must not remove the existing camera cap or rearm a
+    // blocked model, lead or road increase.
+    pub(super) fn validate_restore(
+        &mut self,
+        road: Option<RoadLimit>,
+        stock_disabled: bool,
+        speed: Number,
+    ) {
+        let (restore, baseline, limit) = match self {
+            Self::Off => return,
+            Self::Tracking {
+                restore,
+                road,
+                limit,
+                ..
+            } => (restore, *road, *limit),
+            Self::Holding {
+                restore,
+                recovery,
+                limit,
+                ..
+            } => (restore, recovery.road_limit, *limit),
+        };
+        if stock_disabled
+            || baseline.is_none()
+            || (road.is_some() && road != baseline)
+            || (matches!(restore, Restore::Saved(_)) && speed.value != limit)
+        {
+            *restore = Restore::Discarded;
+        }
+    }
+
     // Both a driver adjustment and a completed restore protect the selected
     // speed from a repeat report of this camera. Keep stale requests blocked.
     pub(super) fn preserve_selection(&mut self) {
@@ -166,7 +211,7 @@ impl CameraSpeedHold {
                 adjusted, restore, ..
             } => {
                 *adjusted = true;
-                *restore = None;
+                *restore = Restore::Discarded;
             }
             Self::Off => return,
         }
@@ -213,7 +258,12 @@ impl CameraSpeedHold {
 impl CruiseCarrot {
     // Run after buttons, pedal sync, automatic reductions and session cancellation.
     // Only the camera's own reduction is reversible.
-    pub(super) fn restore_camera_speed(&mut self, speed: Number, inputs: SpeedInputs) -> Number {
+    pub(super) fn restore_camera_speed(
+        &mut self,
+        speed: Number,
+        inputs: SpeedInputs,
+        now: f64,
+    ) -> Number {
         if self.pcm_cruise || !self.s.camera_speed_hold.active() {
             return speed;
         }
@@ -224,35 +274,25 @@ impl CruiseCarrot {
             None
         };
         let CameraSpeedHold::Holding {
-            limit,
             adjusted: false,
-            restore,
+            restore: Restore::Saved(selected),
             recovery,
+            ..
         } = &mut self.s.camera_speed_hold
         else {
             return speed;
         };
-        let Some(selected) = *restore else {
-            return speed;
-        };
-        if speed.value != *limit
-            || inputs
-                .road_sample()
-                .is_some_and(|(road, _)| Some(road) != recovery.road_limit)
-        {
-            *restore = None;
-            return speed;
-        }
+        let selected = *selected;
 
         // A slow lead also counts as "quiet" for rearming lead requests.
         // Here require no lead, or one outside the range and moving fast enough.
         let lead_clear =
             outside_range && (self.s.d_rel == 0. || self.s.v_lead_kph >= selected.value);
         let allowed = lead_clear
+            && inputs.motion_clear
             && inputs.nav.is_some_and(|nav| nav.restore_allowed)
             && self.s.desired_speed >= selected.value
             && self.s.v_ego_kph_set > 0.
-            && !matches!(self.s.x_state, 3 | 5)
             && self.s._gas_pressed_count < 0
             && !self.s._pause_auto_speed_up
             && !self.s._paddle_decel_active
@@ -260,13 +300,21 @@ impl CruiseCarrot {
             && self.s._soft_hold_active == 0
             && (self.s.apply_model_speed >= 0. || model_limit.is_some_and(|v| v >= selected.value));
 
-        // Holding + a valid nav sample means Clear. The existing road window
-        // and a separate radar window must both advance on fresh timestamps.
-        let radar = inputs.radar.filter(|_| allowed).map(|stamp| ((), stamp));
+        // The ordinary road window also advances under other speed limits.
+        // Start a new window when every restore condition is met. Both source
+        // timestamps must reach its end, even if the card loop runs faster.
+        let samples = inputs.nav.zip(inputs.radar).filter(|_| allowed);
+        let Some((nav, radar)) = samples else {
+            recovery.restore_since = None;
+            recovery.clear_lead.reset();
+            return speed;
+        };
+        let since = *recovery.restore_since.get_or_insert(now);
         if recovery
             .clear_lead
-            .observe(radar, QUIET_SECS, MOTION_MAX_AGE)
+            .observe(Some(((), radar)), QUIET_SECS, MOTION_MAX_AGE)
             && recovery.road.confirmed(QUIET_SECS)
+            && nav.stamp.min(radar) - since >= QUIET_SECS
         {
             self.s.camera_speed_hold.preserve_selection();
             return self.limit_set_speed(selected).min(selected);
@@ -288,6 +336,7 @@ pub(super) struct SpeedInputs {
     pub(super) road_limit: i32,
     pub(super) model: Option<f64>,
     pub(super) radar: Option<f64>,
+    pub(super) motion_clear: bool,
 }
 
 impl SpeedInputs {
@@ -328,26 +377,20 @@ impl NavSample {
         }
         let mut source = DefaultHasher::new();
         (owner, session).hash(&mut source);
-        // Only known non-camera guidance confirms release. An empty reason,
-        // lost guidance, a gas override or a section limit cannot do that.
+        // CarrotMan selects the lowest target. A turn, ramp or other
+        // restriction can be present even when "road" wins that comparison.
         let reason = cm.get_decel_reason().ok()?.to_str().ok()?;
         Some(Self {
             stamp,
             source: source.finish(),
-            restore_allowed: !cm.get_vehicle_navi_section_active()
-                && matches!(
-                    reason,
-                    "road"
-                        | "route"
-                        | "vturn"
-                        | "gap"
-                        | "atc"
-                        | "atc2"
-                        | "hda_curve"
-                        | "hda_ramp"
-                        | "stock_turn"
-                        | "stock_ramp"
-                ),
+            restore_allowed: reason == "road"
+                && !cm.get_vehicle_navi_section_active()
+                && (0..=2).contains(&cm.get_active_carrot())
+                && cm
+                    .get_atc_type()
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .is_some_and(|kind| matches!(kind, "" | "none" | "straight")),
         })
     }
 }
@@ -383,6 +426,7 @@ pub(super) struct Recovery {
     road_limit: Option<RoadLimit>,
     road: Confirmation<RoadLimit>,
     clear_lead: Confirmation<()>,
+    restore_since: Option<f64>,
     model_reference: Option<f64>,
     model: RequestRecovery,
     lead: RequestRecovery,
