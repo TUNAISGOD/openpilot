@@ -42,36 +42,56 @@ impl Model<'_> {
         on("ShareData") && on(self.key)
     }
 
-    fn verified(&self, dir: &Path, allowed: impl Fn() -> bool, buf: &mut [u8]) -> Option<File> {
+    fn verified(
+        &self,
+        dir: &Path,
+        allowed: impl Fn() -> Result<(), &'static str>,
+        buf: &mut [u8],
+    ) -> Result<File, &'static str> {
         let path = dir.join(self.name);
-        let meta = path.symlink_metadata().ok()?;
+        let meta = path
+            .symlink_metadata()
+            .map_err(|_| "model metadata unavailable")?;
         if !meta.is_file() || meta.len() != self.size {
-            return None;
+            return Err("model file type or size mismatch");
         }
-        let mut file = File::open(path).ok()?;
+        let mut file = File::open(path).map_err(|_| "model open failed")?;
         let mut hash = Sha256::new();
         let mut left = self.size;
         while left > 0 {
-            if !allowed() {
-                return None;
-            }
+            allowed()?;
             let n = left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..n]).ok()?;
+            file.read_exact(&mut buf[..n])
+                .map_err(|_| "model read failed")?;
             hash.update(&buf[..n]);
             left -= n as u64;
         }
-        if format!("{:x}", hash.finalize()) != self.sha || file.metadata().ok()?.len() != self.size
-        {
-            return None;
+        if format!("{:x}", hash.finalize()) != self.sha {
+            return Err("model SHA-256 mismatch");
         }
-        file.rewind().ok()?;
-        Some(file)
+        let meta = file.metadata().map_err(|_| "model metadata unavailable")?;
+        if meta.len() != self.size {
+            return Err("model size changed");
+        }
+        file.rewind().map_err(|_| "model rewind failed")?;
+        Ok(file)
     }
 }
 
-#[derive(Default)]
+// A deferral is local to one model and USB session. Transport and protocol
+// errors still abort setup through the outer Result.
+type Preparation = Result<Vec<u8>, &'static str>;
+
+fn upload_reason(error: Error) -> &'static str {
+    match error {
+        Error::Contract(reason) => reason,
+        Error::Closed => "session closed",
+        _ => "upload not permitted",
+    }
+}
+
 pub(super) struct Session {
-    ready: [Option<Vec<u8>>; MODELS.len()],
+    prepared: [Preparation; MODELS.len()],
     // CHUNK and STATE carry no size. Only allow them for models admitted
     // through an ordinary small LOAD on this same USB connection.
     small: HashSet<String>,
@@ -98,26 +118,30 @@ impl Session {
         let Some(sha) = head["sha256"].as_str() else {
             return Some(Vec::new());
         };
-        if kind == aux::MSG_LOAD {
+        let reason = if kind == aux::MSG_LOAD {
             let size = head["nbytes"].as_u64();
             if let Some(i) = MODELS.iter().position(|m| m.sha == sha) {
-                if let Some(ready) = self.ready[i]
-                    .as_ref()
-                    .filter(|_| size == Some(MODELS[i].size))
-                {
-                    return Some(ready.clone());
+                match &self.prepared[i] {
+                    _ if size != Some(MODELS[i].size) => "requested size mismatch",
+                    Ok(ready) => return Some(ready.clone()),
+                    Err(reason) => *reason,
                 }
             } else if size.is_some_and(|n| n > 0 && n < (40 << 20)) {
                 // Keep StripNet, BSD and YOLOX on the normal slot scheduler.
                 self.small.insert(sha.to_owned());
                 return None;
+            } else {
+                "unapproved model or size"
             }
         } else if self.small.contains(sha) {
             return None;
-        }
+        } else {
+            "chunk not admitted"
+        };
         // Failed is session-local. Hub resets it on reconnect, whereas
         // loading would cause a LOAD retry every ten seconds.
-        let state = json!({"sha256":sha,"state":"failed","detail":"front model deferred until parked USB reconnect"});
+        let state = json!({"sha256":sha,"state":"failed",
+            "detail":format_args!("front model deferred until parked USB reconnect ({reason})")});
         Some(aux::encode(&state, &[]).unwrap_or_default())
     }
 }
@@ -140,19 +164,34 @@ impl<T: Transport> Client<T> {
         params: &Path,
         deadline: Deadline,
     ) -> Result<(), Error> {
-        let mut session = Session::default();
-        if self.require_upload().is_ok() {
+        let mut prepared = [const { Err("not enabled at USB setup") }; MODELS.len()];
+        if let Err(error) = self.require_upload() {
+            prepared.fill(Err(upload_reason(error)));
+        } else {
             let enabled = models.each_ref().map(|model| model.enabled(params));
             for (i, model) in models.iter().enumerate() {
-                if enabled[i] && self.require_upload().is_ok() && deadline.remaining().is_ok() {
-                    session.ready[i] = self.prepare_one(model, dir, params, deadline)?;
-                    if session.ready[i].is_none() {
-                        eprintln!("jetlink: {} deferred until parked reconnect", model.name);
-                    }
+                if !enabled[i] {
+                    continue;
+                }
+                prepared[i] = if let Err(error) = self.require_upload() {
+                    Err(upload_reason(error))
+                } else if deadline.remaining().is_err() {
+                    Err("setup deadline expired")
+                } else {
+                    self.prepare_one(model, dir, params, deadline)?
+                };
+                if let Err(reason) = prepared[i] {
+                    eprintln!(
+                        "jetlink: {} deferred until parked reconnect ({reason})",
+                        model.name
+                    );
                 }
             }
         }
-        self.front = Some(session);
+        self.front = Some(Session {
+            prepared,
+            small: HashSet::new(),
+        });
         self.require_setup()
     }
 
@@ -162,13 +201,19 @@ impl<T: Transport> Client<T> {
         dir: &Path,
         params: &Path,
         deadline: Deadline,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<Preparation, Error> {
         let allowed = |client: &Self| {
-            model.enabled(params) && client.require_upload().is_ok() && deadline.remaining().is_ok()
+            if !model.enabled(params) {
+                return Err("not enabled during preparation");
+            }
+            client.require_upload().map_err(upload_reason)?;
+            deadline.remaining().map_err(|_| "setup deadline expired")?;
+            Ok(())
         };
         let mut buf = vec![0; aux::CHUNK];
-        let Some(mut file) = model.verified(dir, || allowed(self), &mut buf) else {
-            return Ok(None);
+        let mut file = match model.verified(dir, || allowed(self), &mut buf) {
+            Ok(file) => file,
+            Err(reason) => return Ok(Err(reason)),
         };
         let mut offset = 0;
         let mut kind = aux::MSG_LOAD;
@@ -176,12 +221,12 @@ impl<T: Transport> Client<T> {
         loop {
             // Do not start a frame without its full write allowance. A
             // failed write can be partial and requires USB resynchronization.
-            if !allowed(self) {
-                return Ok(None);
+            if let Err(reason) = allowed(self) {
+                return Ok(Err(reason));
             }
             let write = Deadline::after(Duration::from_millis(250))?;
             if write.0 > deadline.0 {
-                return Ok(None);
+                return Ok(Err("insufficient setup time for write"));
             }
             let sequence = self.send(kind, &payload, write)?;
             // Either write can start ORT. Losing permission stops new sends,
@@ -218,8 +263,8 @@ impl<T: Transport> Client<T> {
                         return Err(Error::Contract("invalid front model reply"));
                     }
                     match head["state"].as_str() {
-                        Some("ready") => return Ok(allowed(self).then_some(msg.payload)),
-                        Some("failed") => return Ok(None),
+                        Some("ready") => return Ok(allowed(self).map(|()| msg.payload)),
+                        Some("failed") => return Ok(Err("peer reported model failure")),
                         Some("loading") => loading = true,
                         Some("need_upload") if kind == aux::MSG_LOAD && !loading => break,
                         _ => return Err(Error::Contract("unexpected front model state")),
@@ -228,7 +273,7 @@ impl<T: Transport> Client<T> {
             }
             let count = (model.size - offset).min(aux::CHUNK as u64) as usize;
             if file.read_exact(&mut buf[..count]).is_err() {
-                return Ok(None);
+                return Ok(Err("model chunk read failed"));
             }
             kind = aux::MSG_CHUNK;
             payload = aux::encode(
@@ -383,11 +428,11 @@ mod tests {
         };
         for key in ["ShareData", model.key] {
             fs::write(path.join(key), b"0").unwrap();
-            assert!(prepare(&mut client).is_none());
+            assert_eq!(prepare(&mut client), Err("not enabled during preparation"));
             fs::write(path.join(key), b"1").unwrap();
         }
         fs::write(path.join(model.name), vec![8; data.len()]).unwrap();
-        assert!(prepare(&mut client).is_none());
+        assert_eq!(prepare(&mut client), Err("model SHA-256 mismatch"));
         fs::write(path.join(model.name), data).unwrap();
         let parked = Arc::new(AtomicBool::new(false));
         let p = parked.clone();
@@ -398,14 +443,20 @@ mod tests {
         }));
         let p = parked.clone();
         client.app.as_mut().unwrap().parked = Arc::new(move || p.load(Ordering::Acquire));
-        assert!(prepare(&mut client).is_none());
+        assert_eq!(
+            prepare(&mut client),
+            Err("park until the Jetson model is prepared")
+        );
         assert!(client.transport.sent.is_empty());
         parked.store(true, Ordering::Release);
         client
             .transport
             .replies
             .push_back(state(1, &sha, "need_upload"));
-        assert!(prepare(&mut client).is_none());
+        assert_eq!(
+            prepare(&mut client),
+            Err("park until the Jetson model is prepared")
+        );
         assert_eq!(client.transport.sent.len(), 2);
     }
 
@@ -441,7 +492,7 @@ mod tests {
             assert!(client
                 .prepare_one(&model, path, path, deadline)
                 .unwrap()
-                .is_none());
+                .is_err());
             assert!(client.transport.replies.is_empty());
             assert_eq!(client.transport.sent.len(), seq as usize);
         }
@@ -485,10 +536,10 @@ mod tests {
         let (mut client, model) = fixture(path, b"test", &sha);
         client.transport.replies.push_back(state(1, &sha, "failed"));
         let deadline = Deadline::after(Duration::from_secs(2)).unwrap();
-        assert!(client
-            .prepare_one(&model, path, path, deadline)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            client.prepare_one(&model, path, path, deadline).unwrap(),
+            Err("peer reported model failure")
+        );
 
         let mut peer_error = state(1, &sha, "failed");
         peer_error.header.kind = 14;
@@ -517,8 +568,44 @@ mod tests {
     }
 
     #[test]
+    fn deferred_setup_reasons_survive_local_load_without_sending_usb_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let (mut client, _) = fixture(path, b"test", "fixture");
+        for (deadline, road_reason) in [
+            (Deadline(0), "setup deadline expired"),
+            (
+                Deadline::after(Duration::from_secs(2)).unwrap(),
+                "model metadata unavailable",
+            ),
+        ] {
+            client
+                .prepare_front_models(&MODELS, path, path, deadline)
+                .unwrap();
+            let session = client.front.as_mut().unwrap();
+            for (model, reason) in MODELS.iter().zip([road_reason, "not enabled at USB setup"]) {
+                let load =
+                    aux::encode(&json!({"sha256":model.sha,"nbytes":model.size}), &[]).unwrap();
+                let reply = session.local_reply(aux::MSG_LOAD, &load).unwrap();
+                let (head, blob) = aux::decode(&reply).unwrap();
+                assert_eq!(head["state"], "failed");
+                assert_eq!(head["sha256"], model.sha);
+                assert_eq!(
+                    head["detail"],
+                    format!("front model deferred until parked USB reconnect ({reason})")
+                );
+                assert!(blob.is_empty());
+            }
+            assert!(client.transport.sent.is_empty());
+        }
+    }
+
+    #[test]
     fn active_usb_never_reloads_front_or_accepts_late_state_but_passes_small_uploads() {
-        let mut session = Session::default();
+        let mut session = Session {
+            prepared: [const { Err("not enabled at USB setup") }; MODELS.len()],
+            small: HashSet::new(),
+        };
         let load =
             |sha: &str, size: u64| aux::encode(&json!({"sha256":sha,"nbytes":size}), &[]).unwrap();
         let chunk = |sha: &str| aux::encode(&json!({"sha256":sha,"offset":0}), &[b"data"]).unwrap();
@@ -528,7 +615,7 @@ mod tests {
             let held = session.local_reply(aux::MSG_LOAD, &request).unwrap();
             assert_eq!(aux::decode(&held).unwrap().0["state"], "failed");
             assert!(!session.accepts_state(&ready));
-            session.ready[i] = Some(ready.clone());
+            session.prepared[i] = Ok(ready.clone());
             assert_eq!(session.local_reply(aux::MSG_LOAD, &request), Some(ready));
             let held = session
                 .local_reply(aux::MSG_LOAD, &load(model.sha, model.size + 1))

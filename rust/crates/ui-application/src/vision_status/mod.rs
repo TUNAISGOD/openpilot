@@ -1,5 +1,6 @@
 pub mod blindspot;
 mod encoding;
+use openpilot_carrot_state::lane_marking;
 use openpilot_logmessaged::{JsonValue, JsonView};
 use serde::Serialize;
 
@@ -190,6 +191,48 @@ pub struct DisplayState {
     pub latency_ms: Option<Latency>,
 }
 impl DisplayState {
+    pub(crate) fn for_card(
+        packet: Option<&Packet>,
+        now: i128,
+        uses_ccnc: bool,
+        messages: &openpilot_messaging::state::State,
+        started_frame: i64,
+    ) -> Self {
+        let mut display = Self::at(packet, now);
+        if !uses_ccnc {
+            return display;
+        }
+
+        // Replace only the card's lane fields. BSD still comes from xiaogeVision,
+        // whose front model latency does not describe StripNet markings.
+        let topic = messages
+            .topic(lane_marking::SERVICE)
+            .ok()
+            .filter(|t| t.seen && t.receive_frame >= started_frame);
+        let markings = topic
+            .filter(|t| t.valid)
+            .and_then(|t| {
+                Some(lane_marking::read_stamped(
+                    t.event().ok()?,
+                    u64::try_from(now).ok()?,
+                ))
+            })
+            .unwrap_or([None; 2]);
+        [display.left_lane, display.right_lane] = markings.map(|side| match side {
+            Some((mark, stamp)) if stamp > 0 => i32::from(!mark.dashed),
+            _ => -1,
+        });
+        display.state = if display.left_lane >= 0 || display.right_lane >= 0 {
+            Status::Running
+        } else if packet.is_some() || topic.is_some() {
+            Status::Stale
+        } else {
+            Status::Waiting
+        };
+        display.latency_ms = None;
+        display
+    }
+
     pub fn at(packet: Option<&Packet>, now: i128) -> Self {
         let Some(packet) = packet else {
             return Self {

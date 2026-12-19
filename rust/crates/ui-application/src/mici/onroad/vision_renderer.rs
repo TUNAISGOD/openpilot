@@ -1,6 +1,8 @@
 use crate::{
+    cache::TimedCache,
     context::Context,
     paint::{self, color, Text},
+    params::Read,
     render_diagnostics::{Clock, SystemClock},
     state::messages,
     vision_status::{DisplayState, Packet, Status},
@@ -18,10 +20,16 @@ const GRAY: u32 = color(160, 168, 177, 255);
 const CYAN: u32 = color(100, 220, 255, 255);
 const AMBER: u32 = color(255, 215, 0, 255);
 
+fn uses_ccnc(params: &impl Read) -> Result<bool, crate::Error> {
+    let [display, block] = openpilot_params::CCNC_LANE_OBSERVER_KEYS;
+    Ok(params.boolean(display)? || params.boolean(block)?)
+}
+
 pub struct VisionRenderer {
     state: WidgetState,
     context: Context,
     packet: Option<Packet>,
+    ccnc: TimedCache<bool>,
     now_nanos: Rc<dyn Fn() -> i128>,
 }
 impl VisionRenderer {
@@ -33,11 +41,19 @@ impl VisionRenderer {
             state: WidgetState::default(),
             context,
             packet: None,
+            ccnc: TimedCache::new(false),
             now_nanos,
         }
     }
     pub fn display_state(&self) -> DisplayState {
-        DisplayState::at(self.packet.as_ref(), (self.now_nanos)())
+        let ui = self.context.ui.borrow();
+        DisplayState::for_card(
+            self.packet.as_ref(),
+            (self.now_nanos)(),
+            self.ccnc.value && ui.started && ui.slow.share_data,
+            &self.context.messages.borrow().state,
+            ui.started_frame,
+        )
     }
     fn text(
         draw: &mut dyn Draw,
@@ -112,6 +128,9 @@ impl Widget for VisionRenderer {
         if !ui.slow.share_data || !ui.started {
             self.packet = None;
         } else {
+            self.ccnc.refresh((self.context.now_monotonic)(), || {
+                uses_ccnc(self.context.params.as_ref())
+            });
             let messages = self.context.messages.borrow();
             let topic = messages
                 .state
@@ -255,3 +274,6 @@ impl Widget for VisionRenderer {
         Ok(RenderResult::None)
     }
 }
+
+#[cfg(test)]
+mod tests;
