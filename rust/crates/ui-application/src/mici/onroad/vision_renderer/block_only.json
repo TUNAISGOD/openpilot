@@ -1,0 +1,69 @@
+{
+  "alcBlock": {
+    "left": "yellow",
+    "leftAgeNs": 150000000,
+    "right": null,
+    "rightAgeNs": null
+  },
+  "cameraMonoTimeNanos": 1000000000,
+  "counters": {
+    "drop_frame_id_after": 0,
+    "drop_frame_id_before": 0,
+    "drop_hold_after": 0,
+    "drop_hold_before": 0,
+    "errors": 0,
+    "exact": 1,
+    "frame_mismatch": 0,
+    "nearest": 0,
+    "processed": 1,
+    "stale_inputs": 0
+  },
+  "frameId": 7,
+  "left": {
+    "color": "unknown",
+    "colorAgeNs": null,
+    "displayResetNs": 1000000000,
+    "raw": {
+      "color": "unknown",
+      "colorConfidence": 0.0,
+      "reason": "lane_prob_dip",
+      "type": "unknown",
+      "typeConfidence": 0.0
+    },
+    "type": "unknown",
+    "typeAgeNs": null
+  },
+  "mode": "stripnet",
+  "model": {
+    "name": "lane_strip_v4",
+    "sha256": "4a41cd4dcb8b",
+    "v4": true,
+    "version": 4
+  },
+  "publishMonoTimeNanos": 1050000000,
+  "right": {
+    "color": "unknown",
+    "colorAgeNs": null,
+    "displayResetNs": 1000000000,
+    "raw": {
+      "color": "unknown",
+      "colorConfidence": 0.0,
+      "reason": "lane_prob_dip",
+      "type": "unknown",
+      "typeConfidence": 0.0
+    },
+    "type": "unknown",
+    "typeAgeNs": null
+  },
+  "timing": {
+    "cameraToPublishMs": 50.0,
+    "engine": "rust",
+    "extractMs": 0.008722,
+    "frameMatch": "exact",
+    "frameOffsetMs": 0.0,
+    "inferMs": 0.000354,
+    "processingMs": 0.0
+  },
+  "type": "ccncLaneMarking",
+  "version": 1
+}

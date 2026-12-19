@@ -1,6 +1,7 @@
 pub mod blindspot;
 mod encoding;
-use openpilot_carrot_state::lane_marking;
+use num_traits::ToPrimitive;
+use openpilot_carrot_state::lane_marking::{self, Marking, StampedFrame, MAX_AGE_NS};
 use openpilot_logmessaged::{JsonValue, JsonView};
 use serde::Serialize;
 
@@ -190,41 +191,82 @@ pub struct DisplayState {
     pub clear_side: String,
     pub latency_ms: Option<Latency>,
 }
-impl DisplayState {
-    pub(crate) fn for_card(
-        packet: Option<&Packet>,
-        now: i128,
-        uses_ccnc: bool,
+
+/// Only a new publication can replace a rejected or expired observation.
+#[derive(Default)]
+pub(crate) struct CcncCard {
+    stamp: Option<u64>,
+    frame: Option<StampedFrame>,
+    last_check: std::cell::Cell<Option<u64>>,
+}
+
+impl CcncCard {
+    pub(crate) fn receive(
+        &mut self,
         messages: &openpilot_messaging::state::State,
         started_frame: i64,
-    ) -> Self {
-        let mut display = Self::at(packet, now);
-        if !uses_ccnc {
-            return display;
+    ) {
+        let Some(topic) = messages
+            .topic(lane_marking::SERVICE)
+            .ok()
+            .filter(|t| t.seen && t.receive_frame >= started_frame)
+        else {
+            *self = Self::default();
+            return;
+        };
+        if !topic.valid {
+            self.frame = None;
         }
+        if self.stamp == Some(topic.log_mono_time) {
+            return;
+        }
+        self.stamp = Some(topic.log_mono_time);
+        // SubMaster samples CLOCK_MONOTONIC at receipt. A delayed paint must
+        // not turn a future or out-of-window timestamp into a valid result.
+        let received = (topic.receive_time * 1e9).round().to_u64();
+        self.last_check.set(received);
+        self.frame = received
+            .filter(|_| topic.valid)
+            .and_then(|at| lane_marking::read_stamped_frame(topic.event().ok()?, at));
+    }
+
+    fn current(&self, now: i128) -> Option<[Option<Marking>; 2]> {
+        let frame = self.frame?;
+        // Restore last_check only on success. After expiry or a clock
+        // rollback, this publication stays stale until receive sees a new stamp.
+        let last = self.last_check.take()?;
+        let now = u64::try_from(now).ok()?;
+        if now < last || now.checked_sub(frame.camera_ns)? > MAX_AGE_NS {
+            return None;
+        }
+        let markings = frame.markings.map(|side| {
+            let (mark, stamp) = side?;
+            (stamp > 0 && now.checked_sub(stamp)? <= MAX_AGE_NS).then_some(mark)
+        });
+        if markings == [None; 2] && frame.markings != [None; 2] {
+            return None;
+        }
+        self.last_check.set(Some(now));
+        Some(markings)
+    }
+}
+
+impl DisplayState {
+    pub(crate) fn for_card(packet: Option<&Packet>, now: i128, ccnc: Option<&CcncCard>) -> Self {
+        let mut display = Self::at(packet, now);
+        let Some(ccnc) = ccnc else {
+            return display;
+        };
 
         // Replace only the card's lane fields. BSD still comes from xiaogeVision,
         // whose front model latency does not describe StripNet markings.
-        let topic = messages
-            .topic(lane_marking::SERVICE)
-            .ok()
-            .filter(|t| t.seen && t.receive_frame >= started_frame);
-        let markings = topic
-            .filter(|t| t.valid)
-            .and_then(|t| {
-                Some(lane_marking::read_stamped(
-                    t.event().ok()?,
-                    u64::try_from(now).ok()?,
-                ))
-            })
-            .unwrap_or([None; 2]);
-        [display.left_lane, display.right_lane] = markings.map(|side| match side {
-            Some((mark, stamp)) if stamp > 0 => i32::from(!mark.dashed),
-            _ => -1,
-        });
-        display.state = if display.left_lane >= 0 || display.right_lane >= 0 {
+        let current = ccnc.current(now);
+        [display.left_lane, display.right_lane] = current
+            .unwrap_or([None; 2])
+            .map(|side| side.map_or(-1, |mark| i32::from(!mark.dashed)));
+        display.state = if current.is_some() {
             Status::Running
-        } else if packet.is_some() || topic.is_some() {
+        } else if packet.is_some() || ccnc.stamp.is_some() {
             Status::Stale
         } else {
             Status::Waiting

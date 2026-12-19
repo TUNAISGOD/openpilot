@@ -233,6 +233,107 @@ mod tests {
     use super::alc_yellow_heads;
 
     #[test]
+    fn block_only_publishes_fresh_unknowns_even_with_a_confirmed_yellow_boundary() {
+        use super::{Daemon, Nv12, Recogniser, Step};
+        use crate::{
+            messages::{encode, Calibration, CarState, DeviceState, Line, ModelV2},
+            model::StripModel,
+            result::filter_input,
+        };
+        use openpilot_carrot_state::lane_marking::DisplayOptions;
+
+        let model = StripModel::load(
+            include_bytes!("../assets/lane_strip_v4.json"),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../openpilot/selfdrive/carrot/xiaoge/assets/lane_strip_v4.onnx"),
+        )
+        .unwrap();
+        let mut daemon = Daemon::new(Recogniser::new(model));
+        // Seed two confirmations. A probability dip retains them without a Jetlink request.
+        for stamp in [800_000_000, 900_000_000] {
+            let raw = [
+                filter_input("dashed", "yellow", 1., 1., stamp, true, "strip_model"),
+                filter_input("solid", "white", 1., 1., stamp, false, "strip_model"),
+            ];
+            daemon.policy.confirm(stamp, &raw, stamp);
+        }
+        let camera = 1_000_000_000;
+        let sent = 1_050_000_000;
+        daemon.latest.calibration = Some((
+            Calibration {
+                cal_status: 1,
+                rpy_calib: vec![0.; 3],
+            },
+            true,
+            camera,
+        ));
+        daemon.latest.car = Some((CarState::default(), camera));
+        daemon.latest.device = Some((
+            DeviceState {
+                started: true,
+                device_type: 5,
+            },
+            camera,
+        ));
+        let inputs = ModelV2 {
+            frame_id: 7,
+            timestamp_eof: camera as u64,
+            lane_lines: vec![Line::default(); 3],
+            lane_line_probs: vec![0.2; 3],
+            ..Default::default()
+        };
+        let image = Nv12::from_buffer(&[0; 6], 2, 2, 2, 4).unwrap();
+        let Step::Published { packet, .. } = daemon.step(
+            &inputs,
+            camera,
+            Some((
+                inputs.frame_id,
+                inputs.timestamp_eof,
+                &image,
+                "exact",
+                camera,
+            )),
+            || sent,
+            |_| None,
+            DisplayOptions::default(),
+            true,
+        ) else {
+            panic!("expected a block-only StripNet packet")
+        };
+        assert_eq!(packet["alcBlock"]["left"], "yellow");
+        for side in ["left", "right"] {
+            assert_eq!(packet[side]["type"], "unknown");
+            assert_eq!(packet[side]["color"], "unknown");
+            assert_eq!(packet[side]["typeAgeNs"], serde_json::Value::Null);
+            assert_eq!(packet[side]["colorAgeNs"], serde_json::Value::Null);
+        }
+
+        // Use the same cereal encoding and publish timestamp as the runtime.
+        let bytes = encode(
+            &serde_json::to_vec(&packet).unwrap(),
+            packet["publishMonoTimeNanos"].as_u64().unwrap(),
+        );
+        let msg = capnp::serialize::read_message_from_flat_slice(
+            &mut bytes.as_slice(),
+            Default::default(),
+        )
+        .unwrap();
+        let event = msg
+            .get_root::<openpilot_cereal::log_capnp::event::Reader>()
+            .unwrap();
+        let read = |now| openpilot_carrot_state::lane_marking::read_stamped_frame(event, now);
+        let frame = read(sent as u64).unwrap();
+        assert_eq!(frame.camera_ns, camera as u64);
+        assert_eq!(frame.markings, [None; 2]);
+        assert_eq!(
+            openpilot_carrot_state::lane_marking::read_stamped(event, sent as u64),
+            [None; 2]
+        );
+        assert!(read(1_500_000_000).is_some());
+        assert!(read(1_500_000_001).is_none());
+    }
+
+    #[test]
     fn both_sides_yellow_keeps_only_the_left_block() {
         assert_eq!(alc_yellow_heads([Some(1), Some(2)]), [Some(1), None]);
     }

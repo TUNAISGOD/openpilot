@@ -5,7 +5,7 @@ use crate::{
     params::Read,
     render_diagnostics::{Clock, SystemClock},
     state::messages,
-    vision_status::{DisplayState, Packet, Status},
+    vision_status::{CcncCard, DisplayState, Packet, Status},
 };
 use openpilot_ui_framework::{
     draw::Draw,
@@ -30,6 +30,7 @@ pub struct VisionRenderer {
     context: Context,
     packet: Option<Packet>,
     ccnc: TimedCache<bool>,
+    markings: CcncCard,
     now_nanos: Rc<dyn Fn() -> i128>,
 }
 impl VisionRenderer {
@@ -42,6 +43,7 @@ impl VisionRenderer {
             context,
             packet: None,
             ccnc: TimedCache::new(false),
+            markings: CcncCard::default(),
             now_nanos,
         }
     }
@@ -50,9 +52,7 @@ impl VisionRenderer {
         DisplayState::for_card(
             self.packet.as_ref(),
             (self.now_nanos)(),
-            self.ccnc.value && ui.started && ui.slow.share_data,
-            &self.context.messages.borrow().state,
-            ui.started_frame,
+            (self.ccnc.value && ui.started && ui.slow.share_data).then_some(&self.markings),
         )
     }
     fn text(
@@ -127,11 +127,15 @@ impl Widget for VisionRenderer {
         let ui = self.context.ui.borrow();
         if !ui.slow.share_data || !ui.started {
             self.packet = None;
+            self.markings = CcncCard::default();
         } else {
             self.ccnc.refresh((self.context.now_monotonic)(), || {
                 uses_ccnc(self.context.params.as_ref())
             });
             let messages = self.context.messages.borrow();
+            if self.ccnc.value {
+                self.markings.receive(&messages.state, ui.started_frame);
+            }
             let topic = messages
                 .state
                 .topic("customReservedRawData0")

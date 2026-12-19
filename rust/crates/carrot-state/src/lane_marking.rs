@@ -74,53 +74,69 @@ impl Marking {
     }
 }
 
+/// A validated `StripNet` display sample. Both sides may be unclassified even
+/// when the camera and publisher are current (e.g. lane-change blocking only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StampedFrame {
+    pub camera_ns: u64,
+    pub markings: [Option<(Marking, u64)>; 2],
+}
+
 #[must_use]
 pub fn read(event: event::Reader<'_>, now_ns: u64) -> [Option<Marking>; 2] {
-    decode(event, now_ns, false).map(|item| item.map(|(mark, _)| mark))
+    decode(event, now_ns, false).map_or([None; 2], |frame| {
+        frame.markings.map(|item| item.map(|(mark, _)| mark))
+    })
 }
 
 /// For slow consumers. Preserve the oldest contributing observation instead
 /// of extending a confirmation by the publisher or polling interval.
 #[must_use]
 pub fn read_stamped(event: event::Reader<'_>, now_ns: u64) -> [Option<(Marking, u64)>; 2] {
+    read_stamped_frame(event, now_ns).map_or([None; 2], |frame| frame.markings)
+}
+
+/// As for `read_stamped`, but distinguish an explicit pair of unknowns from
+/// a missing, malformed, conflicting or expired observation.
+#[must_use]
+pub fn read_stamped_frame(event: event::Reader<'_>, now_ns: u64) -> Option<StampedFrame> {
     decode(event, now_ns, true)
 }
 
-fn decode(event: event::Reader<'_>, now_ns: u64, strict: bool) -> [Option<(Marking, u64)>; 2] {
+fn decode(event: event::Reader<'_>, now_ns: u64, strict: bool) -> Option<StampedFrame> {
     if !event.get_valid() {
-        return [None; 2];
+        return None;
     }
-    let Ok(event::Which::CustomReservedRawData2(Ok(bytes))) = event.which() else {
-        return [None; 2];
+    let event::Which::CustomReservedRawData2(Ok(bytes)) = event.which().ok()? else {
+        return None;
     };
-    let Some(age) = now_ns
-        .checked_sub(event.get_log_mono_time())
-        .filter(|age| *age <= MAX_AGE_NS)
-    else {
-        return [None; 2];
-    };
-    if bytes.len() > 8192 {
-        return [None; 2];
-    }
-    let Ok(packet) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return [None; 2];
-    };
-    if packet["type"] != "ccncLaneMarking" || packet["version"] != 1 {
-        return [None; 2];
-    }
     let sent = event.get_log_mono_time();
-    if strict
-        && (sent == 0
+    let age = now_ns.checked_sub(sent).filter(|age| *age <= MAX_AGE_NS)?;
+    if bytes.len() > 8192 {
+        return None;
+    }
+    let packet = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    if packet["type"] != "ccncLaneMarking" || packet["version"] != 1 {
+        return None;
+    }
+    let camera_ns = if strict {
+        let camera = packet["cameraMonoTimeNanos"].as_u64()?;
+        if sent == 0
             || packet["publishMonoTimeNanos"].as_u64() != Some(sent)
             || packet["mode"] != "stripnet"
             || packet["timing"]["frameMatch"] != "exact"
-            || !packet["cameraMonoTimeNanos"]
-                .as_u64()
-                .is_some_and(|t| t > 0 && t <= sent && now_ns - t <= MAX_AGE_NS))
-    {
-        return [None; 2];
-    }
-    ["left", "right"].map(|side| {
+            || camera == 0
+            || camera > sent
+            || now_ns - camera > MAX_AGE_NS
+        {
+            return None;
+        }
+        camera
+    } else {
+        sent
+    };
+    let sides = ["left", "right"];
+    let markings = sides.map(|side| {
         let entry = &packet[side];
         let older = entry["typeAgeNs"]
             .as_u64()?
@@ -133,12 +149,31 @@ fn decode(event: event::Reader<'_>, now_ns: u64, strict: bool) -> [Option<(Marki
             return None;
         }
         let stamp = if strict {
-            sent.checked_sub(older)?
-                .min(packet["cameraMonoTimeNanos"].as_u64()?)
+            sent.checked_sub(older)?.min(camera_ns)
         } else {
             sent
         };
         Some((marking, stamp))
+    });
+    if strict
+        && markings == [None; 2]
+        && !sides.iter().all(|&side| {
+            let entry = &packet[side];
+            entry["type"] == "unknown"
+                && entry["color"] == "unknown"
+                && entry
+                    .get("typeAgeNs")
+                    .is_some_and(serde_json::Value::is_null)
+                && entry
+                    .get("colorAgeNs")
+                    .is_some_and(serde_json::Value::is_null)
+        })
+    {
+        return None;
+    }
+    Some(StampedFrame {
+        camera_ns,
+        markings,
     })
 }
 
