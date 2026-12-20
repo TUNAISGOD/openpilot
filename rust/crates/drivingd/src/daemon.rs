@@ -438,10 +438,18 @@ pub fn run(
                 || extra.is_none()
                 || main_wide
                 || !standby_frame.fresh(noo_aux::boot_ns())
-                || !params
-                    .get_scalar_or_default("CarrotCruiseMode", |b| b == b"3")
-                    .unwrap_or(false)
             {
+                return None;
+            }
+            let mode = params
+                .get_scalar_or_default("CarrotCruiseMode", |b| match b {
+                    b"1" => 1,
+                    b"2" => 2,
+                    b"3" => 3,
+                    _ => 0,
+                })
+                .ok()?;
+            if mode == 0 {
                 return None;
             }
             parallax::motion(
@@ -450,9 +458,10 @@ pub fn run(
                 frame.metadata,
                 extra_frame.metadata,
                 process::monotonic(),
+                mode,
             )
         };
-        let mut parallax_requested = false;
+        let mut parallax_requested = 0;
         external.begin_with_parallax(
             openpilot_jetlink::runtime::FrameInput {
                 controls,
@@ -486,7 +495,7 @@ pub fn run(
                     [layout.width, layout.height, layout.stride],
                     calibration.extra(),
                 )?;
-                parallax_requested = motion.mode == 3;
+                parallax_requested = motion.mode;
                 Some(sample)
             },
         );
@@ -829,10 +838,17 @@ pub fn run(
             let parallax = (external.selected_sha()
                 == openpilot_jetlink::jetson_pick::PARALLAX_SHA)
                 .then(|| {
-                    parallax_requested
+                    // Modes 2 and 3 share a wire format. Recheck the original
+                    // local selection before accepting this frame's answer.
+                    if parallax_requested != 0
                         && external.status.parallax.is_some()
-                        && parallax_motion().is_some_and(|motion| motion.mode == 3)
+                        && parallax_motion().is_some_and(|motion| motion.mode == parallax_requested)
                         && start.elapsed() < WARM_FRAME
+                    {
+                        parallax_requested
+                    } else {
+                        0
+                    }
                 });
             jetlink::publication(
                 &mut messages,

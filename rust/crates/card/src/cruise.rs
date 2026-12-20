@@ -46,7 +46,7 @@ fn model_speed_up_limit(cs: car_state::Reader<'_>, cm: carrot_man::Reader<'_>) -
 
 pub struct CruiseCarrot {
     s: state::CruiseState,
-    parallax: parallax::Auto,
+    parallax: parallax::Selection,
     params: Params,
     pcm_cruise: bool,
     brand: String,
@@ -74,7 +74,7 @@ impl CruiseCarrot {
         );
         Ok(Self {
             s,
-            parallax: parallax::Auto::default(),
+            parallax: parallax::Selection::default(),
             params,
             pcm_cruise: cp.get_pcm_cruise(),
             brand: cp.get_brand()?.to_str()?.to_owned(),
@@ -177,11 +177,18 @@ impl CruiseCarrot {
         let prior_speed = self.s.v_cruise_kph.value;
         self.add_log("");
         self.update_params(is_metric)?;
-        let configured = self.openpilot_longitudinal
-            && self
-                .params
-                .get_scalar_or_default("CarrotCruiseMode", |b| b == b"3")
-                .unwrap_or(false);
+        let configured = if self.openpilot_longitudinal {
+            self.params
+                .get_scalar_or_default("CarrotCruiseMode", |b| match b {
+                    b"1" => 1,
+                    b"2" => 2,
+                    b"3" => 3,
+                    _ => 0,
+                })
+                .unwrap_or_default()
+        } else {
+            0
+        };
         if self.parallax.configure(configured, sm, now) {
             // Do not carry a fixed-deceleration request across a policy switch.
             self.s.carrot_cruise_active = false;

@@ -276,48 +276,88 @@ fn scene(now: f64, red: i32, x: i32, session: bool) -> State {
     sm
 }
 
+fn press(c: &mut super::super::CruiseCarrot, kind: Type, enabled: bool) -> f64 {
+    use super::super::{Number, SpeedInputs};
+    let mut msg = Builder::new_default();
+    let mut cs = msg.init_root::<car_state::Builder>();
+    cs.set_can_valid(true);
+    cs.set_gear_shifter(GearShifter::Drive);
+    cs.reborrow().init_cruise_state().set_available(true);
+    let mut edges = cs.reborrow().init_button_events(2);
+    for i in 0..2 {
+        let mut b = edges.reborrow().get(i);
+        b.set_type(kind);
+        b.set_pressed(i == 0);
+    }
+    c.update_buttons(
+        cs.into_reader(),
+        enabled,
+        Number::int(80.),
+        1.,
+        SpeedInputs::default(),
+        None,
+    )
+    .unwrap()
+    .0
+    .value
+}
+
+#[test]
+fn manual_parallax_toggles_without_engaging_and_keeps_speed_adjustments() {
+    use super::super::{pedals::tests::cruise, Number};
+    for mode in [1, 2] {
+        let mut c = cruise();
+        c.s._lfa_button_mode = 2;
+        c.s.v_ego_kph_set = 85.;
+        assert!(c.parallax.configure(mode, &scene(10., 1, 3, true), 10.));
+        assert_eq!(press(&mut c, Type::LfaButton, false), 80.);
+        assert!(c.s.carrot_cruise_active);
+        assert!(!c.s._lat_enabled);
+        assert_eq!(c.s._activate_cruise, 0);
+        assert_eq!(press(&mut c, Type::AccelCruise, false), 80.);
+        assert!(!c.s.carrot_cruise_active);
+        assert_eq!(c.s._activate_cruise, 0);
+        press(&mut c, Type::LfaButton, true);
+        for (button, speed) in [
+            (Type::AccelCruise, 90.),
+            (Type::DecelCruise, 70.),
+            (Type::SetCruise, 85.),
+            (Type::ResumeCruise, 95.),
+        ] {
+            c.s._v_cruise_kph_at_brake = Number::int(95.);
+            assert_eq!(press(&mut c, button, true), speed);
+            assert!(c.s.carrot_cruise_active);
+            assert_eq!(c.parallax.state(), 0);
+            assert_eq!(c.s._activate_cruise, 0);
+        }
+        press(&mut c, Type::LfaButton, true);
+        assert!(!c.s.carrot_cruise_active);
+        assert!(c.parallax.configure(mode, &scene(11., 0, 1, false), 11.));
+        for _ in 0..2 {
+            press(&mut c, Type::LfaButton, true);
+            assert!(c.s.carrot_cruise_active);
+        }
+    }
+}
+
 #[test]
 fn lfa_only_pauses_the_verified_session_and_minus_keeps_its_speed_step() {
-    use super::super::{pedals::tests::cruise, CruiseCarrot, Number, SpeedInputs};
-    let press = |c: &mut CruiseCarrot, kind| {
-        let mut msg = Builder::new_default();
-        let mut cs = msg.init_root::<car_state::Builder>();
-        cs.set_can_valid(true);
-        cs.set_gear_shifter(GearShifter::Drive);
-        cs.reborrow().init_cruise_state().set_available(true);
-        let mut edges = cs.reborrow().init_button_events(2);
-        for i in 0..2 {
-            let mut b = edges.reborrow().get(i);
-            b.set_type(kind);
-            b.set_pressed(i == 0);
-        }
-        c.update_buttons(
-            cs.into_reader(),
-            true,
-            Number::int(80.),
-            1.,
-            SpeedInputs::default(),
-            None,
-        )
-        .unwrap()
-        .0
-        .value
-    };
+    use super::super::pedals::tests::cruise;
     let mut c = cruise();
     c.s._lfa_button_mode = 2;
     c.s.v_ego_kph_set = 85.;
-    c.parallax.configure(true, &scene(10., 0, 1, false), 10.);
-    press(&mut c, Type::LfaButton);
+    c.parallax.configure(3, &scene(10., 0, 1, false), 10.);
+    press(&mut c, Type::LfaButton, true);
     assert!(c.s.carrot_cruise_active);
     assert_eq!(c.parallax.state(), 0);
-    c.parallax.configure(true, &scene(10., 0, 1, true), 10.);
+    c.parallax.configure(3, &scene(10., 0, 1, true), 10.);
     for expected in [2, 0] {
-        press(&mut c, Type::LfaButton);
+        press(&mut c, Type::LfaButton, true);
         assert_eq!(c.parallax.state(), expected);
         assert!(!c.s.carrot_cruise_active);
         assert_eq!(c.s._activate_cruise, 0);
     }
-    assert_eq!(press(&mut c, Type::DecelCruise), 70.);
+    assert_eq!(press(&mut c, Type::DecelCruise, true), 70.);
     assert!(!c.s.carrot_cruise_active);
 }
 
@@ -328,8 +368,8 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
     cs.set_can_valid(true);
     cs.set_gear_shifter(GearShifter::Drive);
     let mut cruise = CruiseState::new(0, 0, false, false);
-    let mut auto = Auto::default();
-    let tick = |auto: &mut Auto,
+    let mut auto = Selection::default();
+    let tick = |auto: &mut Selection,
                 configured,
                 session,
                 red,
@@ -339,7 +379,7 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
         for i in 0..=5 {
             let now = 10. + i as f64 * 0.05;
             let sm = scene(now, red, x, session);
-            auto.configure(configured, &sm, now);
+            auto.configure(if configured { 3 } else { 0 }, &sm, now);
             auto.update(cruise, car.reborrow_as_reader(), &sm, now);
         }
         auto.state()

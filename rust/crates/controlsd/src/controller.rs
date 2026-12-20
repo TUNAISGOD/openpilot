@@ -321,7 +321,7 @@ impl Controls {
                 && !self.handoff.continuing()
                 && !self.handoff.blocked()
                 && parallax_allowed(input, *proposal)
-                && params.string("CarrotCruiseMode").ok().flatten().as_deref() == Some("3")
+                && proposal.configured(params.string("CarrotCruiseMode").ok().flatten().as_deref())
         });
         let [accel, target, jerk] = self.longitudinal.update(
             &self.config,
@@ -334,14 +334,16 @@ impl Controls {
         let finite_target = input.model.desired_curvature.is_finite();
         let waiting_for_plan =
             (requested || (lane.use_lane_lines && meb)) && self.handoff.waiting_for_plan(input);
-        self.lane_lines = requested && lane_ready && !waiting_for_plan && parallax.is_none();
+        // Mode 1 must leave lane selection, smoothing and learned corrections intact.
+        let px_curvature = parallax.and_then(|px| px.steering_curvature(input.model.lane_change));
+        self.lane_lines = requested && lane_ready && !waiting_for_plan && px_curvature.is_none();
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
-        } else if let Some(proposal) = parallax {
+        } else if let Some(curvature) = px_curvature {
             // Still passes through the same curvature rate, acceleration,
             // actuator and handoff limits as an ordinary lateral target.
-            (proposal.curvature, None)
+            (curvature, None)
         } else if waiting_for_plan {
             // The new model reaches controlsd before the asynchronous MPC.
             // Use only the current prediction, with normal rate limiting.
@@ -466,7 +468,7 @@ impl Controls {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || requested || meb || !model_current || parallax.is_some() {
+        if !lateral || requested || meb || !model_current || px_curvature.is_some() {
             self.reset_model_corrections();
         }
         let (desired, curvature_limited) =
@@ -587,7 +589,12 @@ fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
         && !car.soft_hold
         && !car.brake_hold
         && !car.parking_brake
-        && !car.carrot_cruise
+        && match px.mode {
+            1 => car.carrot_cruise && px.curvature == 0.,
+            2 => car.carrot_cruise,
+            3 => !car.carrot_cruise,
+            _ => false,
+        }
         && car.speed.is_finite()
         && car.speed >= 0.
         && car.accel.is_finite()
@@ -620,6 +627,7 @@ mod tests {
         use super::{parallax_allowed, Source};
         use crate::inputs::Parallax;
         let px = Parallax {
+            mode: 3,
             acceleration: -0.6,
             curvature: 0.001,
             stop: false,
@@ -676,10 +684,38 @@ mod tests {
             |i: &mut Inputs| i.inhibit_handoff = true,
             |i: &mut Inputs| i.longitudinal.fcw = true,
         ];
-        for veto in vetoes {
+        for (mode, setting, steering) in
+            [(1, "1", None), (2, "2", Some(0.001)), (3, "3", Some(0.001))]
+        {
+            let proposal = Parallax {
+                mode,
+                curvature: steering.unwrap_or(0.),
+                ..px
+            };
+            assert_eq!(proposal.steering_curvature(false), steering);
+            for value in [None, Some("0"), Some("1"), Some("2"), Some("3"), Some("03")] {
+                assert_eq!(proposal.configured(value), value == Some(setting));
+            }
             let mut sample = ready_parallax_input();
-            veto(&mut sample);
-            assert!(!parallax_allowed(&sample, px));
+            sample.car.carrot_cruise = mode != 3;
+            assert!(parallax_allowed(&sample, proposal));
+            sample.model.lane_change = true;
+            assert!(parallax_allowed(&sample, proposal));
+            assert_eq!(
+                proposal.steering_curvature(sample.model.lane_change),
+                (mode == 3).then_some(px.curvature)
+            );
+            if mode == 1 {
+                assert!(!parallax_allowed(&sample, Parallax { mode, ..px }));
+            }
+            sample.car.carrot_cruise = mode == 3;
+            assert!(!parallax_allowed(&sample, proposal));
+            for veto in vetoes {
+                let mut sample = ready_parallax_input();
+                sample.car.carrot_cruise = mode != 3;
+                veto(&mut sample);
+                assert!(!parallax_allowed(&sample, proposal));
+            }
         }
     }
 

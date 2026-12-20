@@ -67,7 +67,7 @@ pub fn publication(
     fresh: bool,
     native_standby: Option<u32>,
     standby_guard: bool,
-    parallax_requested: Option<bool>,
+    parallax_requested: Option<u8>,
 ) -> Result<(), Error> {
     let mut handoff = None;
     if let Some(frame) = native_standby
@@ -116,8 +116,9 @@ pub fn publication(
                         let mut action = model.get_action()?;
                         action.set_parallax_session(true);
                         if let Some(px) = status.parallax.filter(|px| {
-                            requested
-                                && px.mode == 3
+                            (1..=3).contains(&requested)
+                                && px.mode == requested
+                                && (px.mode != 1 || px.curvature == 0.)
                                 && (0. ..50.).contains(&status.execution_ms)
                                 && (-3.5..=2.).contains(&px.acceleration)
                                 && (-0.2..=0.2).contains(&px.curvature)
@@ -388,15 +389,28 @@ mod tests {
             assert_eq!(a.get_desired_acceleration(), -2.);
             if a.get_parallax_mode() != 0 {
                 assert_eq!(a.get_parallax_acceleration(), action.acceleration);
-                assert_eq!(a.get_parallax_curvature(), action.curvature);
+                assert_eq!(a.get_parallax_curvature(), s.parallax.unwrap().curvature);
                 assert!(a.get_parallax_should_stop());
             }
             (a.get_parallax_session(), a.get_parallax_mode())
         };
         assert_eq!(read(&status, None, true), (false, 0));
-        assert_eq!(read(&status, Some(false), true), (true, 0));
-        assert_eq!(read(&status, Some(true), true), (true, 3));
-        assert_eq!(read(&status, Some(true), false), (false, 0));
+        assert_eq!(read(&status, Some(0), true), (true, 0));
+        assert_eq!(read(&status, Some(3), true), (true, 3));
+        assert_eq!(read(&status, Some(3), false), (false, 0));
+        for mode in [1, 2] {
+            let mut manual = status.clone();
+            manual.parallax.as_mut().unwrap().mode = mode;
+            if mode == 1 {
+                assert_eq!(read(&manual, Some(mode), true), (true, 0));
+                manual.parallax.as_mut().unwrap().curvature = 0.;
+            }
+            assert_eq!(read(&manual, Some(mode), true), (true, mode));
+            assert_eq!(read(&manual, Some(3), true), (true, 0));
+            assert_eq!(read(&manual, None, true), (false, 0));
+            manual.execution_ms = 50.;
+            assert_eq!(read(&manual, Some(mode), true), (true, 0));
+        }
         for i in 0..10 {
             let mut bad = status.clone();
             match i {
@@ -411,7 +425,7 @@ mod tests {
                 8 => bad.parallax.as_mut().unwrap().acceleration = f32::NAN,
                 _ => bad.parallax.as_mut().unwrap().curvature = 0.21,
             }
-            assert_eq!(read(&bad, Some(true), true).1, 0);
+            assert_eq!(read(&bad, Some(3), true).1, 0);
         }
     }
 

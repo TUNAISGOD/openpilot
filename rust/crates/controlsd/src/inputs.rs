@@ -93,10 +93,25 @@ pub struct Model {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Parallax {
+    pub mode: u8,
     pub acceleration: f64,
     pub curvature: f64,
     pub stop: bool,
     pub timestamp_eof: u64,
+}
+impl Parallax {
+    pub fn configured(self, setting: Option<&str>) -> bool {
+        matches!(
+            (self.mode, setting),
+            (1, Some("1")) | (2, Some("2")) | (3, Some("3"))
+        )
+    }
+
+    pub fn steering_curvature(self, lane_change: bool) -> Option<f64> {
+        // Mode 2 yields to the normal lane-change path. Mode 3 already
+        // selects its own guided turns and forks in card.
+        ((self.mode == 2 && !lane_change) || self.mode == 3).then_some(self.curvature)
+    }
 }
 #[derive(Default)]
 pub struct LongPlan {

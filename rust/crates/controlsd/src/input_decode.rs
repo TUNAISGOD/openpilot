@@ -31,7 +31,12 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     let meta = model.get_meta()?;
     let jetlink = model.get_jetlink()?;
     let action = model.get_action()?;
-    let phase = meta.get_lane_change_state().ok();
+    // A missing metadata pointer reads as a default struct (Off) in Cap'n Proto.
+    let phase = if model.has_meta() {
+        meta.get_lane_change_state().ok()
+    } else {
+        None
+    };
     let jetlink_phase = jetlink.get_phase().ok().map(|phase| phase.as_bytes());
     let route = meta
         .get_assistant_lane_signal_route()
@@ -44,12 +49,13 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     let mut value = Model {
         desired_curvature: f64::from(action.get_desired_curvature()),
         parallax: (action.get_parallax_session()
-            && action.get_parallax_mode() == 3
+            && (1..=3).contains(&action.get_parallax_mode())
             && (0. ..50.).contains(&jetlink.get_execution_ms())
             && jetlink
                 .get_generation()
                 .is_ok_and(|g| !g.as_bytes().is_empty()))
         .then(|| Parallax {
+            mode: action.get_parallax_mode(),
             acceleration: f64::from(action.get_parallax_acceleration()),
             curvature: f64::from(action.get_parallax_curvature()),
             stop: action.get_parallax_should_stop(),
@@ -64,7 +70,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         preparing_with_peer: jetlink_phase == Some(b"PREPARING") && jetlink.get_validated(),
         standby_frame_matches: jetlink.get_frame_id() == model.get_frame_id(),
         source: jetlink.get_source().ok(),
-        // An unknown phase inhibits centering but cannot request a lamp.
+        // An unknown phase inhibits centering and mode 2 steering, never requesting a lamp.
         lane_change: phase != Some(log_capnp::LaneChangeState::Off),
         lane_change_starting: phase == Some(log_capnp::LaneChangeState::LaneChangeStarting),
         lane_left: side == Some(log_capnp::LaneChangeDirection::Left),
@@ -176,8 +182,10 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         gas: car.get_gas_pressed(),
         soft_hold: car.get_soft_hold_active() > 0,
         carrot_cruise: car.get_carrot_cruise() != 0,
-        parallax_requested: car.get_parallax_auto_state() == 1
-            && !car.get_cruise_cancel_state()
+        parallax_requested: matches!(
+            (car.get_carrot_cruise(), car.get_parallax_auto_state()),
+            (1, 0) | (0, 1)
+        ) && !car.get_cruise_cancel_state()
             && car.get_activate_cruise() >= 0
             && car.get_button_events().is_ok_and(|events| {
                 events.iter().all(|event| {
@@ -420,6 +428,103 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallax_mode_two_only_steers_with_an_explicit_lane_change_off() {
+        use log_capnp::LaneChangeState::*;
+
+        for phase in [
+            None,
+            Some(PreLaneChange),
+            Some(LaneChangeStarting),
+            Some(LaneChangeFinishing),
+            Some(Off),
+        ] {
+            let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+            let mut msg = capnp::message::Builder::new_default();
+            let mut model = msg.init_root::<event::Builder>().init_model_v2();
+            if let Some(phase) = phase {
+                model.reborrow().init_meta().set_lane_change_state(phase);
+            }
+            let mut link = model.reborrow().init_jetlink();
+            link.set_generation("test");
+            link.set_execution_ms(20.);
+            let mut action = model.init_action();
+            action.set_parallax_session(true);
+            action.set_parallax_mode(2);
+            action.set_parallax_acceleration(-0.5);
+            action.set_parallax_should_stop(true);
+            action.set_parallax_curvature(0.001);
+            state
+                .update(1., &[capnp::serialize::write_message_to_words(&msg)])
+                .unwrap();
+            let model = decode_model(&state, false).unwrap();
+            let px = model.parallax.unwrap();
+            assert_eq!(px.acceleration, -0.5);
+            assert!(px.stop);
+            assert_eq!(
+                px.steering_curvature(model.lane_change),
+                (phase == Some(Off)).then_some(f64::from(0.001_f32))
+            );
+        }
+    }
+
+    #[test]
+    fn parallax_requires_a_verified_mode_and_an_uncancelled_selection() {
+        for (mode, session, delay, expected) in [
+            (0, true, 20., None),
+            (1, true, 20., Some(1)),
+            (2, true, 20., Some(2)),
+            (3, true, 20., Some(3)),
+            (4, true, 20., None),
+            (1, false, 20., None),
+            (2, true, 50., None),
+        ] {
+            let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+            let mut msg = capnp::message::Builder::new_default();
+            let mut model = msg.init_root::<event::Builder>().init_model_v2();
+            let mut link = model.reborrow().init_jetlink();
+            link.set_generation("test");
+            link.set_execution_ms(delay);
+            let mut action = model.init_action();
+            action.set_parallax_session(session);
+            action.set_parallax_mode(mode);
+            state
+                .update(1., &[capnp::serialize::write_message_to_words(&msg)])
+                .unwrap();
+            assert_eq!(
+                decode_model(&state, false)
+                    .unwrap()
+                    .parallax
+                    .map(|p| p.mode),
+                expected
+            );
+        }
+        for (carrot, auto, cancel, expected) in [
+            (1, 0, false, true),
+            (0, 1, false, true),
+            (0, 0, false, false),
+            (1, 1, false, false),
+            (1, 2, false, false),
+            (1, 0, true, false),
+            (0, 1, true, false),
+        ] {
+            let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+            let mut msg = capnp::message::Builder::new_default();
+            let mut car = msg.init_root::<event::Builder>().init_car_state();
+            car.set_carrot_cruise(carrot);
+            car.set_parallax_auto_state(auto);
+            if cancel {
+                car.init_button_events(1)
+                    .get(0)
+                    .set_type(openpilot_cereal::car_capnp::car_state::button_event::Type::Cancel);
+            }
+            state
+                .update(1., &[capnp::serialize::write_message_to_words(&msg)])
+                .unwrap();
+            assert_eq!(decode(&state, 1.).unwrap().car.parallax_requested, expected);
+        }
+    }
 
     #[test]
     fn lost_native_model_still_has_to_pass_the_monitored_service_checks() {

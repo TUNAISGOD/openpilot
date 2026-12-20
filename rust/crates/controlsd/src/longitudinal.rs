@@ -321,6 +321,7 @@ mod tests {
         input.longitudinal.speed = 14.;
         input.longitudinal.stop = true;
         let px = Parallax {
+            mode: 2,
             acceleration: 1.,
             curvature: 0.001,
             stop: false,
@@ -364,6 +365,7 @@ mod tests {
         input.longitudinal.speed = 0.3;
         // The signed policy sets stop below 0.3 m/s for acceleration < 0.1.
         let px = Some(Parallax {
+            mode: 1,
             acceleration: 0.09,
             curvature: 0.,
             stop: true,

@@ -1,5 +1,5 @@
-//! Mode 3 selects a section only. It cannot enable cruise, request a lane
-//! change or change the driver's steering permissions.
+//! Modes 1 and 2 follow the driver's Carrot Cruise selection. Mode 3 selects
+//! a section only. None can engage cruise or grant steering permissions.
 use super::state::CruiseState;
 use openpilot_cereal::{
     car_capnp::car_state::{self, button_event::Type, GearShifter},
@@ -26,26 +26,37 @@ fn model(sm: &State, now: f64) -> Option<model_data_v2::Reader<'_>> {
 }
 
 #[derive(Default)]
-pub(super) struct Auto {
-    selected: bool,
+pub(super) struct Selection {
+    mode: u8,
     paused: bool,
     section: Section,
 }
 
-impl Auto {
-    pub(super) fn selected(&self) -> bool {
-        self.selected
+impl Selection {
+    pub(super) fn manual(&self) -> bool {
+        matches!(self.mode, 1 | 2)
     }
 
-    pub(super) fn configure(&mut self, configured: bool, sm: &State, now: f64) -> bool {
-        let previous = self.selected;
-        if !configured {
+    pub(super) fn automatic(&self) -> bool {
+        self.mode == 3
+    }
+
+    pub(super) fn configure(&mut self, configured: u8, sm: &State, now: f64) -> bool {
+        let previous = self.mode;
+        if !(1..=3).contains(&configured) {
             *self = Self::default();
-        } else if let Some(m) = model(sm, now) {
+        } else {
             // A saved setting must not change LS2 or the native model's buttons.
-            self.selected = m.get_action().is_ok_and(|a| a.get_parallax_session());
+            // On a missing frame keep only an already verified, unchanged selection.
+            let verified = model(sm, now).map_or(previous == configured, |m| {
+                m.get_action().is_ok_and(|a| a.get_parallax_session())
+            });
+            self.mode = if verified { configured } else { 0 };
+            if configured != 3 {
+                self.paused = false;
+            }
         }
-        previous != self.selected
+        previous != self.mode
     }
 
     pub(super) fn toggle_pause(&mut self) {
@@ -54,7 +65,7 @@ impl Auto {
     }
 
     pub(super) fn state(&self) -> u8 {
-        if !self.selected {
+        if !self.automatic() {
             0
         } else if self.paused {
             2
@@ -70,7 +81,7 @@ impl Auto {
         sm: &State,
         now: f64,
     ) {
-        if !self.selected || self.paused {
+        if !self.automatic() || self.paused {
             self.section = Section::default();
             return;
         }

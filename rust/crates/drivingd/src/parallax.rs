@@ -15,6 +15,7 @@ pub fn motion(
     main: FrameMeta,
     wide: FrameMeta,
     now: f64,
+    mode: u8,
 ) -> Option<Motion> {
     // controlsState.curvature and carControl.currentCurvature are written
     // from the same measured curvature on each controlsd tick.
@@ -37,13 +38,14 @@ pub fn motion(
     {
         return None;
     }
-    sample(inputs.car, inputs.control, main)
+    sample(inputs.car, inputs.control, main, mode)
 }
 
 fn sample(
     cs: car_state::Reader<'_>,
     cc: car_control::Reader<'_>,
     main: FrameMeta,
+    mode: u8,
 ) -> Option<Motion> {
     let mut speed = cs.get_v_ego();
     if (-0.002..0.).contains(&speed) && cs.get_standstill() && cs.get_v_ego_raw() == 0. {
@@ -59,7 +61,12 @@ fn sample(
     {
         return None;
     }
-    let requested = cs.get_parallax_auto_state() == 1
+    let selected = match mode {
+        1 | 2 => cs.get_carrot_cruise() == 1 && cs.get_parallax_auto_state() == 0,
+        3 => cs.get_parallax_auto_state() == 1,
+        _ => return None,
+    };
+    let requested = selected
         && cc.get_enabled()
         && cc.get_long_active()
         && !cs.get_gas_pressed()
@@ -71,7 +78,7 @@ fn sample(
         && !cs.get_cruise_cancel_state()
         && cs.get_activate_cruise() >= 0;
     Some(Motion {
-        mode: if requested { 3 } else { 0 },
+        mode: if requested { mode } else { 0 },
         speed,
         curvature,
         left: cs.get_left_blinker(),
@@ -106,6 +113,7 @@ mod tests {
                 car.reborrow_as_reader(),
                 control.reborrow_as_reader(),
                 frame,
+                3,
             )
         };
         for (state, mode) in [(0, 0), (2, 0), (1, 3)] {
@@ -131,5 +139,44 @@ mod tests {
         cc.set_current_curvature(0.);
         cs.set_gear_shifter(car_state::GearShifter::Reverse);
         assert!(query(&cs, &cc).is_none());
+    }
+
+    #[test]
+    fn manual_policy_requires_carrot_cruise_and_normal_control_permissions() {
+        let mut car = Builder::new_default();
+        let mut control = Builder::new_default();
+        let mut cs = car.init_root::<car_state::Builder>();
+        let mut cc = control.init_root::<car_control::Builder>();
+        cs.set_gear_shifter(car_state::GearShifter::Drive);
+        cs.set_can_valid(true);
+        cc.set_enabled(true);
+        cc.set_long_active(true);
+        let query = |car: &car_state::Builder<'_>, control: &car_control::Builder<'_>, mode| {
+            sample(
+                car.reborrow_as_reader(),
+                control.reborrow_as_reader(),
+                FrameMeta::default(),
+                mode,
+            )
+            .map(|motion| motion.mode)
+        };
+        for mode in [1, 2] {
+            cs.set_carrot_cruise(0);
+            assert_eq!(query(&cs, &cc, mode), Some(0));
+            cs.set_carrot_cruise(1);
+            assert_eq!(query(&cs, &cc, mode), Some(mode));
+            assert_eq!(query(&cs, &cc, 3), Some(0));
+            cs.set_parallax_auto_state(1);
+            assert_eq!(query(&cs, &cc, mode), Some(0));
+            cs.set_parallax_auto_state(0);
+            cs.set_cruise_cancel_state(true);
+            assert_eq!(query(&cs, &cc, mode), Some(0));
+            cs.set_cruise_cancel_state(false);
+            cc.set_long_active(false);
+            assert_eq!(query(&cs, &cc, mode), Some(0));
+            cc.set_long_active(true);
+        }
+        assert_eq!(query(&cs, &cc, 0), None);
+        assert_eq!(query(&cs, &cc, 4), None);
     }
 }
