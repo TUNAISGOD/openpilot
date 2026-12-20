@@ -1290,6 +1290,20 @@ function dashcamUploadConfirmHtml(stats, pin = false) {
   </section>`;
 }
 
+function dashcamUploadResultMessage(result, totalFallback = 0) {
+  if (result?.canceled) return getUIText("upload_canceled", "Upload canceled");
+  if (result?.ok === false && result?.webComplete?.ok === false) {
+    return getUIText("upload_unconfirmed", "The server did not confirm completion. Some files may already be saved.");
+  }
+  const counts = {
+    uploaded: Number(result?.uploaded || 0),
+    total: Number(result?.total || totalFallback),
+  };
+  return result?.ok === false
+    ? getUIText("upload_failed_count", "Upload failed. Sent {uploaded}/{total} segments.", counts)
+    : getUIText("upload_complete_count", "Upload complete {uploaded}/{total}", counts);
+}
+
 function dashcamUploadResultHtml(result) {
   const results = Array.isArray(result?.results) ? result.results : [];
   const stats = dashcamUploadStats(results);
@@ -1298,12 +1312,13 @@ function dashcamUploadResultHtml(result) {
     ? results
     : failedResults.slice(0, DASHCAM_UPLOAD_RESULT_VISIBLE_LIMIT);
   const hiddenFailureCount = Math.max(0, failedResults.length - visibleResults.length);
+  const sentLabel = result?.ok === false
+    ? getUIText("upload_files_sent", "Files sent")
+    : getUIText("upload_status_complete", "Complete");
   const segmentRows = visibleResults
     .map((item) => {
       const ok = item?.ok === true;
-      const status = ok
-        ? getUIText("upload_status_complete", "Complete")
-        : getUIText("upload_status_failed", "Failed");
+      const status = ok ? sentLabel : getUIText("upload_status_failed", "Failed");
       return `<div class="app-dialog__metaResult">
         <code class="app-dialog__metaCode">${escapeHtml(String(item?.segment || ""))}</code>
         <span class="app-dialog__metaState" data-tone="${ok ? "success" : "error"}">${escapeHtml(status)}</span>
@@ -1327,10 +1342,7 @@ function dashcamUploadResultHtml(result) {
     count: Number(stats.rlog || 0),
   });
   return `<div class="app-dialog__metaList">
-    <div class="app-dialog__metaLine">${escapeHtml(getUIText("upload_complete_count", "Upload complete {uploaded}/{total}", {
-      uploaded: Number(result?.uploaded || 0),
-      total: Number(result?.total || 0),
-    }))}</div>
+    <div class="app-dialog__metaLine">${escapeHtml(dashcamUploadResultMessage(result))}</div>
     ${resultList}
     <div class="app-dialog__metaSummary">
       <span>${escapeHtml(qcameraLabel)}</span>
@@ -1546,7 +1558,13 @@ async function resumeDashcamUploadJobIfNeeded(options = {}) {
 
     if (snapshot.done) {
       clearRememberedDashcamUploadJob(jobId);
-      if (snapshot.result?.results) await showDashcamUploadResult(snapshot.result);
+      if (snapshot.result?.results) {
+        await showDashcamUploadResult(snapshot.result);
+      } else if (snapshot.status === "failed") {
+        showAppToast(snapshot.error || snapshot.result?.error || getUIText("upload_phase_failed", "Upload failed"), {
+          tone: "error", duration: 4200,
+        });
+      }
       dashcamUploadResumePromise = null;
       return snapshot.result || null;
     }
@@ -1581,10 +1599,9 @@ async function resumeDashcamUploadJobIfNeeded(options = {}) {
       }, total);
       progress.setSummary(resultStats);
       await progress.settle();
-      showAppToast(getUIText("upload_complete_count", "Upload complete {uploaded}/{total}", {
-        uploaded: result.uploaded || 0,
-        total: result.total || total,
-      }), { tone: result.ok ? "default" : "error", duration: 3600 });
+      showAppToast(dashcamUploadResultMessage(result, total), {
+        tone: result.ok ? "default" : "error", duration: 3600,
+      });
       await progress.close();
       if (activityId && typeof endAppActivity === "function") {
         endAppActivity(activityId);
@@ -1764,11 +1781,8 @@ async function uploadDashcamSegments(segments, options = {}) {
     }, targets.length);
     progress.setSummary(resultStats);
     await progress.settle();
-    const message = getUIText("upload_complete_count", "Upload complete {uploaded}/{total}", {
-      uploaded: result.uploaded || 0,
-      total: result.total || targets.length,
-    });
     if (options.showSuccessToast !== false) {
+      const message = dashcamUploadResultMessage(result, targets.length);
       showAppToast(message, {
         tone: result.ok ? "default" : "error",
         duration: Number(options.toastDuration) || 3600,

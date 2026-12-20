@@ -202,15 +202,11 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     context.notified("Sending notification", 98.0, 0)?;
     context.check()?;
     if matches!(context.selection, Selection::Pin(_)) {
-        result["webComplete"] = openpilot_web_upload::send_default_dashcam_complete(
+        let completion = openpilot_web_upload::send_default_dashcam_complete(
             &context.settings.token,
             &metadata::fields(&result)?,
         );
-        if result["webComplete"]["ok"] != true {
-            result["ok"] = json!(false);
-            result["error"] =
-                json!("원본전송 완료 확인에 실패했습니다. 파일은 이미 업로드되었을 수 있습니다.");
-        }
+        record_original_completion(&mut result, completion);
     } else if context.webdav.is_none() {
         result["webComplete"] = openpilot_web_upload::send_complete(
             &context.settings.base_url,
@@ -224,4 +220,42 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     result["discord"] = metadata::send_webhook(&context.settings.webhook, &result);
     context.notified("Finalizing upload", 99.0, 2)?;
     Ok(result)
+}
+
+fn record_original_completion(result: &mut Value, completion: Value) {
+    result["webComplete"] = completion;
+    if result["webComplete"]["ok"] != true {
+        let warning =
+            "원본전송 완료 여부를 확인하지 못했습니다. 서버에 이미 저장된 파일이 있을 수 있습니다.";
+        result["ok"] = json!(false);
+        result["error"] = json!(warning);
+        result["message"] = json!(warning);
+        let report = result["shareText"].as_str().unwrap_or_default();
+        result["shareText"] = json!(format!("{warning}\n\n{report}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_completion_updates_the_job_and_share_text_but_preserves_file_results() {
+        let mut result = json!({
+            "ok": true, "uploaded": 1, "total": 1, "results": [{"ok": true}],
+            "message": "1/1 uploaded", "shareText": "route--0 OK"
+        });
+        let mut confirmed = result.clone();
+        record_original_completion(&mut confirmed, json!({"ok":true}));
+        assert_eq!(confirmed["ok"], true);
+        assert_eq!(confirmed["shareText"], result["shareText"]);
+        record_original_completion(&mut result, json!({"ok":false,"status":503}));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["webComplete"]["status"], 503);
+        assert_eq!(result["error"], result["message"]);
+        assert_eq!(result["results"][0]["ok"], true);
+        let report = result["shareText"].as_str().unwrap();
+        assert!(report.starts_with("원본전송 완료 여부를 확인하지 못했습니다."));
+        assert!(report.ends_with("route--0 OK"));
+    }
 }

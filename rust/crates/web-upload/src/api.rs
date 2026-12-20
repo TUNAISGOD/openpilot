@@ -127,7 +127,7 @@ pub fn health(base: &str, token: &str) -> serde_json::Value {
     value
 }
 pub fn send_complete(base: &str, token: &str, payload: &Fields) -> serde_json::Value {
-    complete(&Client::total(), base, token, payload)
+    complete(&Client::total(), base, token, payload, false)
 }
 pub fn send_default_dashcam_complete(token: &str, payload: &Fields) -> serde_json::Value {
     complete(
@@ -135,20 +135,55 @@ pub fn send_default_dashcam_complete(token: &str, payload: &Fields) -> serde_jso
         crate::DEFAULT_WEB_UPLOAD_URL,
         token,
         payload,
+        true,
     )
 }
-fn complete(client: &Client, base: &str, token: &str, payload: &Fields) -> serde_json::Value {
+fn complete(
+    client: &Client,
+    base: &str,
+    token: &str,
+    payload: &Fields,
+    require_ack: bool,
+) -> serde_json::Value {
     if token.is_empty() {
         return serde_json::json!({"ok":false,"error":Error::MissingSession.to_string()});
     }
     let result = (|| {
         let response = json_request(client, &api_url(base, &["complete"])?, token, payload)?;
         let text = response.text()?;
-        Ok::<_, Error>(if (200..300).contains(&response.status) {
-            serde_json::json!({"ok":true,"status":response.status})
-        } else {
-            serde_json::json!({"ok":false,"status":response.status,"error":truncate(&text,300)})
-        })
+        Ok::<_, Error>(completion_reply(response.status, &text, require_ack))
     })();
     result.unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error.to_string()}))
+}
+
+fn completion_reply(status: u16, text: &str, require_ack: bool) -> serde_json::Value {
+    use serde_json::{json, Value};
+
+    if !(200..300).contains(&status) {
+        return json!({"ok":false,"status":status,"error":truncate(text,300)});
+    }
+    // Configured servers historically allow an empty 2xx response. The
+    // original-upload receiver explicitly acknowledges the saved manifest.
+    if require_ack && !matches!(serde_json::from_str::<Value>(text), Ok(body) if body["ok"] == true)
+    {
+        return json!({"ok":false,"status":status,"error":"missing upload completion acknowledgement"});
+    }
+    json!({"ok":true,"status":status})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_reply;
+
+    #[test]
+    fn original_upload_requires_an_explicit_successful_completion() {
+        for body in ["", "<html>", "{}", r#"{"ok":false}"#, r#"{"ok":"true"}"#] {
+            assert_eq!(completion_reply(200, body, true)["ok"], false);
+        }
+        let ack = r#"{"ok":true}"#;
+        assert_eq!(completion_reply(200, ack, true)["ok"], true);
+        assert_eq!(completion_reply(503, ack, true)["ok"], false);
+        assert_eq!(completion_reply(204, "", false)["ok"], true);
+        assert_eq!(completion_reply(403, ack, false)["ok"], false);
+    }
 }

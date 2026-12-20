@@ -6,6 +6,8 @@ import { dashcamUploadStats } from "../src/features/logs/upload_summary.js";
 
 const source = await readFile(new URL("../src/features/logs/dashcam.js", import.meta.url), "utf8");
 const uploadFunction = source.slice(source.indexOf("async function uploadDashcamSegments("), source.indexOf("async function uploadRecentDashcamSegments("));
+const resultFunctions = source.slice(source.indexOf("function dashcamUploadResultMessage("), source.indexOf("function makeDashcamUploadCanceledError("));
+const resumeFunction = source.slice(source.indexOf("async function resumeDashcamUploadJobIfNeeded("), source.indexOf("async function uploadDashcamSegments("));
 
 async function runUpload(scope, confirm = true, extra = [], receiver = "https://lunabox.myqnapcloud.com:18443") {
   const requests = [];
@@ -51,7 +53,8 @@ async function runUpload(scope, confirm = true, extra = [], receiver = "https://
 
 for (const scope of ["default", "all"]) {
   test(`upload ${scope} uses the same scope for confirmation and transfer`, async () => {
-    const { requests, summaries } = await runUpload(scope);
+    const { requests, summaries, dialogs } = await runUpload(scope);
+    assert.equal(dialogs[0].confirmLabel, "Send");
     assert.equal(requests.length, 2);
     assert.equal(requests[0].includeAllFiles, scope === "all");
     assert.equal(requests[1].includeAllFiles, scope === "all");
@@ -76,6 +79,7 @@ test("Pin confirms HD, wide, low resolution and log before using the dedicated r
   assert.deepEqual(requests.map(r => r.url), ["/api/dashcam/upload/pin-summary", "/api/dashcam/upload/pin-start"]);
   assert.ok(requests.every(r => !("includeAllFiles" in r)));
   assert.equal(summaries[0].bytes, 330);
+  assert.equal(dialogs[0].confirmLabel, "Send originals");
   assert.match(dialogs[0].messageHtml, /lunabox.myqnapcloud.com:18443/);
   assert.match(dialogs[0].messageHtml, /ecamera × 1/);
   assert.match(dialogs[0].messageHtml, /qcamera × 1/);
@@ -93,4 +97,53 @@ test("Pin refuses missing HD and unexpected cabin files", async () => {
 
 test("original upload refuses a different receiver", async () => {
   await assert.rejects(runUpload("pin", true, [{ name: "fcamera.hevc", size: 2 }], "https://example.com"), /unavailable/);
+});
+
+test("failed completion stays visible after sending and after returning to the page", async () => {
+  const result = {
+    ok: false, webComplete: { ok: false }, uploaded: 1, total: 1,
+    results: [{ ok: true, segment: "route--0", files: [] }],
+    shareText: "Completion unconfirmed\nroute--0 OK",
+  };
+  for (const mode of ["new", "running", "done"]) {
+    const dialogs = [];
+    const toasts = [];
+    const context = vm.createContext({
+      dashcamUploadActiveJobId: null,
+      dashcamUploadResumePromise: null,
+      DASHCAM_UPLOAD_RESULT_VISIBLE_LIMIT: 5,
+      getRememberedDashcamUploadJob: () => mode === "new" ? null : "job",
+      rememberDashcamUploadJob() {},
+      clearRememberedDashcamUploadJob() {},
+      getUIText: (_key, fallback) => fallback,
+      escapeHtml: String,
+      dashcamUploadStats,
+      dashcamUploadSummaryLabel: () => "3 files",
+      dashcamUploadConfirmHtml: () => "summary",
+      openAppDialog: async (options) => options.choices ? "pin" : dialogs.push(options),
+      appConfirm: async () => true,
+      showAppToast: (message, options) => toasts.push({ message, tone: options.tone }),
+      openDashcamUploadProgress: () => ({ update() {}, setSummary() {}, settle() {}, close() {} }),
+      getJson: async () => ({ done: mode === "done", step_total: 1, result }),
+      postJson: async (url) => url.endsWith("summary") ? {
+        receiver: "https://lunabox.myqnapcloud.com:18443",
+        summaries: [{ segment: "route--0", files: ["fcamera.hevc", "qcamera.ts", "rlog"].map(name => ({ name, size: 1 })) }],
+      } : { job_id: "job" },
+      pollDashcamUploadJob: async () => result,
+      isDashcamUploadCanceledError: () => false,
+    });
+    vm.runInContext(resultFunctions + resumeFunction + uploadFunction, context);
+    if (mode === "new") await context.uploadDashcamSegments(["route--0"]);
+    else await context.resumeDashcamUploadJobIfNeeded();
+    assert.equal(dialogs.length, 1);
+    assert.match(dialogs[0].messageHtml, /did not confirm completion/);
+    assert.match(dialogs[0].messageHtml, /Files sent/);
+    assert.doesNotMatch(dialogs[0].messageHtml, /Upload complete/);
+    assert.equal(dialogs[0].copyText, result.shareText);
+    assert.equal(toasts.length, mode === "done" ? 0 : 1);
+    if (toasts.length) {
+      assert.equal(toasts[0].tone, "error");
+      assert.match(toasts[0].message, /did not confirm completion/);
+    }
+  }
 });
