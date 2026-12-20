@@ -9,14 +9,8 @@ impl<T: Transport> Client<T> {
         if hello["carrot_host"] != "jetson" || hello["carrot_boot_update_v1"] != true {
             return Ok(());
         }
-        let app = self.app.as_ref().ok_or(Error::Closed)?;
-        let release = crate::parallax::release(&app.cache);
-        let profile = crate::parallax::profile(&app.cache);
-        let parallax = profile.current && !profile.local;
-        let switching = parallax != (hello["usb_source_commit"] == crate::parallax::SOURCE);
-        if parallax && !self.transport.gadget() {
-            return Err(Error::Contract("Parallax requires Jetson USB"));
-        }
+        let release = crate::parallax::device_release();
+        let switching = hello["usb_source_commit"] == crate::parallax::SOURCE;
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
             if switching && !self.app.as_ref().is_some_and(|app| app.parked()) {
                 return Err(Error::Contract("orin_park_required"));

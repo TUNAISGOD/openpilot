@@ -1,4 +1,4 @@
-//! Staged Jetlink v2 codec, separate from the 3.10.4 adapter.
+//! Jetlink v2 Grid8 codec. Both policies use the same camera graph.
 //! Reference: 04c3bc80, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
 //! Run independently with rustc --edition=2021 --test px407_wire.rs.
 
@@ -23,6 +23,26 @@ pub enum Profile {
 }
 
 impl Profile {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Px407 => "parallax407",
+            Self::NooV8 => "springbock_noo_v8",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Self::Px407, Self::NooV8]
+            .into_iter()
+            .find(|p| p.id() == id)
+    }
+
+    pub const fn source(self) -> &'static str {
+        match self {
+            Self::Px407 => "4118bbfde0cc1e13729d9d25672e9e75acd39d21",
+            Self::NooV8 => "70aafcf42002c02c6d75364876b08ebaa63cc92a",
+        }
+    }
+
     pub fn capability(self) -> &'static str {
         match self {
             Self::Px407 => "carrot_parallax_v407_grid8",
@@ -77,7 +97,7 @@ pub struct Forecast {
 }
 
 /// For display only. Each lead has six [x, y, velocity, acceleration] samples.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub x: [f32; 5],
     pub lane_y: [[f32; 5]; 4],
@@ -90,7 +110,7 @@ pub struct Scene {
 }
 
 impl Scene {
-    fn decode(v: &[f32]) -> Option<Self> {
+    pub(crate) fn decode(v: &[f32]) -> Option<Self> {
         // The enclosing reply has already been checked for length and finiteness.
         if !v[..5].windows(2).all(|x| x[0] < x[1])
             || v[25..45].iter().chain(&v[59..69]).any(|&x| x < 0.)
@@ -274,6 +294,7 @@ impl Session {
             && elapsed_ns < 50_000_000
             && actual == f32::from(mode)
             && (-3.5..=2.).contains(&acceleration)
+            && (-0.2..=0.2).contains(&curvature)
             && (mode == 2 || curvature == 0.)
             && matches!(stop, 0. | 1.)
         {

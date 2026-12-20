@@ -4,6 +4,7 @@ use crate::{
     contract::{self, Identity},
     fault::FrameTrace,
     owner::Backend,
+    px407_wire::{self as px, Profile as Grid8},
     rpc,
     wire::{self, Header},
     Deadline, Error,
@@ -145,6 +146,7 @@ pub struct Client<T: Transport> {
     ready: bool,
     dead: bool,
     session: Option<crate::session_contract::SessionContract>,
+    grid8: Option<px::Session>,
     app: Option<AppSelection>,
     telemetry_at: u64,
     /// rendered_ns of the last route map sent to a navigation graph; Some(0)
@@ -207,10 +209,10 @@ impl AppSelection {
     /// During the first PX warmup the public profile still reports the last
     /// usable engine. A V8 fallback always follows the saved base chain.
     fn orin_choice(&self) -> std::io::Result<String> {
-        if self.orin_key.as_deref() == Some(crate::jetson_pick::PARALLAX_ID)
-            && crate::parallax::boot_profile(&self.cache).current
-        {
-            return Ok(crate::jetson_pick::PARALLAX_ID.into());
+        if self.orin_key.as_deref().and_then(Grid8::from_id).is_some() {
+            if let Some(id) = crate::parallax::boot_profile(&self.cache).requested_id {
+                return Ok(id.into());
+            }
         }
         crate::jetson_pick::base_choice(&self.cache)
     }
@@ -266,7 +268,12 @@ impl<T: Transport> Client<T> {
             && self.transport.version() == wire::Version::V2
             && self.app.is_some()
         {
-            hello["client"][crate::parallax::CAPABILITY] = json!(crate::parallax::SPEC_SHA);
+            let cache = &self.app.as_ref().ok_or(Error::Closed)?.cache;
+            let capability = crate::parallax::boot_profile(cache)
+                .requested_id
+                .and_then(Grid8::from_id)
+                .map_or(crate::parallax::CAPABILITY, Grid8::capability);
+            hello["client"][capability] = json!(px::SPEC_SHA);
         }
         let pick = self
             .app
@@ -300,6 +307,7 @@ impl<T: Transport> Client<T> {
             ready: false,
             dead: false,
             session: None,
+            grid8: None,
             app: None,
             telemetry_at: 0,
             map_sent: None,
@@ -343,6 +351,7 @@ impl<T: Transport> Client<T> {
     fn report(&self, state: &str, stage: &str, peer: Option<&Value>, telemetry: Option<&Value>) {
         if let Ok(mut value) = self.status.lock() {
             value["state"] = json!(state);
+            value["grid8_profile"] = Value::Null;
             if let Some(sha256) = self
                 .session
                 .as_ref()
@@ -350,7 +359,27 @@ impl<T: Transport> Client<T> {
                 .or_else(|| self.app.is_none().then_some(contract::SHA256))
             {
                 value["sha256"] = json!(sha256);
-                value["model"] = json!(crate::status::model_name(sha256));
+                if let Some(profile) = self.session.as_ref().and_then(|s| s.grid8) {
+                    value["model"] = json!(profile.name());
+                    value["grid8_profile"] = json!((state == "ready").then_some(profile.id()));
+                } else {
+                    value["model"] = json!(crate::status::model_name(sha256));
+                }
+            } else if stage == "hello" {
+                // Status outlives the USB client. An earlier session's graph
+                // cannot identify the next one, even when the SHA is shared.
+                // Omitting the name lets jetlinkd show its loading label.
+                if let Some(fields) = value.as_object_mut() {
+                    for key in [
+                        "sha256",
+                        "model",
+                        "telemetry_updated",
+                        "telemetry",
+                        "timings",
+                    ] {
+                        fields.remove(key);
+                    }
+                }
             }
             value["preparation"] = json!({"stage":stage});
             if let Some(peer) = peer {
@@ -360,6 +389,8 @@ impl<T: Transport> Client<T> {
                     && peer["carrot_host"] == "jetson"
                     && crate::jetson_pick::health_error(peer);
                 value["orin_hello_error"] = json!(unhealthy);
+                value["orin_legacy_official"] =
+                    json!(self.transport.gadget() && legacy_official(peer));
                 parallax_inventory(&mut value, peer);
                 let listed =
                     self.transport.gadget() && crate::jetson_pick::ls2_listed_on_peer(peer);
@@ -709,6 +740,12 @@ impl<T: Transport> Client<T> {
     /// while parked (daemon.py `if not requested: ... ensure_engine`). Runs
     /// outside every frame deadline.
     pub fn session_start(&mut self) -> Result<(), Error> {
+        if let Some(session) = &mut self.grid8 {
+            // Even when the same USB owner survives a modeld restart, the
+            // new consumer must begin with an explicit queue reset.
+            session.reset();
+            self.last_frame = None;
+        }
         if !self.ready || !self.app.as_ref().is_some_and(|app| app.released) {
             return Ok(());
         }
@@ -1183,8 +1220,8 @@ impl<T: Transport> Client<T> {
     /// The peer still runs PX but the comma wants V8. Keep the transport
     /// open without binding an engine or publishing a driving socket. A real
     /// disconnect (or entering Park) starts a fresh HELLO, never a hot loop.
-    fn wait_for_nx4_base(&mut self, until_park: bool) -> Result<Identity, Error> {
-        self.report("loading", "nx4-wait-base", None, None);
+    fn wait_for_base(&mut self, until_park: bool, stage: &str) -> Result<Identity, Error> {
+        self.report("loading", stage, None, None);
         loop {
             self.require_setup()?;
             if until_park && self.app.as_ref().is_some_and(AppSelection::parked) {
@@ -1206,6 +1243,14 @@ impl<T: Transport> Client<T> {
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
         self.client_nonce = Some(nonce.clone());
+        let request = if self.transport.gadget() && self.transport.version() == wire::Version::V2 {
+            self.app
+                .as_ref()
+                .map(|app| crate::parallax::local_request(&app.cache))
+                .transpose()?
+        } else {
+            None
+        };
         let (payload, pick) = self.hello_payload(&nonce)?;
         let seq = self.send(1, &payload, deadline)?;
         let mut hello: Value = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
@@ -1213,6 +1258,24 @@ impl<T: Transport> Client<T> {
             return Err(Error::Contract(
                 "HELLO selected protocol differs from transport",
             ));
+        }
+        // Older NX4 selectors only advertise their return path when offered
+        // the original capability. Never combine that offer with a Grid8 key.
+        if request.is_some_and(|r| r.to_px)
+            && hello["carrot_source_commit"] == crate::parallax::SOURCE
+            && hello["carrot_host"] == "jetson"
+            && hello["carrot_boot_update_v1"] != true
+            && hello.get(NX4_LINK).is_none()
+            && crate::physical::legacy_usb_peer(&hello)
+            && nx4_ccnc(&hello)
+        {
+            let fallback = json!({"client":{"name":"jetlinkd-rs", "nonce":nonce,
+                (crate::parallax::CAPABILITY):px::SPEC_SHA}});
+            let seq = self.send(1, &serde_json::to_vec(&fallback)?, deadline)?;
+            hello = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
+            if nx4_mode(&hello) != Some("parallax") || !nx4_ccnc(&hello) {
+                return Err(Error::Contract("legacy NX4 return handshake"));
+            }
         }
         self.report("loading", "hello", Some(&hello), None);
         self.jetson_peer = hello["carrot_host"] == "jetson";
@@ -1225,13 +1288,27 @@ impl<T: Transport> Client<T> {
         let app = self.app.as_mut().ok_or(Error::Closed)?;
         if self.jetson_peer && self.transport.gadget() && hello["carrot_boot_update_v1"] != true {
             app.nx4_request = Some(crate::parallax::local_request(&app.cache)?);
+            if request.is_some() && app.nx4_request != request {
+                return Err(Error::Closed);
+            }
+            if legacy_official(&hello) {
+                // No local selector. Only a new boot gate can accept the
+                // signed V8 release, and only while parked.
+                crate::parallax::LocalBoot::set_active(&app.cache, None)?;
+                return self.wait_for_base(false, "legacy-wait-reboot");
+            }
         }
         let profile = crate::parallax::boot_profile(&app.cache);
-        let mut parallax = self.jetson_peer && profile.current && !profile.local;
+        let mut grid8 = None;
         let mut local_base = false;
         if self.jetson_peer
             && hello["carrot_boot_update_v1"] != true
-            && (profile.local && profile.requested || hello.get(NX4_LINK).is_some())
+            && (profile.requested
+                || hello.get(NX4_LINK).is_some()
+                || hello["carrot_source_commit"] == crate::parallax::SOURCE
+                || [Grid8::Px407, Grid8::NooV8]
+                    .iter()
+                    .any(|p| hello["carrot_source_commit"] == p.source()))
         {
             if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
                 // Auto framing must actually retry USB v2 after a v3 greeting.
@@ -1253,15 +1330,20 @@ impl<T: Transport> Client<T> {
                     if !app.parked() || !(app.connected)() {
                         return Err(Error::Contract("orin_park_required"));
                     }
+                    let cache = app.cache.clone();
                     self.send(1, &serde_json::to_vec(&switch)?, deadline)?;
+                    // The old policy is no longer qualified. A new HELLO
+                    // and a successful warmup will activate its replacement.
+                    crate::parallax::LocalBoot::set_active(&cache, None)?;
                     return Err(Error::Closed);
                 }
                 Nx4Action::Base => {
-                    parallax = false;
-                    local_base = profile.requested && profile.local;
+                    local_base = profile.requested;
                 }
-                Nx4Action::Parallax => parallax = true,
-                Nx4Action::WaitForBase { until_park } => return self.wait_for_nx4_base(until_park),
+                Nx4Action::Grid8(policy) => grid8 = Some(policy),
+                Nx4Action::WaitForBase { until_park } => {
+                    return self.wait_for_base(until_park, "nx4-wait-base")
+                }
             }
         }
         if hello["carrot_wifi_v1"] == true {
@@ -1297,6 +1379,7 @@ impl<T: Transport> Client<T> {
             && hello["carrot_host"] == "jetson"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello);
+        let parallax = grid8.is_some();
         if parallax && (!orin_usb || self.transport.version() != wire::Version::V2) {
             // Let automatic framing retry v2 after a v3 greeting.
             self.hello_complete
@@ -1308,13 +1391,15 @@ impl<T: Transport> Client<T> {
         } else {
             None
         };
-        let orin = if parallax {
+        let orin = if let Some(policy) = grid8 {
             let app = self.app.as_mut().ok_or(Error::Closed)?;
             let parked = app.parked();
-            let pick =
-                crate::jetson_pick::parallax_pick(&app.cache, &hello, parked, profile.local)?;
-            app.orin_key = Some(pick.model.clone());
+            // A matching selector can still be missing its engine or
+            // capability. Treat that as a failed parked setup as well.
+            app.orin_key = Some(policy.id().into());
             app.parked_setup = parked;
+            let pick = crate::jetson_pick::grid8_pick(&app.cache, &hello, parked, policy)?;
+            self.grid8 = Some(negotiate_grid8(policy, &hello)?);
             self.require_setup()?;
             orin_ready = Some(match self.prepare_orin(&pick, None)? {
                 OrinEngine::Ready(state) => state,
@@ -1330,8 +1415,8 @@ impl<T: Transport> Client<T> {
                 .ok_or(Error::Contract("missing Orin selection"))?;
             // A returning base can omit its optional selector. It still
             // supersedes the previous local PX session after cancellation.
-            if profile.local && !profile.requested && hello.get(NX4_LINK).is_none() {
-                crate::parallax::LocalBoot::set_active(&app.cache, false)?;
+            if hello["carrot_source_commit"] == NX4_BASE && hello.get(NX4_LINK).is_none() {
+                crate::parallax::LocalBoot::set_active(&app.cache, None)?;
             }
             let parked = app.parked();
             app.orin_key = Some(crate::jetson_pick::base_choice(&app.cache)?);
@@ -1601,9 +1686,10 @@ impl<T: Transport> Client<T> {
             }
         }
         self.report("loading", "engine", None, Some(&state));
-        let session = crate::session_contract::SessionContract::parse(
+        let session = crate::session_contract::SessionContract::negotiated(
             state["spec"].clone(),
             self.transport.version(),
+            grid8,
         )?;
         if self.transport.version() == wire::Version::V2
             && crate::jetson_pick::supports_v2(&session.spec)
@@ -1668,6 +1754,11 @@ impl<T: Transport> Client<T> {
             identity.insert(key.into(), text.chars().take(200).collect());
         }
         identity.insert("artifact_sha256".into(), selected);
+        if let Some(policy) = grid8 {
+            identity.insert("grid8_profile".into(), policy.id().into());
+            identity.insert("grid8_source".into(), policy.source().into());
+            identity.insert(policy.capability().into(), px::SPEC_SHA.into());
+        }
         identity.insert(
             "runtime_version".into(),
             hello["runtime_version"]
@@ -1677,7 +1768,7 @@ impl<T: Transport> Client<T> {
                 .take(200)
                 .collect(),
         );
-        let packed = session.resting_packed()?;
+        let mut packed = session.resting_packed()?;
         self.session = Some(session);
         if aux_offered && self.aux.is_some() && self.jetson_peer && self.transport.gadget() {
             self.prepare_front()?;
@@ -1694,17 +1785,36 @@ impl<T: Transport> Client<T> {
         {
             self.telemetry_at = u64::MAX;
         }
-        for frame in 0..10 {
+        // Exercise the real 30-frame history before accepting a new policy.
+        // A moving rejoin of an already approved policy only needs a clean reset.
+        let frames = if parallax {
+            if parked_warmup {
+                37
+            } else {
+                1
+            }
+        } else {
+            10
+        };
+        let mut forecast_seen = false;
+        for frame in 0..frames {
             if parked_warmup {
                 self.require_upload()?;
             }
-            if let Err(error) = self.infer(
+            let synthetic = parallax && frame + 1 < frames;
+            if synthetic {
+                warmup_motion(&mut packed, frame);
+            } else if parallax {
+                packed.fill(0.);
+            }
+            let answer = self.infer(
                 frame,
                 &warped,
                 &packed,
                 Deadline::after(Duration::from_secs(3))?,
-                true,
-            ) {
+                !synthetic || frame == 0,
+            );
+            if let Err(error) = answer {
                 if springbok_setup {
                     let app = self.app.as_ref().ok_or(Error::Closed)?;
                     crate::jetson_pick::springbok_warmup_failed(&app.cache)?;
@@ -1716,6 +1826,12 @@ impl<T: Transport> Client<T> {
                 }
                 return Err(error);
             }
+            if synthetic && answer?[px::PREFIX] == 2. {
+                forecast_seen = true;
+            }
+        }
+        if parallax && parked_warmup && !forecast_seen {
+            return Err(Error::Contract("Grid8 warmup produced no valid forecast"));
         }
         if parked_warmup {
             self.require_upload()?;
@@ -1735,11 +1851,14 @@ impl<T: Transport> Client<T> {
             crate::selection::remember(&app.cache, &self.session_contract().spec)?;
             self.app.as_mut().ok_or(Error::Closed)?.parked_setup = false;
         }
-        if parallax && profile.local {
-            crate::parallax::LocalBoot::set_active(
-                &self.app.as_ref().ok_or(Error::Closed)?.cache,
-                true,
-            )?;
+        if let Some(policy) = grid8 {
+            let app = self.app.as_ref().ok_or(Error::Closed)?;
+            if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request
+                || (parked_warmup && !app.parked())
+            {
+                return Err(Error::Closed);
+            }
+            crate::parallax::LocalBoot::set_active(&app.cache, Some(policy))?;
         }
         if let Some(app) = self
             .app
@@ -1868,6 +1987,9 @@ impl<T: Transport> Client<T> {
             return Err(Error::Closed);
         }
         deadline.remaining()?;
+        if self.grid8.is_some() && self.last_frame.is_none() && !reset {
+            return Err(Error::Contract("Grid8 first frame requires reset"));
+        }
         if !reset && self.last_frame.is_some_and(|previous| frame <= previous) {
             return Err(Error::Contract("frame order"));
         }
@@ -1875,6 +1997,18 @@ impl<T: Transport> Client<T> {
         if self.sequence >= 0xffff_fffe {
             return Err(Error::Contract("sequence exhausted; reconnect"));
         }
+        let grid8 = if let Some(session) = &mut self.grid8 {
+            if reset {
+                session.reset();
+            }
+            Some(
+                session
+                    .prepare(frame, packed)
+                    .ok_or(Error::Contract("Grid8 motion or route"))?,
+            )
+        } else {
+            None
+        };
         let want_state = self.app.is_some() && crate::now_ns() >= self.telemetry_at;
         if want_state {
             self.telemetry_at = crate::now_ns().saturating_add(1_000_000_000);
@@ -1911,10 +2045,18 @@ impl<T: Transport> Client<T> {
         } else {
             (packed, &packed[..0])
         };
-        let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
+        let size = 8
+            + warped.len()
+            + grid8
+                .as_ref()
+                .map_or(std::mem::size_of_val(packed) + image.len(), Vec::len);
         trace.stage("usb_send");
         let send_started = Instant::now();
         let seq = self.send_inference(size, frame, flags, warped, deadline, trace, |bytes| {
+            if let Some(compact) = grid8 {
+                bytes.extend_from_slice(&compact);
+                return;
+            }
             for value in controls {
                 bytes.extend(value.to_le_bytes());
             }
@@ -2015,6 +2157,25 @@ impl<T: Transport> Client<T> {
         }
         output.extend(values);
         self.session_contract().check_output(&output)?;
+        if let Some(session) = &mut self.grid8 {
+            // Check the unfiltered tail on a queue clear, before discarding
+            // any ineligible action. Never let synthetic history reach IPC.
+            if reset && packed[px::BASE..px::SPEED].iter().all(|v| *v == 0.) {
+                if !session.finish_warmup_reset(frame, &output) {
+                    return Err(Error::Contract("Grid8 queue reset retained a prediction"));
+                }
+            } else {
+                let elapsed = send_started.elapsed().as_nanos() as u64;
+                let reply = session
+                    .finish(frame, packed[px::BASE] as u8, elapsed, &output)
+                    .ok_or(Error::Contract("Grid8 reply identity"))?;
+                if reply.forecast.is_none() {
+                    output[px::PREFIX..].fill(0.);
+                } else if reply.display.is_none() {
+                    output[px::ACTION_END..].fill(0.);
+                }
+            }
+        }
         deadline.remaining()?;
         self.last_frame = Some(frame);
         Ok(output)
@@ -2080,6 +2241,21 @@ impl<T: Transport> Backend for Client<T> {
     fn connect(&mut self) -> Result<Identity, Error> {
         let result = self.connect_inner();
         if let Err(err) = &result {
+            // A failed parked load or warmup returns to V8 on the next
+            // connection. Never charge a cancellation to a newer web pick.
+            if let Some(app) = self.app.as_ref().filter(|app| {
+                app.parked_setup
+                    && app.orin_key.as_deref().and_then(Grid8::from_id).is_some()
+                    && app.parked()
+            }) {
+                if let Some(request) = app.nx4_request.filter(|request| {
+                    crate::parallax::local_request(&app.cache).ok() == Some(*request)
+                }) {
+                    if let Err(error) = crate::parallax::LocalBoot::reject(&app.cache, request) {
+                        eprintln!("Grid8 fallback state: {error}");
+                    }
+                }
+            }
             if let Ok(mut status) = self.status.lock() {
                 if matches!(
                     status["orin_ls2_stage"].as_str(),
@@ -2162,6 +2338,77 @@ impl<T: Transport> Backend for Client<T> {
 
 use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
+const NX4_GRID8: &str = "tuna_nx4_grid8_v1";
+
+fn warmup_motion(packed: &mut [f32], frame: u32) {
+    // Match noo_v8.warm_parallax: two zero luma strips, no audio or route.
+    packed[8..12].copy_from_slice(&[1., 0., 0.48, 0.375]);
+    let eof = 1_000_000_000 + 50_000_000 * frame;
+    packed[px::BASE..px::BASE + 11].copy_from_slice(&[
+        2.,
+        6.,
+        0.,
+        0.,
+        0.,
+        frame as f32,
+        0.,
+        0.,
+        (eof >> 16) as f32,
+        (eof & 65535) as f32,
+        1.,
+    ]);
+}
+
+fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> {
+    // A second policy key is ambiguous even if its value is null or malformed.
+    let offers: Vec<_> = hello
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.as_str(), value.as_str().unwrap_or_default()))
+        .collect();
+    profile
+        .negotiate(
+            2,
+            hello["stateful_v2"] == true,
+            px::MODEL_SHA,
+            px::SPEC_SHA,
+            &offers,
+        )
+        .ok_or(Error::Contract("Grid8 policy negotiation"))
+}
+
+fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
+    let offers = hello[NX4_GRID8].as_array()?;
+    if offers.len() > 2 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for value in offers {
+        let id = Grid8::from_id(value.as_str()?)?.id();
+        if ids.contains(&id) {
+            return None;
+        }
+        ids.push(id);
+    }
+    Some(ids)
+}
+
+fn legacy_official(hello: &Value) -> bool {
+    hello["protocol"] == 2
+        && hello["carrot_host"] == "jetson"
+        && hello["carrot_source_commit"] == crate::parallax::SOURCE
+        && hello["carrot_boot_update_v1"] != true
+        && crate::physical::legacy_usb_peer(hello)
+        && [
+            NX4_LINK,
+            NX4_GRID8,
+            crate::aux::CAPABILITY,
+            crate::aux::CAPABILITY_V2,
+        ]
+        .iter()
+        .all(|key| hello.get(*key).is_none())
+}
 
 fn nx4_mode(hello: &Value) -> Option<&str> {
     if hello["protocol"] != 2
@@ -2175,7 +2422,9 @@ fn nx4_mode(hello: &Value) -> Option<&str> {
     match hello[NX4_LINK].as_str()? {
         "base" if hello["carrot_source_commit"] == NX4_BASE => Some("base"),
         "parallax" if hello["carrot_source_commit"] == crate::parallax::SOURCE => Some("parallax"),
-        _ => None,
+        id => Grid8::from_id(id)
+            .filter(|p| hello["carrot_source_commit"] == p.source())
+            .map(Grid8::id),
     }
 }
 fn nx4_ccnc(hello: &Value) -> bool {
@@ -2217,7 +2466,7 @@ fn nx4_boot_inventory(cache: &std::path::Path, hello: &Value) -> Value {
             }
             seen.insert(cache.to_owned(), ids);
         }
-        Some("parallax") if nx4_ccnc(hello) => {}
+        Some(_) if nx4_ccnc(hello) => {}
         _ => return json!([]),
     }
     json!(seen.get(cache).map(Vec::as_slice).unwrap_or_default())
@@ -2225,7 +2474,7 @@ fn nx4_boot_inventory(cache: &std::path::Path, hello: &Value) -> Value {
 
 enum Nx4Action {
     Base,
-    Parallax,
+    Grid8(Grid8),
     Switch(&'static str),
     WaitForBase { until_park: bool },
 }
@@ -2239,77 +2488,67 @@ fn nx4_transition(
     let request = app
         .nx4_request
         .ok_or(Error::Contract("nx4_link_required"))?;
-    let want_px = profile.requested && profile.local;
-    if request.to_px != want_px {
+    let requested = profile.requested_id.and_then(Grid8::from_id);
+    if request.to_px != requested.is_some() {
         return Err(Error::Closed);
     }
+    let mode = nx4_mode(hello);
+    let target =
+        requested.filter(|p| grid8_inventory(hello).is_some_and(|ids| ids.contains(&p.id())));
+    let failed = LocalBoot::failed(&app.cache, request)?;
     if hello["carrot_source_commit"] == NX4_BASE && crate::physical::legacy_usb_peer(hello) {
-        // V8 can be healthy even if the optional selector failed its checks
-        // and omitted its capability. Never fall through to the PX updater.
-        if profile.local {
-            LocalBoot::set_active(&app.cache, false)?;
-            if want_px && nx4_available(hello) {
-                if !app.parked() {
-                    app.orin_pending = true;
-                } else if LocalBoot::claim(&app.cache, request)? {
-                    return Ok(Nx4Action::Switch("parallax"));
-                }
+        // A missing selector or unavailable policy must not displace a healthy V8.
+        LocalBoot::set_active(&app.cache, None)?;
+        if let Some(policy) =
+            target.filter(|_| !failed && mode == Some("base") && nx4_available(hello))
+        {
+            if !app.parked() {
+                app.orin_pending = true;
+            } else if LocalBoot::claim(&app.cache, request, false)? {
+                return Ok(Nx4Action::Switch(policy.id()));
+            } else {
+                LocalBoot::reject(&app.cache, request)?;
             }
         }
         return Ok(Nx4Action::Base);
     }
-    if nx4_mode(hello) != Some("parallax") {
-        return Err(Error::Contract("nx4_link_required"));
-    }
-    if want_px {
-        if !nx4_ccnc(hello) {
-            return Err(Error::Contract("nx4_link_required"));
+    let mode = mode.ok_or(Error::Contract("nx4_link_required"))?;
+    if let Some(policy) = target.filter(|_| !failed && mode != "parallax") {
+        if mode == policy.id() {
+            if !nx4_ccnc(hello)
+                || !hello["cached_models"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(|s| s.as_str().is_some_and(valid_sha)))
+            {
+                return Err(Error::Contract("nx4_link_required"));
+            }
+            return Ok(Nx4Action::Grid8(policy));
         }
-        // parallax_pick additionally checks the exact policy, engine and
-        // in-motion approval. A transient health message is not a switch.
-        return Ok(Nx4Action::Parallax);
+        if nx4_available(hello) && app.parked() && LocalBoot::claim(&app.cache, request, false)? {
+            return Ok(Nx4Action::Switch(policy.id()));
+        }
     }
+    // A legacy 3.10.4 session, mismatched policy or failed warmup can
+    // return only to V8. Never bind this host's shared ONNX as a fallback.
     let until_park = !app.parked();
-    if !until_park && LocalBoot::claim(&app.cache, request)? {
+    if !until_park && LocalBoot::claim(&app.cache, request, true)? {
         return Ok(Nx4Action::Switch("base"));
     }
     Ok(Nx4Action::WaitForBase { until_park })
 }
 
-// The signed host probes its engine before switching releases. Check the
-// inventory of the current host before authorizing that first boot.
 fn parallax_inventory(status: &mut Value, hello: &Value) {
-    use crate::jetson_pick::{orin_peer, PARALLAX_SHA};
-    let models = hello["cached_models"]
-        .as_array()
-        .filter(|models| models.iter().all(|sha| sha.as_str().is_some_and(valid_sha)));
-    let cached = models.is_some_and(|m| m.iter().any(|sha| sha == PARALLAX_SHA));
-    // An inactive client hasn't asked the server to echo its policy hash yet.
-    // parallax_pick still requires that exact echo on the subsequent boot.
-    let installed = cached && hello["carrot_source_commit"] == crate::parallax::SOURCE;
-    // The pinned default runtime predates stateful_v2. Its boot gate can
-    // install the new runtime, but this HELLO must never authorize inference.
-    let legacy = hello["carrot_source_commit"] == NX4_BASE
-        && hello.get("stateful_v2").is_none()
-        && hello["protocol"] == 2
-        && hello["carrot_host"] == "jetson"
-        && crate::physical::legacy_usb_peer(hello);
-    let eligible = models.is_some()
-        && hello["carrot_boot_update_v1"] != true
-        && (orin_peer(hello) || legacy)
-        && (installed || hello["carrot_boot_update_installed"] == true);
     let nx4 = nx4_available(hello);
-    // The NX4 V8 server still sends both keys as false when its auxiliary
-    // worker is unavailable. That is not permission to replace this runtime.
     let protected = hello.get(NX4_LINK).is_some()
+        || hello.get(NX4_GRID8).is_some()
         || (hello["carrot_source_commit"] == NX4_BASE
             && (hello.get(crate::aux::CAPABILITY).is_some()
                 || hello.get(crate::aux::CAPABILITY_V2).is_some()));
     status["orin_nx4_local"] = json!(nx4);
     status["orin_nx4_protected"] = json!(protected);
-    let full = !nx4 && !cached && models.is_some_and(|m| ls2::cache_full(hello, m));
-    status["orin_parallax_ready"] = json!(nx4 || (!protected && eligible && !full));
-    status["orin_parallax_cache_full"] = json!(eligible && full);
+    status["orin_nx4_mode"] = json!(nx4_mode(hello));
+    let ready = grid8_inventory(hello).filter(|_| nx4 && nx4_mode(hello) != Some("parallax"));
+    status["orin_grid8_ready"] = json!(ready.unwrap_or_default());
 }
 
 fn valid_sha(value: &str) -> bool {

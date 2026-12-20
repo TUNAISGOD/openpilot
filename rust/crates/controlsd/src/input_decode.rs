@@ -5,6 +5,7 @@ use openpilot_cereal::{
 };
 use openpilot_messaging::{
     driving_gear,
+    parallax::{grid8_wire_mode, NooValidity, Session},
     state::{State, Topic},
 };
 
@@ -46,20 +47,43 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     let side = phase
         .and(route)
         .and_then(|_| meta.get_lane_change_direction().ok());
+    let session = Session::read(model);
+    let noo_session = session
+        .filter(|s| s.profile == log_capnp::jetlink_frame_status::Grid8Profile::SpringbockNooV8);
     let mut value = Model {
         desired_curvature: f64::from(action.get_desired_curvature()),
-        parallax: (action.get_parallax_session()
-            && (1..=3).contains(&action.get_parallax_mode())
-            && (0. ..50.).contains(&jetlink.get_execution_ms())
-            && jetlink
-                .get_generation()
-                .is_ok_and(|g| !g.as_bytes().is_empty()))
-        .then(|| Parallax {
-            mode: action.get_parallax_mode(),
-            acceleration: f64::from(action.get_parallax_acceleration()),
-            curvature: f64::from(action.get_parallax_curvature()),
-            stop: action.get_parallax_should_stop(),
-            timestamp_eof: model.get_timestamp_eof(),
+        grid8_profile: session.map_or(0, |s| s.profile as u8),
+        noo_map: (noo_session.is_some() && action.get_noo_map_used()).then(|| NooValidity {
+            key: action.get_noo_guidance_key(),
+            expires_ns: action.get_noo_expires_mono_time(),
+        }),
+        noo: noo_session
+            .filter(|_| {
+                action.get_noo_active()
+                    && action.get_noo_map_used()
+                    && (-0.2..=0.2).contains(&action.get_noo_curvature())
+            })
+            .map(|s| Noo {
+                connection: s.connection,
+                curvature: f64::from(action.get_noo_curvature()),
+                steering: action
+                    .get_noo_steering_active()
+                    .then(|| f64::from(action.get_noo_steering_curvature()))
+                    .filter(|x| (-0.2..=0.2).contains(x)),
+                timestamp_eof: model.get_timestamp_eof(),
+            }),
+        parallax: session.and_then(|session| {
+            let mode = action.get_parallax_mode();
+            let section = action.get_parallax_section();
+            grid8_wire_mode(mode, section).map(|_| Parallax {
+                mode,
+                section,
+                connection: session.connection,
+                acceleration: f64::from(action.get_parallax_acceleration()),
+                curvature: f64::from(action.get_parallax_curvature()),
+                stop: action.get_parallax_should_stop(),
+                timestamp_eof: model.get_timestamp_eof(),
+            })
         }),
         jetlink_latched: jetlink.get_loss_latched(),
         jetlink_lost: jetlink_phase == Some(b"LOST"),
@@ -132,15 +156,15 @@ fn published_within(topic: &Topic, now: f64, max_age: f64) -> bool {
             .is_some_and(|age| age <= (max_age * 1e9).round() as u64)
 }
 
-fn parallax_fresh(proposal: Parallax, topics: [&Topic; 3], now: f64) -> bool {
+fn parallax_fresh(timestamp_eof: u64, topics: [&Topic; 3], now: f64) -> bool {
     // VisionIPC capture times use CLOCK_BOOTTIME. Service logMonoTime uses
     // CLOCK_MONOTONIC, which can diverge from it over a suspend.
     let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     let boot_ns = time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
     let now_ns = (now * 1e9).round() as u64;
-    proposal.timestamp_eof != 0
+    timestamp_eof != 0
         && boot_ns
-            .checked_sub(proposal.timestamp_eof)
+            .checked_sub(timestamp_eof)
             .is_some_and(|age| age < 200_000_000)
         && topics.iter().all(|topic| {
             topic.fresh(now, 0.15)
@@ -155,11 +179,32 @@ pub fn decode(state: &State, now: f64) -> Result<Inputs, Error> {
     decode_with_model(state, now, decode_model(state, true)?)
 }
 
-pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs, Error> {
+pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<Inputs, Error> {
+    // This model is moved back into the cache after every control tick. A
+    // revoked correction must not reappear when guidance resumes mid-frame.
+    if model.noo_map.is_some_and(|v| !v.current(state, now)) {
+        model.noo_map = Some(NooValidity::default());
+        model.noo = None;
+        // NNFF uses the lateral acceleration from this same prefix. Signal
+        // missing lookahead so the ordinary non-preview torque path runs.
+        model.orientation_x.clear();
+        model.orientation_y.clear();
+        model.acceleration_y.clear();
+        model.path_y.clear();
+    }
     let car = service!(state, "carState", CarState);
     let cruise = car.get_cruise_state()?;
     let gear = car.get_gear_shifter();
     let regen_braking = car.get_regen_braking();
+    let cruise_cancelled = car.get_cruise_cancel_state()
+        || car.get_activate_cruise() < 0
+        || !car.get_button_events().is_ok_and(|events| {
+            events.iter().all(|event| {
+                event.get_type().is_ok_and(|kind| {
+                    kind != openpilot_cereal::car_capnp::car_state::button_event::Type::Cancel
+                })
+            })
+        });
     let car = CarState {
         speed: f64::from(car.get_v_ego()),
         accel: f64::from(car.get_a_ego()),
@@ -182,18 +227,14 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         gas: car.get_gas_pressed(),
         soft_hold: car.get_soft_hold_active() > 0,
         carrot_cruise: car.get_carrot_cruise() != 0,
+        parallax_section: car.get_parallax_auto_state(),
+        parallax_connection: car.get_parallax_connection(),
+        parallax_profile: car.get_parallax_profile(),
+        cruise_cancelled,
         parallax_requested: matches!(
             (car.get_carrot_cruise(), car.get_parallax_auto_state()),
-            (1, 0) | (0, 1)
-        ) && !car.get_cruise_cancel_state()
-            && car.get_activate_cruise() >= 0
-            && car.get_button_events().is_ok_and(|events| {
-                events.iter().all(|event| {
-                    event.get_type().is_ok_and(|kind| {
-                        kind != openpilot_cereal::car_capnp::car_state::button_event::Type::Cancel
-                    })
-                })
-            }),
+            (1, 0) | (0, 1 | 3..=5)
+        ) && !cruise_cancelled,
         cruise_enabled: cruise.get_enabled(),
         cruise_standstill: cruise.get_standstill(),
         cruise: f64::from(car.get_v_cruise()),
@@ -258,6 +299,9 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         fcw: plan.get_fcw(),
         cruise_target: f64::from(plan.get_cruise_target()),
         traffic_state: plan.get_traffic_state(),
+        signal_color: plan.get_signal_observation_color(),
+        signal_action: plan.get_signal_assist_action(),
+        signal_suspended: plan.get_signal_detection_suspended(),
         desired_distance: f64::from(plan.get_desired_distance()),
     };
     let lateral = service!(state, "lateralPlan", LateralPlan);
@@ -318,7 +362,9 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         startup,
         parallax_fresh: model
             .parallax
-            .is_some_and(|px| parallax_fresh(px, [model_topic, plan_topic, car_topic], now)),
+            .map(|px| px.timestamp_eof)
+            .or_else(|| model.noo.map(|n| n.timestamp_eof))
+            .is_some_and(|eof| parallax_fresh(eof, [model_topic, plan_topic, car_topic], now)),
         car,
         live,
         torque,
@@ -430,6 +476,160 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_noo_loses_both_corrections_on_expiry_or_route_change_and_keeps_raw_px() {
+        use log_capnp::jetlink_frame_status::{Grid8Profile, Source};
+        use openpilot_messaging::parallax::Guidance;
+
+        fn packet(ns: u64, fill: impl FnOnce(event::Builder<'_>)) -> Vec<u8> {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut root = msg.init_root::<event::Builder>();
+            root.set_valid(true);
+            root.set_log_mono_time(ns);
+            fill(root);
+            capnp::serialize::write_message_to_words(&msg)
+        }
+
+        for changed in [false, true] {
+            let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+            let path = |ns| {
+                packet(ns, |e| {
+                    let mut points = e.init_nav_route().init_coordinates(2);
+                    points.reborrow().get(0).set_longitude(127.);
+                    points.get(1).set_longitude(127.01);
+                })
+            };
+            state
+                .update(
+                    1.,
+                    &[
+                        packet(1_000_000_000, |e| {
+                            e.init_carrot_man();
+                        }),
+                        path(1_000_000_000),
+                        packet(1_000_000_000, |e| {
+                            let mut m = e.init_nav_instruction_carrot().init_all_maneuvers(1);
+                            m.reborrow().get(0).set_type("turn");
+                            m.get(0).set_modifier("right");
+                        }),
+                    ],
+                )
+                .unwrap();
+            let frame = |ns, key, expires, active| {
+                packet(ns, |e| {
+                    let mut m = e.init_model_v2();
+                    m.reborrow()
+                        .init_meta()
+                        .set_lane_change_state(log_capnp::LaneChangeState::Off);
+                    m.reborrow()
+                        .init_acceleration()
+                        .set_y(&[0.3; 33][..])
+                        .unwrap();
+                    m.reborrow()
+                        .init_orientation()
+                        .set_x(&[0.1; 33][..])
+                        .unwrap();
+                    let mut link = m.reborrow().init_jetlink();
+                    link.set_generation("test");
+                    link.set_source(Source::Jetlink);
+                    link.set_phase("ACTIVE");
+                    link.set_grid8_connection(7);
+                    link.set_grid8_profile(Grid8Profile::SpringbockNooV8);
+                    link.set_validated(true);
+                    link.set_execution_ms(20.);
+                    let mut a = m.init_action();
+                    a.set_parallax_session(true);
+                    a.set_parallax_mode(2);
+                    a.set_desired_curvature(0.001);
+                    a.set_parallax_curvature(0.002);
+                    a.set_noo_map_used(true);
+                    a.set_noo_active(active);
+                    a.set_noo_curvature(0.003);
+                    a.set_noo_steering_active(active);
+                    a.set_noo_steering_curvature(0.004);
+                    a.set_noo_guidance_key(key);
+                    a.set_noo_expires_mono_time(expires);
+                })
+            };
+            let key = Guidance::read(&state, 1.).unwrap().key;
+            state
+                .update(1.01, &[frame(1_010_000_000, key, 1_040_000_000, true)])
+                .unwrap();
+            let live = decode(&state, 1.01).unwrap().model;
+            let measured = -0.008;
+            let corrected = (f64::from(0.003_f32), Some(f64::from(0.004_f32)));
+            assert_eq!(
+                live.steering_targets(live.parallax, live.noo, measured),
+                corrected
+            );
+            assert_eq!(live.acceleration_y.len(), 33);
+            let now = if changed {
+                state.update(1.02, &[path(1_020_000_000)]).unwrap();
+                1.02
+            } else {
+                state.update(1.04, &[]).unwrap();
+                1.04
+            };
+            let cached = decode_with_model(&state, now, live).unwrap().model;
+            assert!(cached.noo.is_none());
+            assert!(cached.acceleration_y.is_empty() && cached.orientation_x.is_empty());
+            assert_eq!(
+                cached.steering_targets(None, None, measured),
+                (measured, Some(measured))
+            );
+            assert_eq!(
+                cached.steering_targets(cached.parallax, None, measured),
+                (measured, Some(f64::from(0.002_f32)))
+            );
+            // An in-flight cancellation can mark the prefix revoked even
+            // when the separate NOO readout never became active.
+            state
+                .update(1.05, &[frame(1_050_000_000, 0, 0, false)])
+                .unwrap();
+            let revoked = decode(&state, 1.05).unwrap().model;
+            assert_eq!(
+                revoked.steering_targets(None, None, measured),
+                (measured, Some(measured))
+            );
+            state
+                .update(
+                    1.06,
+                    &[
+                        path(1_060_000_000),
+                        packet(1_060_000_000, |e| {
+                            let mut m = e.init_nav_instruction_carrot().init_all_maneuvers(1);
+                            m.reborrow().get(0).set_type("turn");
+                            m.get(0).set_modifier("right");
+                        }),
+                    ],
+                )
+                .unwrap();
+            let held = decode_with_model(&state, 1.06, cached).unwrap().model;
+            assert_eq!(
+                held.steering_targets(None, None, measured),
+                (measured, Some(measured))
+            );
+            let new_key = Guidance::read(&state, 1.06).unwrap().key;
+            state
+                .update(1.07, &[frame(1_070_000_000, new_key, 1_500_000_000, false)])
+                .unwrap();
+            let valid = decode(&state, 1.07).unwrap().model;
+            assert_eq!(
+                valid.steering_targets(None, None, measured),
+                (f64::from(0.001_f32), None)
+            );
+            assert_eq!(valid.acceleration_y.len(), 33);
+            state
+                .update(1.12, &[frame(1_120_000_000, new_key, 1_500_000_000, true)])
+                .unwrap();
+            let live = decode(&state, 1.12).unwrap().model;
+            assert_eq!(
+                live.steering_targets(live.parallax, live.noo, measured),
+                corrected
+            );
+        }
+    }
+
+    #[test]
     fn parallax_mode_two_only_steers_with_an_explicit_lane_change_off() {
         use log_capnp::LaneChangeState::*;
 
@@ -448,6 +648,11 @@ mod tests {
             }
             let mut link = model.reborrow().init_jetlink();
             link.set_generation("test");
+            link.set_source(log_capnp::jetlink_frame_status::Source::Jetlink);
+            link.set_phase("ACTIVE");
+            link.set_grid8_connection(7);
+            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax407);
+            link.set_validated(true);
             link.set_execution_ms(20.);
             let mut action = model.init_action();
             action.set_parallax_session(true);
@@ -478,6 +683,9 @@ mod tests {
             (3, true, 20., Some(3)),
             (4, true, 20., None),
             (1, false, 20., None),
+            (1, true, 0., None),
+            (1, true, -1., None),
+            (1, true, f32::NAN, None),
             (2, true, 50., None),
         ] {
             let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
@@ -485,10 +693,16 @@ mod tests {
             let mut model = msg.init_root::<event::Builder>().init_model_v2();
             let mut link = model.reborrow().init_jetlink();
             link.set_generation("test");
+            link.set_source(log_capnp::jetlink_frame_status::Source::Jetlink);
+            link.set_phase("ACTIVE");
+            link.set_grid8_connection(7);
+            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax407);
+            link.set_validated(true);
             link.set_execution_ms(delay);
             let mut action = model.init_action();
             action.set_parallax_session(session);
             action.set_parallax_mode(mode);
+            action.set_parallax_section(u8::from(mode == 3));
             state
                 .update(1., &[capnp::serialize::write_message_to_words(&msg)])
                 .unwrap();
@@ -503,6 +717,10 @@ mod tests {
         for (carrot, auto, cancel, expected) in [
             (1, 0, false, true),
             (0, 1, false, true),
+            (0, 3, false, true),
+            (0, 4, false, true),
+            (0, 5, false, true),
+            (0, 6, false, false),
             (0, 0, false, false),
             (1, 1, false, false),
             (1, 2, false, false),

@@ -1,18 +1,16 @@
-//! Pinned Personal 3.10.4. The camera ONNX alone cannot identify the policy.
+//! The shared Grid8 camera graph and NX4's parked model preference.
 //! See ajouatom/openpilot c335f5e1, jetlink/parallax_wire.py and parallax/vision/side.py.
-use crate::{jetson_pick::PARALLAX_SHA, model_spec::ModelSpec, Error};
+use crate::{
+    jetson_pick::PARALLAX_SHA, model_spec::ModelSpec, px407_wire::Profile as Grid8, Error,
+};
 use std::{fs, io::Write, path::Path};
 
 pub(crate) const CAPABILITY: &str = "carrot_parallax_v3104";
-pub(crate) const SPEC_SHA: &str =
-    "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
 pub(crate) const SOURCE: &str = "c335f5e14a242a2ea9f72f8769b19626d6877173";
 pub(crate) const NX4_BASE: &str = "84087a5b78118acc40234bfd8ef64235421f1aab";
-const RELEASE: &[u8] = include_bytes!("../data/parallax-release.json");
 const DEFAULT_RELEASE: &[u8] = include_bytes!("../data/host_release.json");
 const FILE: &str = "parallax-personal-v3104";
-pub(crate) const PREFIX: usize = 2066;
-pub(crate) const REPLY: usize = PREFIX + 4;
+pub(crate) use crate::px407_wire::{PREFIX, REPLY};
 const SIZE: usize = 80;
 const PIXELS: usize = 2 * SIZE * SIZE;
 const HEADER: usize = 10;
@@ -33,13 +31,16 @@ pub(crate) fn spec() -> Result<ModelSpec, Error> {
     Ok(spec)
 }
 
-/// Official releases change at boot. The NX4 extension negotiates a parked
-/// choice independently of the LS2 selection, rollback chain and fault markers.
+/// A Grid8 pick never changes the LS2 preference, rollback chain or fault markers.
+/// Keep the previous filename to retire old 3.10.4 choices on the first update.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub current: bool,
     pub requested: bool,
     pub local: bool,
+    pub failed: bool,
+    pub requested_id: Option<&'static str>,
+    pub current_id: Option<&'static str>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +50,17 @@ struct Choice {
     requested: bool,
     #[serde(default)]
     local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid8: Option<String>,
+}
+
+impl Choice {
+    fn target(&self) -> Option<Grid8> {
+        if self.local && self.requested {
+            return self.grid8.as_deref().and_then(Grid8::from_id);
+        }
+        None
+    }
 }
 
 fn boot_id() -> std::io::Result<String> {
@@ -81,7 +93,7 @@ fn read_choice(cache: &Path) -> std::io::Result<(Option<Choice>, LocalRequest)> 
     let request = if choice.local {
         let meta = file.metadata()?;
         LocalRequest {
-            to_px: choice.requested,
+            to_px: choice.target().is_some(),
             saved: Some((meta.ino(), meta.modified()?)),
         }
     } else {
@@ -94,36 +106,39 @@ pub(crate) fn local_request(cache: &Path) -> std::io::Result<LocalRequest> {
     read_choice(cache).map(|(_, request)| request)
 }
 
-fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
-    let Some(choice) = read_choice(cache)?.0 else {
-        return Ok(Profile::default());
-    };
-    Ok(Profile {
-        current: if choice.local && choice.requested {
-            true
-        } else if boot == choice.boot {
-            choice.current
-        } else {
-            choice.requested
-        },
-        requested: choice.requested,
-        local: choice.local && (choice.requested || (boot == choice.boot && choice.current)),
-    })
+/// Only an explicit Grid8 choice can request an engine. The legacy bool
+/// remains readable, but can only cause a return to the base runtime.
+pub(crate) fn boot_profile(cache: &Path) -> Profile {
+    requested_profile(read_choice(cache).ok().and_then(|(choice, _)| choice))
 }
 
-/// Effective target, independent of the runtime that actually warmed up.
-pub(crate) fn boot_profile(cache: &Path) -> Profile {
-    boot_id()
-        .and_then(|boot| read_at(cache, &boot))
-        .unwrap_or_default()
+fn requested_profile(choice: Option<Choice>) -> Profile {
+    let id = choice.and_then(|choice| choice.target()).map(Grid8::id);
+    Profile {
+        current: id.is_some(),
+        requested: id.is_some(),
+        local: id.is_some(),
+        failed: false,
+        requested_id: id,
+        current_id: id,
+    }
 }
 
 pub fn profile(cache: &Path) -> Profile {
-    let mut profile = boot_profile(cache);
-    if profile.current && profile.local {
-        profile.current = LocalBoot::read(cache).is_ok_and(|state| state.active);
-        profile.local = profile.current || profile.requested;
-    }
+    let (choice, request) = read_choice(cache).unwrap_or_default();
+    let mut profile = requested_profile(choice);
+    profile.current_id = LocalBoot::read(cache).ok().and_then(|state| {
+        profile.failed = profile.requested && state.request == request && state.failed;
+        if !state.active {
+            return None;
+        }
+        match state.active_grid8.as_deref() {
+            Some(id) => Grid8::from_id(id).map(Grid8::id),
+            None => Some(crate::jetson_pick::PARALLAX_ID),
+        }
+    });
+    profile.current = profile.current_id.is_some();
+    profile.local = profile.current || profile.requested;
     profile
 }
 
@@ -137,6 +152,10 @@ pub(crate) struct LocalBoot {
     to_px: u8,
     to_base: u8,
     active: bool,
+    #[serde(default)]
+    active_grid8: Option<String>,
+    #[serde(default)]
+    failed: bool,
 }
 
 impl LocalBoot {
@@ -160,17 +179,35 @@ impl LocalBoot {
         })
     }
 
-    pub(crate) fn claim(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
+    fn for_request(cache: &Path, request: LocalRequest) -> std::io::Result<Self> {
         let mut state = Self::read(cache)?;
         if state.request != request {
             state.request = request;
             state.to_px = 0;
             state.to_base = 0;
+            state.failed = false;
         }
-        let attempts = if request.to_px {
-            &mut state.to_px
-        } else {
+        Ok(state)
+    }
+
+    pub(crate) fn failed(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
+        Ok(Self::for_request(cache, request)?.failed)
+    }
+
+    pub(crate) fn reject(cache: &Path, request: LocalRequest) -> std::io::Result<()> {
+        let mut state = Self::for_request(cache, request)?;
+        state.failed = true;
+        state.active = false;
+        state.active_grid8 = None;
+        store_json(cache, Self::FILE, &state)
+    }
+
+    pub(crate) fn claim(cache: &Path, request: LocalRequest, base: bool) -> std::io::Result<bool> {
+        let mut state = Self::for_request(cache, request)?;
+        let attempts = if base {
             &mut state.to_base
+        } else {
+            &mut state.to_px
         };
         // The first request may only retire a session that already saw frames.
         if *attempts >= 2 {
@@ -181,10 +218,12 @@ impl LocalBoot {
         Ok(true)
     }
 
-    pub(crate) fn set_active(cache: &Path, active: bool) -> std::io::Result<()> {
+    pub(crate) fn set_active(cache: &Path, engine: Option<Grid8>) -> std::io::Result<()> {
         let mut state = Self::read(cache)?;
-        if state.active != active {
-            state.active = active;
+        let id = engine.map(Grid8::id);
+        if state.active != id.is_some() || state.active_grid8.as_deref() != id {
+            state.active = id.is_some();
+            state.active_grid8 = id.map(str::to_owned);
             store_json(cache, Self::FILE, &state)?;
         }
         Ok(())
@@ -192,55 +231,30 @@ impl LocalBoot {
 }
 
 pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
+    if requested {
+        return Err(Error::Contract("retired Parallax policy"));
+    }
+    store(cache, None, parked)
+}
+
+pub fn save_grid8(cache: &Path, id: &str, parked: bool) -> Result<(), Error> {
+    let grid8 = Grid8::from_id(id).ok_or(Error::Contract("unknown Grid8 model"))?;
+    store(cache, Some(grid8), parked)
+}
+
+fn store(cache: &Path, target: Option<Grid8>, parked: bool) -> Result<(), Error> {
     if !parked {
         return Err(Error::Contract("orin_park_required"));
     }
-    let boot = boot_id()?;
-    let mut current = read_at(cache, &boot)?;
-    if requested && current.local {
-        // A previous local cancellation retains its old boot target while
-        // the base comes back. Never turn a later official pick into live PX.
-        if current.requested || LocalBoot::read(cache)?.active {
-            return Err(Error::Contract("nx4_link_required"));
-        }
-        current = Profile::default();
-    }
-    store(
-        cache,
-        boot,
-        current,
-        requested,
-        current.local && current.current,
-    )
-}
-
-pub fn save_local(cache: &Path, parked: bool) -> Result<(), Error> {
-    if !parked {
-        return Err(Error::Contract("orin_park_required"));
-    }
-    let boot = boot_id()?;
-    let current = read_at(cache, &boot)?;
-    if current.current && !current.local {
-        return Err(Error::Contract("parallax_reboot"));
-    }
-    store(cache, boot, current, true, true)
-}
-
-fn store(
-    cache: &Path,
-    boot: String,
-    profile: Profile,
-    requested: bool,
-    local: bool,
-) -> Result<(), Error> {
     store_json(
         cache,
         FILE,
         &Choice {
-            boot,
-            current: profile.current,
-            requested,
-            local,
+            boot: boot_id()?,
+            current: false,
+            requested: target.is_some(),
+            local: true,
+            grid8: target.map(|p| p.id().to_owned()),
         },
     )
     .map_err(Into::into)
@@ -257,21 +271,9 @@ fn store_json(cache: &Path, name: &str, value: &impl serde::Serialize) -> std::i
     Ok(())
 }
 
-pub(crate) fn release(cache: &Path) -> &'static [u8] {
-    // The NX4 extension is selected after V8 boot approval, never via the official PX updater.
-    let profile = boot_profile(cache);
-    if profile.current && !profile.local {
-        RELEASE
-    } else {
-        DEFAULT_RELEASE
-    }
-}
-
+/// The signed boot gate always starts V8. Grid8 is a parked local extension.
 pub(crate) fn device_release() -> &'static [u8] {
-    let cache = std::env::var_os("JETLINK_MODEL_CACHE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/data/jetlink".into());
-    release(&cache)
+    DEFAULT_RELEASE
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -296,13 +298,15 @@ pub struct Action {
 impl Action {
     /// A missing or ineligible policy answer never changes the base plan.
     pub(crate) fn decode(mode: u8, reply: &[f32]) -> Option<Self> {
-        let &[actual, acceleration, curvature, stop] = reply.get(PREFIX..)? else {
+        let &[actual, acceleration, curvature, stop] =
+            reply.get(PREFIX..crate::px407_wire::ACTION_END)?
+        else {
             return None;
         };
-        if !(1..=3).contains(&mode)
-            || actual != f32::from(mode.min(2))
+        if !(1..=2).contains(&mode)
+            || actual != f32::from(mode)
             || !(-3.5..=2.).contains(&acceleration)
-            || !curvature.is_finite()
+            || !(-0.2..=0.2).contains(&curvature)
             || (mode == 1 && curvature != 0.)
             || (stop != 0. && stop != 1.)
         {
@@ -327,11 +331,11 @@ impl Sample {
     /// its mask remain zero, including after a sensor failure.
     pub(crate) fn pack(self, frame: u32, slot: &mut [f32]) -> Option<u8> {
         let m = self.motion;
-        if m.frame != frame || slot.len() != MOTION {
+        if m.frame != frame || m.mode > 2 || slot.len() != MOTION {
             return None;
         }
         slot[..4].copy_from_slice(&[
-            f32::from(m.mode.min(2)),
+            f32::from(m.mode),
             m.speed,
             m.curvature,
             f32::from(u8::from(m.left) | (u8::from(m.right) << 1)),
@@ -451,7 +455,7 @@ impl SideSampler {
             || width > stride
             || stride.checked_mul(height)? > luma.len()
             || !warp.iter().all(|v| v.is_finite())
-            || motion.mode > 3
+            || motion.mode > 2
             || !motion.speed.is_finite()
             || motion.speed < 0.
             || !motion.curvature.is_finite()
@@ -490,7 +494,7 @@ mod tests {
 
     fn motion() -> Motion {
         Motion {
-            mode: 3,
+            mode: 2,
             frame: 0x1234_abcd,
             eof: 0x0001_2345_6789_abcd,
             speed: 17.5,
@@ -501,13 +505,11 @@ mod tests {
     }
 
     #[test]
-    fn exact_signed_runtime_and_tensor_identity() {
-        let manifest: serde_json::Value = serde_json::from_slice(RELEASE).unwrap();
+    fn exact_grid8_tensor_identity() {
         let spec = spec().unwrap();
-        assert_eq!(manifest["source_commit"], SOURCE);
-        assert_eq!(manifest["model"]["sha256"], spec.sha256);
-        assert_eq!(manifest["model"]["size"], spec.nbytes);
-        assert_eq!(manifest["storage_format"], 1);
+        assert_eq!(spec.sha256, crate::px407_wire::MODEL_SHA);
+        assert_eq!(spec.nbytes, 766_236_295);
+        assert_eq!(spec.reply_count().unwrap(), 2214);
         assert_eq!(spec.packed_count(Version::V2).unwrap(), 8487);
         assert!(spec.packed_count(Version::V3).is_err());
         let mut other = spec;
@@ -518,34 +520,52 @@ mod tests {
     }
 
     #[test]
-    fn next_boot_only_and_previous_ls2_chain_survives_cancellation_and_return() {
+    fn legacy_choice_only_recovers_and_grid8_keeps_ls2_rollback_chain() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         let old = "ls2-nav-v2-a0:springbok-1-0:n16-kr-t6w5:n16-kr-v8";
         fs::write(cache.join("orin-model"), old).unwrap();
-        fs::write(cache.join("parallax-3.10.2-draft"), "mode2").unwrap();
-        assert_eq!(profile(cache), Profile::default());
-        assert!(save(cache, true, false).is_err());
-        save(cache, true, true).unwrap();
-        assert_eq!(release(cache), DEFAULT_RELEASE);
-        assert!(read_at(cache, "new_boot").unwrap().current);
-        save(cache, false, true).unwrap();
-        assert!(!read_at(cache, "new_boot").unwrap().current);
         fs::write(
             cache.join(FILE),
-            br#"{"boot":"old","current":false,"requested":true}"#,
+            br#"{"boot":"old","current":false,"requested":true,"local":true}"#,
         )
         .unwrap();
-        assert_eq!(release(cache), RELEASE);
-        assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::PARALLAX_ID);
-        assert_eq!(
-            jetson_pick::base_choice(cache).unwrap(),
-            jetson_pick::LS2_ID
-        );
+        assert_eq!(profile(cache), Profile::default());
+        assert!(save(cache, true, true).is_err());
+        assert!(save_grid8(cache, jetson_pick::PARALLAX_ID, true).is_err());
+        assert!(save_grid8(cache, Grid8::Px407.id(), false).is_err());
+        save_grid8(cache, Grid8::Px407.id(), true).unwrap();
+        assert_eq!(profile(cache).requested_id, Some(Grid8::Px407.id()));
+        assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+        LocalBoot::set_active(cache, Some(Grid8::Px407)).unwrap();
+        save_grid8(cache, Grid8::NooV8.id(), true).unwrap();
+        assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8.id()));
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px407.id()));
+        assert_eq!(jetson_pick::read(cache).unwrap(), Grid8::Px407.id());
         save(cache, false, true).unwrap();
-        assert_eq!(release(cache), RELEASE);
-        assert!(!read_at(cache, "new_boot").unwrap().current);
+        assert_eq!(profile(cache).requested_id, None);
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px407.id()));
+        LocalBoot::set_active(cache, None).unwrap();
+        assert_eq!(profile(cache), Profile::default());
         assert_eq!(fs::read_to_string(cache.join("orin-model")).unwrap(), old);
+    }
+
+    #[test]
+    fn rejection_is_scoped_to_this_boot_and_exact_saved_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        save_grid8(cache, Grid8::Px407.id(), true).unwrap();
+        let request = local_request(cache).unwrap();
+        LocalBoot::reject(cache, request).unwrap();
+        assert!(profile(cache).failed);
+        let mut state = LocalBoot::read(cache).unwrap();
+        state.boot = "old".into();
+        store_json(cache, LocalBoot::FILE, &state).unwrap();
+        assert!(!profile(cache).failed);
+        save_grid8(cache, Grid8::NooV8.id(), true).unwrap();
+        LocalBoot::reject(cache, request).unwrap();
+        assert!(!profile(cache).failed);
+        assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8.id()));
     }
 
     #[test]
@@ -596,10 +616,10 @@ mod tests {
         let warped = vec![0; contract::WARPED_BYTES];
         let deadline = Deadline::after(std::time::Duration::from_secs(3)).unwrap();
         let mut reply = vec![0.01; REPLY];
-        reply[PREFIX..].copy_from_slice(&[2., -1., 0.002, 1.]);
+        reply[PREFIX..PREFIX + 4].copy_from_slice(&[2., -1., 0.002, 1.]);
         let frame = motion().frame;
         for (mode, request_frame, expected) in
-            [(3, frame, true), (0, frame, false), (2, frame + 1, false)]
+            [(2, frame, true), (0, frame, false), (2, frame + 1, false)]
         {
             let mut packed = adapter
                 .prepare_session(&warped, [0.; 8], [1., 0.], [0.; 2], &[5.; 47], 8487)
@@ -638,7 +658,7 @@ mod tests {
                 assert_eq!(
                     action,
                     Action {
-                        mode: 3,
+                        mode: 2,
                         acceleration: -1.,
                         curvature: 0.002,
                         should_stop: true
@@ -655,10 +675,10 @@ mod tests {
             [2., 0., 0., 2.],
             [1., 0., 0., 1.],
         ] {
-            reply[PREFIX..].copy_from_slice(&tail);
-            assert_eq!(Action::decode(3, &reply), None);
+            reply[PREFIX..PREFIX + 4].copy_from_slice(&tail);
+            assert_eq!(Action::decode(2, &reply), None);
         }
-        reply[PREFIX..].copy_from_slice(&[1., 0., 0.002, 1.]);
+        reply[PREFIX..PREFIX + 4].copy_from_slice(&[1., 0., 0.002, 1.]);
         assert_eq!(Action::decode(1, &reply), None);
         adapter.reset();
         assert!(adapter.parse(&reply[..PREFIX], deadline).is_err());

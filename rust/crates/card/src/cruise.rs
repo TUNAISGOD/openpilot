@@ -167,6 +167,24 @@ impl CruiseCarrot {
         ];
         Ok(())
     }
+    fn configure_parallax(&mut self, configured: u8, sm: &State, now: f64, turn_speed_mode: i32) {
+        if self
+            .parallax
+            .configure(configured, sm, now, turn_speed_mode)
+        {
+            // Neither a fixed-deceleration request nor a pending LFA release
+            // belongs to the newly selected policy. Preserve RES/SET and Cancel.
+            self.s.carrot_cruise_active = false;
+            if self.s._lfa_button_mode == 2
+                && self.s.button_prev == u16::from(car_state::button_event::Type::LfaButton)
+            {
+                self.s.button_cnt = 0;
+                self.s.long_pressed = false;
+                self.s.button_big_step = false;
+            }
+        }
+    }
+
     pub fn update_at(
         &mut self,
         cs: car_state::Reader<'_>,
@@ -189,10 +207,12 @@ impl CruiseCarrot {
         } else {
             0
         };
-        if self.parallax.configure(configured, sm, now) {
-            // Do not carry a fixed-deceleration request across a policy switch.
-            self.s.carrot_cruise_active = false;
-        }
+        let turn_speed_mode = if configured == 3 {
+            self.int("TurnSpeedControlMode").unwrap_or(0)
+        } else {
+            0
+        };
+        self.configure_parallax(configured, sm, now, turn_speed_mode);
         self.s.frame += 1;
         if cs.get_gear_shifter()? != car_state::GearShifter::Drive {
             self.s.auto_cruise_control_cancel_timer = 2000;
@@ -531,6 +551,8 @@ impl CruiseCarrot {
         );
         cs.set_carrot_cruise(i16::from(self.s.carrot_cruise_active));
         cs.set_parallax_auto_state(self.parallax.state());
+        cs.set_parallax_connection(self.parallax.connection());
+        cs.set_parallax_profile(self.parallax.profile());
         Ok(())
     }
 }

@@ -1010,6 +1010,15 @@ struct JetlinkFrameStatus {
   # Diagnostic only. Raw T6w5 head indices 10..16 for this modelV2 frame.
   # Empty on other models, shadow probes, stale frames and native handoffs.
   t6w5LaneLogits @11 :List(Float32);
+  # Set together only on a verified, same-frame Grid8 response. Both
+  # policies share the graph digest. A saved model choice is insufficient.
+  grid8Profile @12 :Grid8Profile;
+  grid8Connection @13 :UInt64;
+  enum Grid8Profile {
+    none @0;
+    parallax407 @1;
+    springbockNooV8 @2;
+  }
   enum Source {
     native @0;
     jetlink @1;
@@ -1062,6 +1071,25 @@ struct XYZTData @0xc3cbae1fd505ae80 {
 
 struct ModelDataV2 {
   jetlink @27 :JetlinkFrameStatus;
+  parallaxHead @28 :Text; # Empty on history-only frames.
+  parallaxScene @29 :ParallaxScene; # Display only. Never replaces planner geometry.
+  struct ParallaxScene {
+    x @0 :List(Float32);
+    laneLinesY @1 :List(Float32);
+    laneLineStds @2 :List(Float32);
+    laneLineProbs @3 :List(Float32);
+    roadEdgesY @4 :List(Float32);
+    roadEdgeStds @5 :List(Float32);
+    leads @6 :List(Lead);
+    struct Lead {
+      prob @0 :Float32;
+      t @1 :List(Float32);
+      x @2 :List(Float32);
+      y @3 :List(Float32);
+      v @4 :List(Float32);
+      a @5 :List(Float32);
+    }
+  }
   frameId @0 :UInt32;
   frameIdExtra @20 :UInt32;
   frameAge @1 :UInt32;
@@ -1207,6 +1235,16 @@ struct ModelDataV2 {
     parallaxCurvature @6 :Float32;
     parallaxShouldStop @7 :Bool;
     parallaxSession @8 :Bool; # verified Parallax peer, also during history-only frames
+    parallaxSection @9 :UInt8; # Echo the requesting Grid8 auto section, zero otherwise.
+    # Keep the stock action available for an override between camera frames.
+    nooActive @10 :Bool;
+    nooCurvature @11 :Float32;
+    # A cached model must be able to fall back to the unmodified PX action.
+    nooSteeringActive @12 :Bool;
+    nooSteeringCurvature @13 :Float32;
+    nooGuidanceKey @14 :UInt64;
+    nooExpiresMonoTime @15 :UInt64;
+    nooMapUsed @16 :Bool; # Jetson's lateral prefix depends on map even without a local readout
   }
 
   deprecated :group {
@@ -2589,6 +2627,7 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+  carrotRouteOwner @13 :UInt64; # matches NavRoute, zero for navd
 
   struct Lane {
     directions @0 :List(Direction);
@@ -2620,6 +2659,7 @@ struct NavInstruction {
 struct NavRoute {
   coordinates @0 :List(Coordinate);
   carrotRouteId @1 :UInt64;  # stable across route heartbeats; changes on source/geometry replacement
+  carrotRouteOwner @2 :UInt64; # external source + session, independent of mapsd geometry id
 
   struct Coordinate {
     latitude @0 :Float32;

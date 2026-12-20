@@ -1,31 +1,55 @@
-# NX4 CCNC 전용 Parallax 전환 확장
+# NX4 CCNC와 Grid8 주차 전환기
 
-이 확장은 보호 스토리지에 이미 설치한 `84087a5b78118acc40234bfd8ef64235421f1aab-memfix`와 별도 후보 `/run/carrot-data/nx4-px-3104-1220/candidate` 조합에만 적용합니다. 다른 Jetson이나 공식 릴리스에 설치할 수 없습니다. 별도 후보는 공식 런타임을 바탕으로 CCNC를 추가한 로컬 수정본입니다.
+투싼 NX4의 보호된 Jetson Orin Nano, L4T 36.4.7, TensorRT 10.3.0, V8 `84087a5b78118acc40234bfd8ef64235421f1aab-memfix` 전용입니다. [PC에서 결합본 준비](../px407/README.md)와 콤마4 업데이트가 별도로 필요합니다. 실기 설치·주행·지연은 아직 확인하지 않았습니다.
 
-## 설치와 복구
+## 설치 전
 
-실기 적용 승인을 받고 주차·P단·주행 보조 해제 상태를 유지합니다. 기존 V8 부팅 승인이 끝나고 LS2가 정상인 상태에서 신뢰할 수 있는 루트 소유 디렉터리에 `install.py`와 `nx4_px_link.py`를 함께 준비합니다. 설치 전 서비스가 `User=jetlink`, `Restart=always`이고 USB와 기존 공용 캐시를 사용하는지 확인합니다.
+- 실기 적용 승인을 받은 뒤 주차, P단, 운전 보조 해제, 전원 유지 상태에서 작업하세요. 주차를 확인할 수 없으면 중지합니다. `--parked`는 작업자의 확인입니다. 설치기는 차량 상태를 직접 읽지 않습니다.
+- 기존 3.10.4 실행 중이면 콤마에서 LS2 Nav v2 A0로 돌아오고 V8 부팅 승인과 CCNC 정상을 확인합니다. 3.10.4는 새 전환기에서 선택할 수 없습니다.
+- USB 외의 복구 연결을 확보합니다. 기존 `carrot-jetlink.service`는 `User=jetlink`, `Restart=always`, 원래 USB·공용 캐시·제어 소켓 인자를 유지해야 합니다. `CARROT_ROOT`를 쓰기 가능하게 다시 마운트하지 마세요.
+- 신뢰하는 루트 소유 디렉터리에 `install.py`, `nx4_px_link.py`, `prepare_engine.py`를 함께 놓습니다. 아래 예시는 그 디렉터리에서 실행합니다. 두 결합본을 복사한 뒤 `/run/carrot-data`에 2 GiB 이상 남아 있어야 합니다. 예시의 `BUNDLES`는 두 결합본 디렉터리입니다.
+
+## 최초 준비와 연결
+
+기존 서비스는 정비 중에만 중지합니다. 아래 예시는 설치나 검사가 실패해도 셸 종료 시 서비스를 다시 시작합니다. 연결이 끊기면 별도 복구 연결에서 서비스 상태를 확인하세요.
 
 ```sh
-sudo -n /usr/bin/python3 -I -B install.py check
-sudo -n /usr/bin/python3 -I -B install.py install
+(
+  set -eu
+  BUNDLES=/run/carrot-data/grid8-bundles
+  sudo -n systemctl stop carrot-jetlink.service
+  trap 'sudo -n systemctl start carrot-jetlink.service' EXIT
+  sudo -n /usr/bin/python3 -I -B install.py prepare --parked "$BUNDLES"
+  sudo -n /usr/bin/python3 -I -B install.py check --parked
+  sudo -n /usr/bin/python3 -I -B install.py install --parked
+)
+sudo -n systemctl is-active carrot-jetlink.service
 ```
 
-- 두 명령은 보호 상태, 이번 부팅의 승인 기록, CCNC, 후보 전체 파일과 전용 ONNX·TensorRT 엔진 및 메타데이터를 대조합니다. 모델과 엔진을 합쳐 약 1.53GB를 읽습니다. 주행 중에는 실행하지 마세요.
-- 설치는 현재 커스텀 V8의 `tools/jetlink/nx4_px_v1/server.py.original`에 원본을 보관하고, 기존 부팅 게이트 뒤에 확장을 연결합니다. 서비스 설정, 공식 업데이트 정책과 `current` 링크는 유지합니다. 설치 직후 검증이 실패하면 이번에 교체한 진입점을 복구합니다.
-- 명령 자체는 서비스를 조작하지 않습니다. 주차 확인 후 감독하에 기존 `carrot-jetlink.service`를 재시작해야 반영됩니다. 연결 단절에 대비해 USB 외의 복구 경로를 확보하세요.
-- 복구 시 콤마에서 기존 모델을 선택하고 주차를 확인한 뒤 동일한 디렉터리에서 `sudo -n /usr/bin/python3 -I -B install.py remove`를 실행합니다. 원본 복원 후 기존 서비스를 재시작하고 LS2와 CCNC 응답을 확인합니다. 백업과 별도 후보는 남습니다. 설치 후 다른 변경이 감지되면 덮어쓰지 않습니다.
+- `prepare`는 3.10.4 전용 캐시에 있는 `74830595ed4276e9.onnx`를 읽기만 합니다. 이 파일이 없으면 같은 SHA-256의 원본을 `--model /절대/경로/big_driving_supercombo.onnx`로 지정하세요. `jetlink` 사용자에게 읽기 권한이 있어야 합니다.
+- 새 Grid8 캐시의 주행 엔진은 두 결합본의 공통 그래프·규격으로 한 번 빌드합니다. 각 런타임을 별도 프로세스에 불러와 차선 ONNX와 합성 36프레임을 검사합니다. NOO의 지도 입력 유무와 루트 소유 `turn.plan`, `curb.plan`도 확인합니다. 런타임과 엔진은 두 시험이 모두 성공해야 `/run/carrot-data/nx4-grid8`에 등록합니다. 준비한 폴더를 덮어쓰지 않으므로 재시도 시 이미 준비된 경우 `check`부터 실행합니다.
+- `install`은 알려진 V8 원본 또는 기존 3.10.4 전환기에서만 시작합니다. 원본을 `tools/jetlink/nx4_grid8_v1/server.py.original`에 보관하고 부팅 게이트 뒤의 진입점을 교체합니다. 교체 직후 검증 실패 시 직전 진입점을 복원합니다. `current` 링크, V8 엔진과 공식 업데이트 정책은 유지합니다.
 
-## 전환 조건
+## 전환 및 복구
 
-V8의 서명·보호 게이트가 이번 부팅을 승인한 뒤 시작합니다. 후보 검증에 실패하면 V8에 확장이 붙지 않습니다. 대용량 파일은 설치 때 SHA-256을 확인하고 이후에는 루트 소유 기록의 inode, 크기와 ctime을 확인합니다. 파일이 교체되면 다시 검증하고 설치해야 합니다.
+USB v2에서 첫 HELLO 응답의 `tuna_nx4_px_v1`은 현재 서버(`base`, `parallax407`, `springbock_noo_v8`)입니다. `tuna_nx4_grid8_v1`은 준비된 Grid8 ID 배열입니다. 손상된 보조 엔진은 NOO만 차단하고 공통 주행 엔진 변경은 두 모델 모두 차단합니다.
 
-실제 USB v2에서 콤마가 첫 HELLO에 Parallax 계약을 제안합니다. 정상 응답의 `tuna_nx4_px_v1`은 현재 런타임을 나타냅니다. 모드가 다르면 콤마가 주차를 확인하고 바로 다음 HELLO에 상위 필드 `tuna_nx4_select_v1`과 `tuna_nx4_parked=true`를 보냅니다. 젯슨은 콤마가 제공한 주차 판정을 사용합니다.
+콤마가 주차를 확인한 직후 다음 HELLO에 같은 `client.name=jetlinkd-rs`와 `nonce`, 연속 순번, 상위 `tuna_nx4_select_v1` 및 `tuna_nx4_parked=true`를 보냅니다. 추론 이력이 있는 연결은 종료하고 새 연결에서 주차를 다시 확인합니다. 두 Grid8 사이에서도 전환할 수 있습니다. 재접속 뒤 현재 정책 키와 규격 해시, CCNC v1/v2가 맞아야 엔진을 요청할 수 있습니다. 실행 중에는 모델 업로드와 엔진 재빌드를 차단합니다.
 
-주행 프레임을 처리한 연결에서 유효한 전환 요청을 받으면 기존 엔진을 유지하고 USB 세션만 닫습니다. 새 연결로 요청이나 주차 판정을 넘기지 않습니다. 콤마가 첫 HELLO부터 다시 협상하고 주차를 다시 확인해 요청해야 전환합니다. 전환 결과는 이후 재접속해 첫 응답에서 확인합니다.
+기본 서버 복귀, Grid8 시작·로드 실패 또는 종료 시 기존 systemd 서비스가 V8부터 시작합니다. 문제 발생 시 콤마에서 LS2를 선택하고 주차를 다시 확인한 뒤 위 정비 절차의 세 설치 명령을 아래 한 줄로 바꿉니다. Grid8 후보나 부팅 승인 기록이 없어도 알려진 원본을 복원할 수 있습니다.
 
-- `base`는 기존 V8과 공용 캐시를 사용합니다. 선택한 Parallax 엔진을 여기에 업로드하지 않습니다.
-- `parallax`는 기존 USB·GPU 자원을 해제한 뒤 새 Python 프로세스 이미지에서 후보 서버와 전용 캐시만 사용합니다. CCNC v1/v2와 Parallax 계약이 필요합니다. 후보 자체의 부팅·업데이트 및 CAN 드라이버 준비 코드는 실행하지 않습니다. PX에서는 별도 엔진 생성, 모델 업로드와 로컬 관리용 제어 소켓을 사용하지 않습니다.
-- V8 복귀, PX 시작·엔진 로드 실패 또는 프로세스 종료 시 기존 systemd 서비스가 V8 진입점을 다시 시작합니다. 재부팅 후에도 V8으로 먼저 시작하며 원하는 모드는 콤마에서 다시 협상합니다.
+```sh
+sudo -n /usr/bin/python3 -I -B install.py remove --parked
+```
 
-PC 모의 시험은 이 디렉터리에서 `python3 -I -B test_px_link.py`로 실행합니다. 주차 상태의 실제 양방향 전환과 재부팅, CCNC 동시 부하에서의 50ms 한도, 실주행은 별도 검증 대상입니다.
+재시작 뒤 V8과 LS2의 USB 응답, CCNC 차선·주변 차량 표시를 확인합니다. 두 Grid8 및 LS2 양방향 전환, 재부팅, 동시 부하에서 콤마4 전체 응답 지연 50 ms 이하를 확인하기 전에는 실주행 검증으로 간주하지 마세요.
+
+## 3.10.4 정리
+
+**복구 경로를 검증한 다음에만** 수행합니다. 같은 부팅에서 PX407의 정상 예측과 CCNC 차선 응답, 이후 LS2 USB 프레임이 서비스 저널에 순서대로 남고 마지막 V8 엔진도 LS2여야 합니다. 실제 정상 동작을 직접 확인하고 정리 승인을 받은 뒤 위 정비 절차의 세 설치 명령을 아래 명령으로 바꿉니다.
+
+```sh
+sudo -n /usr/bin/python3 -I -B install.py retire-3104 --parked --confirmed-px407-ccnc --confirmed-ls2
+```
+
+기존 `nx4-px-3104-1220/candidate`의 3.10.4 런타임·ONNX·주행 엔진·메타데이터를 대조해 제거합니다. 기존 CCNC 자료와 나머지 파일은 `nx4-grid8/retired-3104`에 남깁니다. 저널이 없거나 파일이 바뀌었으면 정리하지 않습니다. PC 모의 시험은 이 디렉터리에서 `python3 -I -B test_px_link.py`로 실행할 수 있습니다.

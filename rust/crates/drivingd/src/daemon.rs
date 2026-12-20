@@ -4,13 +4,14 @@ use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    indicator, internal_model, jetlink, noo, noo_aux, parallax, parameters,
+    indicator, internal_model, jetlink, noo, noo_aux, noo_v8, parallax, parameters,
     publication::{Output, Publication, Sources},
     state::State,
     usb_selection, Error,
 };
 use openpilot_jetlink::{
     jetson_pick::T6W5_SHA,
+    px407_wire::Profile,
     runtime::{FRAME_BUDGET_NS, WARM_FRAME},
     transition::{Phase, Source},
 };
@@ -218,6 +219,8 @@ pub fn run(
         .map_err(|_| Error::Contract("invalid SIMULATION"))?
         != 0;
     let mut navigation_input = openpilot_driving_modeld::navigation::NavigationInput::default();
+    let mut grid8_navigation = openpilot_driving_modeld::navigation::Grid8Navigation::default();
+    let mut readout = noo_v8::Readout::default();
     let mut external =
         openpilot_jetlink::runtime::Runtime::new(Path::new("/dev/shm/carrot-jetlink.sock"))?;
     let mut external_stored = None;
@@ -345,6 +348,7 @@ pub fn run(
             [1.0, 0.0]
         };
         let usb_navigation = runtime.usb_navigation_model();
+        let noo_v8 = external.grid8_profile() == Some(Profile::NooV8);
         // NOO input v0: built at 5 Hz for the log, every frame for NavModelCommand 2.
         let v_ego = f64::from(sources.car.get_v_ego());
         let noo_now = process::monotonic();
@@ -373,7 +377,7 @@ pub fn run(
         }
         let navigation = navigation_input
             .update(
-                usb_navigation.is_some() || external.navigation_model(),
+                usb_navigation.is_some() || (external.navigation_model() && !noo_v8),
                 v_ego,
                 || match noo_vector {
                     Some(vector) => noo::without_recognizer(vector),
@@ -449,7 +453,7 @@ pub fn run(
                     _ => 0,
                 })
                 .ok()?;
-            if mode == 0 {
+            if mode == 0 && !noo_v8 {
                 return None;
             }
             parallax::motion(
@@ -460,8 +464,21 @@ pub fn run(
                 process::monotonic(),
                 mode,
             )
+            .map(|motion| (mode, motion))
         };
-        let mut parallax_requested = 0;
+        // NOO v8 reads the independent motion inputs even with PX disabled.
+        // No mode-zero packet can authorize a PX proposal.
+        let noo_motion = noo_v8.then(parallax_motion).flatten();
+        let speed = noo_motion.map_or(0., |(_, motion)| motion.speed);
+        let nav = grid8_navigation
+            .update(noo_v8, speed)
+            .filter(|_| noo_motion.is_some());
+        let (peer_navigation, navigation_mode) = if noo_v8 {
+            (nav.as_ref().map_or([0.; 47], |n| n.command), 1)
+        } else {
+            (navigation, navigation_input.mode())
+        };
+        let mut parallax_requested = parallax::Request::default();
         external.begin_with_parallax(
             openpilot_jetlink::runtime::FrameInput {
                 controls,
@@ -472,8 +489,11 @@ pub fn run(
                 desire,
                 traffic,
                 action: [lateral as f32, longitudinal as f32],
-                navigation,
-                navigation_mode: navigation_input.mode(),
+                navigation: peer_navigation,
+                navigation_mode,
+                speed,
+                route_id: nav.as_ref().map_or(0, |n| n.route_id),
+                route_changed_ns: nav.as_ref().map_or(0, |n| n.changed_ns),
             },
             || {
                 let warped = runtime
@@ -487,7 +507,16 @@ pub fn run(
                 warped
             },
             || {
-                let motion = parallax_motion()?;
+                let (configured, mut motion) = if noo_v8 {
+                    noo_motion
+                } else {
+                    parallax_motion()
+                }?;
+                if configured == 0 {
+                    return None;
+                }
+                let request = parallax::Request::new(motion.mode, sources.car);
+                motion.mode = request.wire_mode().unwrap_or(0);
                 let layout = extra_frame.buffer.layout;
                 let sample = parallax_sampler.sample(
                     motion,
@@ -495,7 +524,7 @@ pub fn run(
                     [layout.width, layout.height, layout.stride],
                     calibration.extra(),
                 )?;
-                parallax_requested = motion.mode;
+                parallax_requested = request;
                 Some(sample)
             },
         );
@@ -698,6 +727,7 @@ pub fn run(
             &external.detail,
             openpilot_jetlink::now_ns() as f64 / 1e9,
             external.selected_sha(),
+            external.grid8_profile(),
         )?;
         // A fast handoff or cold recovery in this mode is also bounded by
         // both capture timestamps, even when Jetlink is no longer the source.
@@ -835,21 +865,74 @@ pub fn run(
             let native_standby =
                 (standby_handoff && model_valid).then_some(frame.metadata.frame_id);
             let standby_guard = standby_configured && external.selected_sha() == T6W5_SHA;
-            let parallax = (external.selected_sha()
-                == openpilot_jetlink::jetson_pick::PARALLAX_SHA)
-                .then(|| {
-                    // Modes 2 and 3 share a wire format. Recheck the original
-                    // local selection before accepting this frame's answer.
-                    if parallax_requested != 0
-                        && external.status.parallax.is_some()
-                        && parallax_motion().is_some_and(|motion| motion.mode == parallax_requested)
-                        && start.elapsed() < WARM_FRAME
-                    {
-                        parallax_requested
-                    } else {
-                        0
-                    }
-                });
+            let session = jetlink::policy_session(
+                external.selected_sha(),
+                external.grid8_profile(),
+                external.grid8_receipt(),
+            )
+            .filter(|_| {
+                model_valid
+                    && external.status.frame == frame.metadata.frame_id
+                    && start.elapsed() < WARM_FRAME
+            });
+            // Publish the receipt immediately, but wait for card to acknowledge
+            // the exact connection and profile before using either readout.
+            let current_motion = session
+                .filter(|s| {
+                    sources.car.get_parallax_connection() == s.connection
+                        && sources.car.get_parallax_profile() == s.profile as u8
+                })
+                .and_then(|_| parallax_motion().map(|(_, m)| m));
+            let request = current_motion
+                .map(|m| parallax::Request::new(m.mode, sources.car))
+                .filter(|r| {
+                    *r == parallax_requested
+                        && session.is_some_and(|s| r.connection == s.connection)
+                })
+                .unwrap_or_default();
+            let prefix = external
+                .grid8_noo()
+                .filter(|(_, _, rendered_ns)| *rendered_ns != 0);
+            // A route can be revoked in flight even if the local readout
+            // never activates. Jetson's prefix already contains that map.
+            let validity = prefix.map(|(_, route, rendered_ns)| {
+                nav.as_ref()
+                    .filter(|n| route != 0 && route == n.route_id)
+                    .and_then(|n| grid8_navigation.recheck(n, rendered_ns))
+                    .unwrap_or_default()
+            });
+            if validity.is_some_and(|v| v.key == 0) {
+                state.previous_action.desired_curvature = previous_action.desired_curvature;
+            }
+            let noo = readout.update((|| {
+                let motion = current_motion?;
+                let nav = nav.as_ref()?;
+                let (row, _, _) = prefix?;
+                validity.filter(|v| v.key != 0)?;
+                Some(noo_v8::Frame {
+                    connection: session?.connection,
+                    frame: motion.frame,
+                    eof: motion.eof,
+                    speed: motion.speed,
+                    curvature: motion.curvature,
+                    // Distinguish two owners even on identical geometry.
+                    route: nav.changed_ns,
+                    command: &peer_navigation,
+                    row,
+                    steering: external
+                        .status
+                        .parallax
+                        .filter(|px| px.mode == 2 && request.wire_mode() == Some(2))
+                        .map(|px| px.curvature),
+                })
+            })());
+            let parallax = session.map(|session| jetlink::Policy {
+                session,
+                request,
+                noo,
+                validity,
+                scene: external.grid8_scene(),
+            });
             jetlink::publication(
                 &mut messages,
                 &external.status,
@@ -858,10 +941,15 @@ pub fn run(
                 standby_guard,
                 parallax,
             )?;
-            publishers.send(
-                "modelV2",
-                &capnp::serialize::write_message_to_words(&messages.model),
-            )?;
+            let mut model_bytes = capnp::serialize::write_message_to_words(&messages.model);
+            if !external.grid8_on_time(start) {
+                model_valid = false;
+                state.previous_action = previous_action;
+                jetlink::reject_grid8(&mut messages, &mut readout, &external.status)?;
+                jetlink::persist(&params, &mut external_stored, &external.status)?;
+                model_bytes = capnp::serialize::write_message_to_words(&messages.model);
+            }
+            publishers.send("modelV2", &model_bytes)?;
             publishers.send(
                 "drivingModelData",
                 &capnp::serialize::write_message_to_words(&messages.driving),

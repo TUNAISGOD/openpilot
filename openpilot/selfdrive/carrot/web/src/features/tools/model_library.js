@@ -1,20 +1,22 @@
 ﻿"use strict";
 const EN = {
+  grid8_failed: "Model switch failed. Stay in Park and retry after checking USB and CCNC.",
+  grid8_reboot: "Legacy Jetson runtime detected. Stay parked and restart both devices to return to V8.",
+  grid8_px: "Parallax 4.0.7 uses no navigation input. Set cruise mode separately. Switch now?",
+  grid8_noo: "Experimental Springbock NOO v8 can steer differently with the navigation route. Check the route. Switch now?",
+  grid8_missing: "Check the Grid8 engine and CCNC on Jetson USB.",
+  grid8_old: "Previous model · restore the base server",
   park_switch: "In Park, stop and disengage. Keep both devices powered until the running model matches your choice and CCNC is ready.",
-  park_confirm: "Switch to Parallax Personal 3.10.4 now?",
   park_via_base: "Switch to the base server, then verify the engine",
   park_cached: "Installed this boot · verify again on switch",
   park_checking: "Checking the selected engine on the base server. Stay parked.",
   park_wait: "Waiting for model switch",
   park_match: "Running model matches",
   park_retry: "Retry model switch",
-  parallax_local: "The installed Parallax model keeps Jetson V8 and NX4 CCNC processing. NOO is unsupported. To switch back, use Restore previous Jetson choice.",
   parallax_local_reboot: "Save in Park, then restart only the comma 4. Keep Jetson running. Do not drive until the model and CCNC are ready.",
   nx4_link_required: "Parallax unavailable. Check the NX4 CCNC USB connection and the installed Jetson engine. Official installation is disabled.",
-  parallax_jetson_only: "Parallax Personal 3.10.4 requires Jetson Orin USB. No NOO inputs. Cruise mode is set separately.",
+  parallax_jetson_only: "Use the Jetson USB model picker.",
   parallax_reboot: "Restart the comma and Jetson together while parked. Stay parked until the signed runtime and model are ready.",
-  parallax_warning: "The signed Jetson runtime replaces the active host. Custom NX4 CCNC lane and nearby vehicle processing may stop. Restoring the previous model does not restore custom patches. Check your V8 recovery package before continuing.",
-  parallax_confirm: "Save Parallax Personal 3.10.4 for the next boot?",
   parallax_host_required: "Connect a ready Jetson Orin USB host with signed boot updates and check its engine inventory.",
   parallax_restore: "Restore previous Jetson choice",
   title: "Driving model selection", guide: "When changes take effect", pick: "Change", jetson: "Jetson model", egpu: "eGPU model", internal: "Internal model",
@@ -63,12 +65,14 @@ const EN = {
 };
 function t(key) { return typeof getUIText === "function" ? getUIText(`model_library_${key}`, EN[key]) : EN[key]; }
 function text(tag, value) { const e = document.createElement(tag); e.textContent = value; return e; }
+const PX407 = "parallax407", NOO8 = "springbock_noo_v8";
+const grid8 = id => id === PX407 || id === NOO8;
 const PARALLAX = "parallax-personal-v3104";
 const SPRINGBOK = "springbok-1-0";
 const LS2 = "ls2-nav-v2-a0";
-const jetsonOnly = id => id === PARALLAX || id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
+const jetsonOnly = id => grid8(id) || id === PARALLAX || id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
 const selectable = model => model.blocked_reason !== "nx4_link_required" &&
-  (model.id === LS2 || model.id === PARALLAX ? model.available === true : model.available !== false);
+  (grid8(model.id) || model.id === LS2 ? model.available === true : model.available !== false);
 const rebootMessage = profile => profile?.local === true ? "parallax_local_reboot" : "parallax_reboot";
 const ORIN_CHOICES = [
   { id: "default" },
@@ -77,8 +81,9 @@ const ORIN_CHOICES = [
 ];
 const CINQUE_V2 = "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec";
 
-function orinModels(library) { return (library?.orin_models || ORIN_CHOICES).filter(model => model.id !== "scarab"); }
+function orinModels(library) { return (library?.orin_models || ORIN_CHOICES).filter(model => model.id !== "scarab" && model.id !== PARALLAX); }
 function unavailableReason(model) {
+  if (grid8(model.id) && model.blocked_reason !== "orin_park_required") return t("grid8_missing");
   if (model.id === LS2) {
     if (model.stage === "cached" && model.can_verify === true) return t("ls2_cached");
     if (model.preparation_error === "orin_download_failed") return t("orin_download_failed");
@@ -108,10 +113,20 @@ async function action(kind, model, host = null) {
     return false;
   }
 }
+// The two Grid8 profiles and legacy PX share weights. A hash cannot identify the policy.
+function peerChoice(library, host) {
+  const matches = orinModels(library).filter(m => m.sha256 && m.sha256 === host?.sha256?.toLowerCase());
+  if (!matches.some(m => grid8(m.id))) return matches[0];
+  if (!isJetson(host) || host.fresh !== true || host.state !== "ready" || host.severity === "error" || usbBlocked(host)) return;
+  if (host.orin_nx4_mode === "parallax" && !host.grid8_profile) return { id: PARALLAX, name: "Parallax Personal 3.10.4", noo: false };
+  return matches.find(m => grid8(m.id) && m.id === host.grid8_profile && m.id === host.orin_nx4_mode);
+}
 export function hostModelName(library, host) {
   const sha = String(host?.sha256 || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(sha)) return "";
-  return orinModels(library).find(model => model.sha256 === sha)?.name
+  const peer = peerChoice(library, host);
+  if (!peer && orinModels(library).some(m => grid8(m.id) && m.sha256 === sha)) return "";
+  return peer?.name
     || library?.models?.find(model => model.jetson_sha256 === sha)?.name
     || (sha === CINQUE_V2 ? "Cinque v2" : sha.slice(0, 12));
 }
@@ -120,7 +135,7 @@ function hostModel(library, host) {
   if (!name) return "";
   const sha = host.sha256.toLowerCase();
   const known = library.models.find(model => model.jetson_sha256 === sha);
-  const noo = orinModels(library).find(model => model.sha256 === sha)?.noo
+  const noo = peerChoice(library, host)?.noo
     ?? (known ? Boolean(known.noo) : undefined);
   return typeof noo === "boolean" ? `${name} · ${t(noo ? "noo" : "no_noo")}` : name;
 }
@@ -141,8 +156,8 @@ function usbBlocked(host) {
 function hostLine(library, host) {
   const running = hostModel(library, host);
   if (!running || usbBlocked(host)) return "";
-  const peerModel = orinModels(library).find(model => model.sha256 === host.sha256?.toLowerCase());
-  const usbOnly = peerModel?.id === SPRINGBOK || peerModel?.id === LS2 || peerModel?.id === PARALLAX;
+  const peerModel = peerChoice(library, host);
+  const usbOnly = grid8(peerModel?.id) || peerModel?.id === SPRINGBOK || peerModel?.id === LS2 || peerModel?.id === PARALLAX;
   if (library.parallax?.park_switch && isJetson(host) && host.fresh === false) return "";
   // While waiting for a healthy HELLO there is no inference socket. Its
   // connection error must not hide the wait or turn it into a running model.
@@ -289,7 +304,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
     // Progress without a reported model has no visible host line. Replacing
     // the open selector on every such poll interrupts a parked pick.
     library.parallax?.park_switch && [host?.fresh, Boolean(host?.preparation?.stage)],
-    host?.transport, host?.label, host?.sha256, host?.state, host?.severity, usbBlocked(host), Boolean(hostStatus), t("title")]);
+    host?.transport, host?.label, host?.sha256, host?.grid8_profile, host?.orin_nx4_mode, host?.state, host?.severity, usbBlocked(host), Boolean(hostStatus), t("title")]);
   // Keep the native picker open while loading messages and progress change.
   function updateStatus(line) {
     line.textContent = hostStatus;
@@ -376,17 +391,16 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
     const profile = library.parallax;
     const local = profile?.local === true;
     const live = local && profile.park_switch === true;
-    const warning = local ? `${t("parallax_local")}\n${t(live ? "park_switch" : "parallax_local_reboot")}` : t("parallax_warning");
     const reboot = !live && profile && profile.current !== profile.requested;
     const locked = (profile?.park_switch || profile?.current || profile?.requested) && !profile?.parked;
     for (const model of choices) {
       const { id, name } = model;
-      const label = id === "default" ? t("orin_default") : id === SPRINGBOK || id === PARALLAX ? `${name} · ${t("no_noo")}` : name;
+      const label = id === "default" ? t("orin_default") : id === SPRINGBOK || id === PX407 ? `${name} · ${t("no_noo")}` : name;
       const suffix = !selectable(model) ? unavailableReason(model) : model.via_base ? t(model.boot_cached ? "park_cached" : "park_via_base")
-        : id === "n16-kr-v8" || id === LS2 ? t("orin_trial") : "";
+        : id === NOO8 || id === "n16-kr-v8" || id === LS2 ? t("orin_trial") : "";
       const option = text("option", suffix ? `${label} (${suffix})` : label);
       option.value = id;
-      option.disabled = Boolean(locked) || !selectable(model);
+      option.disabled = Boolean(locked) || !selectable(model) || (grid8(id) && !live);
       orin.append(option);
     }
     orin.value = orinChoice?.id || "";
@@ -396,14 +410,13 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
         orin.value = orinChoice?.id || "";
         return;
       }
-      if (orin.value === PARALLAX && !profile?.requested &&
-          !globalThis.confirm(`${warning}\n\n${t(live ? "park_confirm" : "parallax_confirm")}`)) {
+      if (grid8(orin.value) && (!live || !globalThis.confirm(t(orin.value === NOO8 ? "grid8_noo" : "grid8_px")))) {
         orin.value = orinChoice?.id || "";
         return;
       }
       orin.disabled = true;
       editor.dataset.busy = "1";
-      const saved = await action(local && orin.value === PARALLAX ? "orin_nx4" : "orin", orin.value, host);
+      const saved = await action(grid8(orin.value) ? "orin_nx4" : "orin", orin.value, host);
       delete editor.dataset.busy;
       if (!saved) renderLibrary(library, true, host);
       orin.disabled = false;
@@ -411,21 +424,14 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
     orin.addEventListener("change", saveOrin);
 
     jetson = modelCard("jetson", t("jetson"), orin,
-      orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name);
+      orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name || (library.orin_model === PARALLAX ? t("grid8_old") : ""));
     jetson.append(text("p", t(reboot ? rebootMessage(profile) : live ? "park_switch" : "orin_label")));
     if (locked && profile?.park_switch) jetson.append(text("p", t("orin_park_required")));
-    const parallax = choices.find(model => model.id === PARALLAX);
-    if (parallax) {
-      const linkRequired = parallax.blocked_reason === "nx4_link_required";
-      if (parallax.blocked_reason === "orin_cache_full" || linkRequired) {
-        const notice = text("p", `${parallax.name} · ${unavailableReason(parallax)}`);
-        notice.setAttribute("role", "status");
-        jetson.append(notice);
-      }
-      if (local) {
-        jetson.append(text("p", t("parallax_local")));
-        if (!live && !reboot) jetson.append(text("p", t("parallax_local_reboot")));
-      } else if (!linkRequired) jetson.append(text("p", t("parallax_warning")));
+    const failedRequest = grid8(orinChoice?.id) && profile?.failed === true && !profile.pending_base;
+    if (profile?.legacy_official || failedRequest) {
+      const notice = text("p", t(profile.legacy_official ? "grid8_reboot" : "grid8_failed"));
+      notice.setAttribute("role", "alert");
+      jetson.append(notice);
     }
     if (profile?.pending_base || profile?.switch_error) {
       const error = profile.switch_error;
@@ -433,10 +439,10 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
       notice.setAttribute("role", error ? "alert" : "status");
       jetson.append(notice);
     }
-    if (profile?.requested || profile?.current) {
-      jetson.append(text("p", t("parallax_jetson_only")));
-    }
-    if (profile?.requested) {
+    if (grid8(orinChoice?.id) && !selectable(orinChoice) && !locked) jetson.append(text("p", t("grid8_missing")));
+    const retiring = profile?.current_id === PARALLAX || (host?.orin_nx4_mode === "parallax" && host.fresh === true);
+    if (retiring && !profile?.requested) jetson.append(text("p", t("grid8_old")));
+    if (profile?.requested || (retiring && profile?.park_switch)) {
       const previous = choices.find(m => m.id === profile.base);
       const label = previous?.name || t("orin_default");
       const restore = text("button", `${t("parallax_restore")} · ${label}`);
@@ -447,7 +453,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
         if (editor.dataset.busy || restore.disabled) return;
         editor.dataset.busy = "1";
         restore.disabled = true;
-        const saved = await action("restore_orin", PARALLAX, host);
+        const saved = await action("restore_orin", profile.requested_id || PARALLAX, host);
         delete editor.dataset.busy;
         if (!saved) renderLibrary(library, true, host);
       });
@@ -482,16 +488,18 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
       jetson.append(confirm);
     }
     if (orinChoice?.sha256) {
-      const usbOnly = orinChoice.id === SPRINGBOK || orinChoice.id === LS2 || orinChoice.id === PARALLAX;
+      const usbOnly = grid8(orinChoice.id) || orinChoice.id === SPRINGBOK || orinChoice.id === LS2;
       const connected = isJetson(host) && !usbBlocked(host) && host.state === "ready" && host.severity !== "error" && host.sha256?.toLowerCase() === orinChoice.sha256;
       const switching = profile?.park_switch && !reboot && (live || !(profile.current || profile.requested));
-      const matched = connected && host.fresh !== false && !host.preparation?.stage && !profile?.pending_base
-        && profile?.current === (orinChoice.id === PARALLAX);
-      const pending = reboot ? t("pending_apply") : switching ? t(matched ? "park_match" : "park_wait")
+      const matched = !failedRequest && connected && host.fresh !== false && !host.preparation?.stage && !profile?.pending_base
+        && (grid8(orinChoice.id)
+          ? profile.current_id === orinChoice.id && peerChoice(library, host)?.id === orinChoice.id
+          : profile?.current === false);
+      const pending = failedRequest || profile?.legacy_official ? "" : reboot ? t("pending_apply") : switching ? t(matched ? "park_match" : "park_wait")
         : connected || (retry && orinChoice === ls2) ? "" : !selectable(orinChoice) ? unavailableReason(orinChoice) : t("orin_pending");
       jetson.append(text("p", [`${t(usbOnly || switching ? "orin_saved_choice" : "app_pick")}: ${orinChoice.name}`, pending].filter(Boolean).join(" · ")));
-      if (switching && !matched && !locked && !profile.pending_base && selectable(orinChoice) && !(retry && orinChoice === ls2)
-          && isJetson(host) && host.state === "ready" && host.fresh !== false && !usbBlocked(host) && !host.preparation?.stage) {
+      if (switching && !profile.legacy_official && !matched && !locked && !profile.pending_base && selectable(orinChoice) && !(retry && orinChoice === ls2)
+          && isJetson(host) && host.state === "ready" && host.severity !== "error" && host.fresh !== false && !usbBlocked(host) && !host.preparation?.stage) {
         const resend = text("button", t("park_retry"));
         resend.type = "button";
         resend.className = "btn";

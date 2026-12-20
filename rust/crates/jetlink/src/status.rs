@@ -77,7 +77,8 @@ pub fn noo_model_active(path: &Path, now: f64) -> bool {
     let model = read_fresh(path, now);
     model["active"] == true
         && model["sha256"] != crate::jetson_pick::SPRINGBOK_SHA
-        && model["sha256"] != crate::jetson_pick::PARALLAX_SHA
+        && (model["sha256"] != crate::jetson_pick::PARALLAX_SHA
+            || model["grid8_profile"] == crate::jetson_pick::NOO_V8_ID)
 }
 pub fn read_recovery(path: &Path, now: f64) -> Value {
     let value = read_fresh(path, now);
@@ -175,7 +176,7 @@ pub fn model_name(sha256: &str) -> String {
     match sha256 {
         "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec" => "Cinque v2".into(),
         crate::contract::SHA256 => "Native Cinque v3".into(),
-        crate::jetson_pick::PARALLAX_SHA => crate::jetson_pick::PARALLAX_NAME.into(),
+        crate::jetson_pick::PARALLAX_SHA => "Grid8".into(),
         crate::jetson_pick::LS2_SHA => crate::jetson_pick::LS2_NAME.into(),
         crate::jetson_pick::SPRINGBOK_SHA => crate::jetson_pick::SPRINGBOK_NAME.into(),
         crate::jetson_pick::T6W5_SHA => crate::jetson_pick::T6W5_NAME.into(),
@@ -239,6 +240,10 @@ pub struct Diagnostics {
     pub transport: Option<String>,
     /// The model the host serves or prepares, for the web's model library.
     pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid8_profile: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orin_nx4_mode: Option<&'static str>,
     /// Download/upload/build progress while preparing it.
     pub preparation: Value,
 }
@@ -264,6 +269,8 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         fan_rpm: None,
         active: truth(&model["active"]),
         fresh: false,
+        grid8_profile: None,
+        orin_nx4_mode: None,
         transport: link["transport"]
             .as_str()
             .filter(|v| matches!(*v, "usb" | "tcp"))
@@ -329,6 +336,22 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         return Some(result);
     }
     result.fresh = true;
+    if link["transport"] == "usb" && link["peer"]["carrot_host"] == "jetson" {
+        use crate::px407_wire::Profile;
+        result.orin_nx4_mode = match link["orin_nx4_mode"].as_str() {
+            Some("base") => Some("base"),
+            Some("parallax") => Some("parallax"),
+            Some(id) => Profile::from_id(id).map(Profile::id),
+            None => None,
+        };
+        if link["state"] == "ready" && link["sha256"] == crate::jetson_pick::PARALLAX_SHA {
+            result.grid8_profile = result
+                .orin_nx4_mode
+                .and_then(Profile::from_id)
+                .filter(|p| link["grid8_profile"] == p.id())
+                .map(Profile::id);
+        }
+    }
     result.severity = health["severity"]
         .as_str()
         .filter(|value| matches!(*value, "ok" | "warning" | "error" | "unknown"))
@@ -510,6 +533,22 @@ mod freshness_tests {
             .unwrap();
             assert_eq!(super::noo_model_active(&path, 100.1), enabled);
             assert!(!super::noo_model_active(&path, 105.));
+        }
+        for (id, enabled) in [
+            (crate::jetson_pick::NOO_V8_ID, true),
+            (crate::jetson_pick::PARALLAX407_ID, false),
+            (crate::jetson_pick::PARALLAX_ID, false),
+        ] {
+            super::write(
+                &path,
+                &serde_json::json!({
+                    "active":true, "updated":100., "sha256":crate::jetson_pick::PARALLAX_SHA,
+                    "grid8_profile":id,
+                }),
+            )
+            .unwrap();
+            assert_eq!(super::noo_model_active(&path, 100.1), enabled);
+            assert!(!super::noo_model_active(&path, 103.));
         }
     }
     #[test]

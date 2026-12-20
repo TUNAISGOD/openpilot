@@ -25,6 +25,10 @@ pub struct CarState {
     pub soft_hold: bool,
     pub carrot_cruise: bool,
     pub parallax_requested: bool,
+    pub cruise_cancelled: bool,
+    pub parallax_section: u8,
+    pub parallax_connection: u64,
+    pub parallax_profile: u8,
     pub cruise_enabled: bool,
     pub cruise_standstill: bool,
     pub cruise: f64,
@@ -56,7 +60,10 @@ pub struct Selfdrive {
 #[derive(Default)]
 pub struct Model {
     pub desired_curvature: f64,
+    pub grid8_profile: u8,
     pub parallax: Option<Parallax>,
+    pub noo: Option<Noo>,
+    pub noo_map: Option<openpilot_messaging::parallax::NooValidity>,
     pub jetlink_latched: bool,
     pub jetlink_lost: bool,
     pub jetlink_validated: bool,
@@ -91,15 +98,51 @@ pub struct Model {
     pub path_x: Vec<f64>,
     pub path_y: Vec<f64>,
 }
+
+impl Model {
+    /// Jetson's v8 head replaces the lateral channels in the received
+    /// prefix. Only the separately verified PX forecast is independent.
+    /// The second target bypasses lane planning and learned corrections,
+    /// but always goes through the existing rate and actuator limits.
+    pub fn steering_targets(
+        &self,
+        px: Option<Parallax>,
+        noo: Option<Noo>,
+        measured: f64,
+    ) -> (f64, Option<f64>) {
+        let raw = px.and_then(|p| p.steering_curvature(self.lane_change));
+        if self.noo_map.is_some_and(|v| v.key == 0) {
+            return (measured, Some(raw.unwrap_or(measured)));
+        }
+        (
+            noo.map_or(self.desired_curvature, |n| n.curvature),
+            raw.map(|v| noo.and_then(|n| n.steering).unwrap_or(v)),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Noo {
+    pub connection: u64,
+    pub curvature: f64,
+    pub steering: Option<f64>,
+    pub timestamp_eof: u64,
+}
 #[derive(Debug, Clone, Copy)]
 pub struct Parallax {
     pub mode: u8,
+    pub section: u8,
+    pub connection: u64,
     pub acceleration: f64,
     pub curvature: f64,
     pub stop: bool,
     pub timestamp_eof: u64,
 }
 impl Parallax {
+    pub fn decel_only(self) -> bool {
+        self.mode == 3 && matches!(self.section, 4 | 5)
+    }
+
     pub fn configured(self, setting: Option<&str>) -> bool {
         matches!(
             (self.mode, setting),
@@ -110,7 +153,8 @@ impl Parallax {
     pub fn steering_curvature(self, lane_change: bool) -> Option<f64> {
         // Mode 2 yields to the normal lane-change path. Mode 3 already
         // selects its own guided turns and forks in card.
-        ((self.mode == 2 && !lane_change) || self.mode == 3).then_some(self.curvature)
+        ((self.mode == 2 && !lane_change) || (self.mode == 3 && matches!(self.section, 1 | 3)))
+            .then_some(self.curvature)
     }
 }
 #[derive(Default)]
@@ -129,6 +173,9 @@ pub struct LongPlan {
     pub cruise_target: f64,
     /// `trafficState` (0 off, 1 red, 2 green) and `desiredDistance` (m).
     pub traffic_state: i32,
+    pub signal_color: u8,
+    pub signal_action: u8,
+    pub signal_suspended: bool,
     pub desired_distance: f64,
 }
 #[derive(Default)]

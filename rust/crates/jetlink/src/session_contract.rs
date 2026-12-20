@@ -1,10 +1,11 @@
 //! One immutable graph/wire contract per connected session.
-use crate::{contract, model_spec::ModelSpec, wire::Version, Error};
+use crate::{contract, model_spec::ModelSpec, px407_wire::Profile, wire::Version, Error};
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub struct SessionContract {
     pub spec: ModelSpec,
     pub version: Version,
+    pub grid8: Option<Profile>,
     raw: Value,
     packed: usize,
 }
@@ -19,10 +20,27 @@ impl SessionContract {
         Self::parse(contract::contract()?, Version::V2)
     }
     pub fn parse(raw: Value, version: Version) -> Result<Self, Error> {
+        Self::negotiated(raw, version, None)
+    }
+    /// Never read the policy from a model sidecar. Only the Jetson HELLO
+    /// and the corresponding owner handshake may select this layout.
+    pub(crate) fn negotiated(
+        raw: Value,
+        version: Version,
+        grid8: Option<Profile>,
+    ) -> Result<Self, Error> {
         let spec = ModelSpec::parse(&serde_json::to_vec(&raw)?)?;
+        if grid8.is_some() != (spec.sha256 == crate::px407_wire::MODEL_SHA) {
+            return Err(Error::Contract("missing or misplaced Grid8 policy"));
+        }
         // The native contract keeps its historic v2 layout. Approved Orin
         // navigation models use the same local scalar layout as v3.
-        let packed = if version == Version::V2 && raw == contract::contract()? {
+        let packed = if let Some(profile) = grid8 {
+            if version != Version::V2 || raw != serde_json::to_value(crate::parallax::spec()?)? {
+                return Err(Error::Contract("Grid8 graph or protocol mismatch"));
+            }
+            profile.packed_count()
+        } else if version == Version::V2 && raw == contract::contract()? {
             contract::PACKED_FLOATS
         } else {
             spec.packed_count(version)?
@@ -30,6 +48,7 @@ impl SessionContract {
         Ok(Self {
             spec,
             version,
+            grid8,
             raw,
             packed,
         })

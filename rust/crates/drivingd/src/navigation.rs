@@ -10,6 +10,9 @@ use openpilot_modeld::navigation::{navigation_input, Maneuver, NAVIGATION_LEN};
 use openpilot_params::Params;
 use std::time::Duration;
 
+mod grid8;
+pub use grid8::Grid8Navigation;
+
 /// `NavModelCommand`: 1 sends the next maneuver (the original input), 2 the
 /// NOO input v0 (`crate::noo`, only for models trained on it), otherwise
 /// the command half stays zero and only the map (mapsd) carries the route.

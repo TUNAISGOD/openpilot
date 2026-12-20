@@ -2,6 +2,8 @@
 
 [TUNA-RUST 기능 설명](../../../docs/TUNA-RUST/Jetson.md) · [T6w5 엔진 준비](../n16_kr_t6w5/README.md)
 
+Parallax 4.0.7과 Springbock NOO v8은 [Grid8 결합본 준비](px407/README.md)와 [주차 전환기 설치·복구](px_link/README.md)를 함께 확인하세요. 기존 V8과 LS2 복귀 경로를 유지합니다.
+
 Jetson의 Jetlink 서버가 CCNC 차선·주변 차량 표시 요청을 처리할 때 쓰는 배포 소스입니다. 콤마에서 Git Pull을 해도 Jetson의 서비스나 실행 파일은 변경되지 않습니다.
 
 - [server.patch](server.patch)는 **V8 설치 패키지의 `patched.py`** 를 작업용 복사본의 `tools/jetlink/server.py`에 둔 상태에서 적용합니다. 이 저장소의 일반 `tools/jetlink/server.py`는 패치 대상과 버전이 다릅니다.

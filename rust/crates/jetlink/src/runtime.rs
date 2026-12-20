@@ -4,6 +4,7 @@ use crate::{
     adapter::Adapter,
     contract,
     fault::{Diagnostics, FrameTrace},
+    px407_wire::{Profile as Grid8, Scene},
     rpc::ProxyClient,
     transition::{ControlState, Decision, Outcome, Phase, Source, Transition},
     Deadline, Error,
@@ -126,6 +127,11 @@ pub struct FrameInput {
     /// N16 `navigation` (zeros without a route); ignored by other graphs.
     pub navigation: [f32; crate::model_spec::NAVIGATION_FLOATS],
     pub navigation_mode: i64,
+    /// NOO's independent speed and the current navRoute.carrotRouteId.
+    pub speed: f32,
+    pub route_id: u64,
+    /// Reject renders made before the current geometry/owner became active.
+    pub route_changed_ns: u64,
 }
 /// Hard limit for a peer frame and the normal wait without a ready standby.
 /// Carrot uses the same client timeout (link.py `timeout=.15`).
@@ -190,6 +196,8 @@ pub struct Runtime {
     identity: Option<contract::Identity>,
     jetson_peer: bool,
     selected_sha: String,
+    grid8: Option<(Grid8, u64)>,
+    grid8_current: bool,
     abandoned: bool,
     path: PathBuf,
     transition: Transition,
@@ -248,6 +256,8 @@ impl Runtime {
             identity: None,
             jetson_peer: false,
             selected_sha: contract::SHA256.into(),
+            grid8: None,
+            grid8_current: false,
             abandoned: false,
             path: path.to_owned(),
             transition: Transition::default(),
@@ -312,6 +322,10 @@ impl Runtime {
     fn lost(&mut self, error: impl std::fmt::Display) {
         self.status.lane_audit = None;
         self.status.parallax = None;
+        if self.grid8.take().is_some() {
+            self.navigation_model = false;
+        }
+        self.grid8_current = false;
         let active = self.status.decision.source == Source::Jetlink;
         let active_frame = self
             .pending
@@ -380,7 +394,16 @@ impl Runtime {
                 self.status.generation = crate::rpc::encode_generation(model.client.generation);
                 self.identity = Some(model.client.identity.clone());
                 self.selected_sha = model.client.session.spec.sha256.clone();
-                self.navigation_model = model.client.session.spec.navigation();
+                // A new modeld socket can reuse a USB owner generation. Give
+                // each accepted connection its own nonzero receipt number.
+                self.grid8 = model
+                    .client
+                    .session
+                    .grid8
+                    .map(|p| (p, crate::now_ns().max(1)));
+                self.grid8_current = false;
+                self.navigation_model = model.client.session.spec.navigation()
+                    || self.grid8_profile() == Some(Grid8::NooV8);
                 self.speed.clear();
                 match model.client.cancel_handle() {
                     Ok(handle) => self.cancel = Some(handle),
@@ -471,7 +494,10 @@ impl Runtime {
                     eprintln!("{}", slow_frame_line(frame, &stages));
                 }
                 self.status.frame = frame;
-                self.status.parallax = if !discard
+                self.grid8_current = !discard
+                    && self.grid8.is_some()
+                    && self.grid8_profile() == model.client.session.grid8
+                    && !self.status.decision.loss_latched
                     && self.jetson_peer
                     && sent_by == Source::Jetlink
                     && self.status.decision.source == Source::Jetlink
@@ -480,8 +506,8 @@ impl Runtime {
                     && self.selected_sha == crate::jetson_pick::PARALLAX_SHA
                     && frame == self.frame
                     && elapsed < WARM_FRAME
-                    && self.started.elapsed() < WARM_FRAME
-                {
+                    && self.started.elapsed() < WARM_FRAME;
+                self.status.parallax = if self.grid8_current {
                     model.adapter.policy
                 } else {
                     None
@@ -517,7 +543,40 @@ impl Runtime {
             }
         }
     }
-    /// Whether frames should carry N16 navigation inputs.
+    pub fn grid8_profile(&self) -> Option<Grid8> {
+        self.grid8.map(|(profile, _)| profile)
+    }
+
+    /// No receipt for shadow, late, discarded, disconnected or previous frames.
+    /// An eligible base prediction may still have no Parallax action (mode 0).
+    pub fn grid8_receipt(&self) -> Option<(Grid8, u64)> {
+        self.grid8.filter(|_| {
+            self.grid8_current
+                && self.status.frame == self.frame
+                && self.status.validated
+                && !self.status.decision.loss_latched
+                && self.status.decision.source == Source::Jetlink
+                && self.status.decision.phase == Phase::Active
+                && self.started.elapsed() < WARM_FRAME
+        })
+    }
+
+    pub fn grid8_scene(&self) -> Option<&Scene> {
+        self.grid8_receipt()?;
+        self.status.parallax?;
+        self.model.as_ref()?.adapter.scene.as_ref()
+    }
+
+    /// The Jetson's corrected prefix and the matching map, never a scene
+    /// or policy tail. Route zero means no usable map for this camera frame.
+    pub fn grid8_noo(&self) -> Option<(&[f32], u64, u64)> {
+        if self.grid8_receipt()?.0 != Grid8::NooV8 {
+            return None;
+        }
+        self.model.as_ref()?.adapter.noo_row()
+    }
+
+    /// Whether this model consumes a navigation map and command.
     pub fn navigation_model(&self) -> bool {
         self.navigation_model
     }
@@ -536,6 +595,7 @@ impl Runtime {
     ) {
         self.status.lane_audit = None;
         self.status.parallax = None;
+        self.grid8_current = false;
         let FrameInput {
             controls,
             frame,
@@ -547,6 +607,9 @@ impl Runtime {
             action,
             navigation,
             navigation_mode,
+            speed,
+            route_id,
+            route_changed_ns,
         } = input;
         self.started = Instant::now();
         self.last_stages = None;
@@ -651,9 +714,15 @@ impl Runtime {
                 &navigation,
                 model.client.session.packed_count(),
             )?;
-            if model.client.session.spec.sha256 == crate::jetson_pick::PARALLAX_SHA && !prepare_only
-            {
+            if model.client.session.grid8.is_some() && !prepare_only {
                 model.adapter.set_sample(frame, &mut packed, sample());
+                let route_id = if navigation_mode == 1 { route_id } else { 0 };
+                model.adapter.set_noo(
+                    &mut packed,
+                    speed,
+                    (route_id, route_changed_ns),
+                    &navigation,
+                );
             }
             Ok((warped, packed))
         });
@@ -760,6 +829,14 @@ impl Runtime {
             return native;
         }
         let result = self.deadline.remaining().and_then(|remaining| {
+            // A late Grid8 prefix can include a NOO steering correction.
+            // Retire the whole frame while drivingd can still run its native
+            // fallback. Do not wait out the general 150 ms transport budget.
+            let remaining = if self.grid8.is_some() {
+                remaining.min(WARM_FRAME.saturating_sub(self.started.elapsed()))
+            } else {
+                remaining
+            };
             let wait = self
                 .pending
                 .as_ref()
@@ -791,7 +868,10 @@ impl Runtime {
                 if output.is_none() {
                     return native;
                 }
-                if self.status.frame != self.frame || crate::now_ns() > self.deadline.0 {
+                if self.status.frame != self.frame
+                    || crate::now_ns() > self.deadline.0
+                    || (self.grid8.is_some() && self.grid8_receipt().is_none())
+                {
                     self.trace.stage("frame_deadline_or_identity");
                     self.frame_failed(Error::Deadline);
                     native
@@ -822,7 +902,20 @@ impl Runtime {
         self.update_source(false);
     }
     pub fn valid_at_publish(&mut self) -> bool {
-        if self.status.decision.source == Source::Jetlink && crate::now_ns() > self.deadline.0 {
+        self.valid_at_publish_from(self.started)
+    }
+
+    /// The camera frame starts before begin_with_parallax. A current Grid8
+    /// prefix must meet the same budget after the model has been serialized.
+    pub fn grid8_on_time(&mut self, frame_start: Instant) -> bool {
+        !self.grid8_current || self.valid_at_publish_from(frame_start)
+    }
+
+    fn valid_at_publish_from(&mut self, frame_start: Instant) -> bool {
+        if self.status.decision.source == Source::Jetlink
+            && (crate::now_ns() > self.deadline.0
+                || (self.grid8_current && frame_start.elapsed() >= WARM_FRAME))
+        {
             self.trace.stage("publication_deadline");
             self.diagnostics
                 .record(self.trace, "primary_failed", Some(&Error::Deadline));
@@ -858,7 +951,7 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Complete, Error> {
     match work {
         Work::Connect(path) => {
             let client = ProxyClient::connect(&path)?;
-            let adapter = Adapter::for_spec(&client.session.spec)?;
+            let adapter = Adapter::for_session(&client.session)?;
             Ok(Complete::Connected(Box::new(Model { client, adapter })))
         }
         Work::Infer {
@@ -1005,6 +1098,9 @@ mod tests {
                     action: [0.; 2],
                     navigation: [0.; crate::model_spec::NAVIGATION_FLOATS],
                     navigation_mode: 0,
+                    speed: 0.,
+                    route_id: 0,
+                    route_changed_ns: 0,
                 },
                 || panic!("no new inference should start"),
             );
@@ -1111,6 +1207,8 @@ mod tests {
             let runtime = &mut test.runtime;
             runtime.jetson_peer = true;
             runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
+            runtime.grid8 = Some((Grid8::Px407, 123));
+            model.client.session.grid8 = Some(Grid8::Px407);
             runtime.status.validated = valid;
             runtime.started = Instant::now();
             if !same {
@@ -1124,9 +1222,81 @@ mod tests {
             });
             runtime.collect(Ok(complete(model, FRAME, 0, elapsed)), false);
             assert_eq!(runtime.status.parallax.is_some(), accept);
+            assert_eq!(runtime.grid8_receipt().is_some(), accept);
             runtime.lost(Error::Closed);
             assert!(runtime.status.parallax.is_none());
+            assert_eq!(runtime.grid8_receipt(), None);
+            assert_eq!(runtime.grid8_profile(), None);
         }
+    }
+
+    #[test]
+    fn grid8_drain_or_shadow_is_not_a_publication_timeout() {
+        for shadow in [false, true] {
+            let mut test = TestRuntime::new();
+            if !shadow {
+                test.activate();
+            }
+            test.submit(FRAME, FRAME_BUDGET_NS);
+            if shadow {
+                test.activate();
+            } else {
+                test.runtime.pending.as_mut().unwrap().handed_off = true;
+            }
+            let (mut model, _peer) = model();
+            model.client.session.grid8 = Some(Grid8::NooV8);
+            let runtime = &mut test.runtime;
+            runtime.jetson_peer = true;
+            runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
+            runtime.grid8 = Some((Grid8::NooV8, 1));
+            runtime.status.validated = true;
+            runtime.started = Instant::now();
+            runtime.collect(Ok(complete(model, FRAME, 0, 25)), false);
+            assert!(runtime.grid8_receipt().is_none());
+            assert!(runtime.valid_at_publish());
+            assert!(runtime.model.is_some());
+            assert_eq!(runtime.grid8_profile(), Some(Grid8::NooV8));
+            assert!(!test.fault_exists());
+        }
+    }
+
+    #[test]
+    fn grid8_serialization_deadline_only_rejects_the_current_active_prefix() {
+        let mut test = TestRuntime::new();
+        test.activate();
+        test.submit(FRAME, FRAME_BUDGET_NS);
+        let runtime = &mut test.runtime;
+        runtime.grid8 = Some((Grid8::NooV8, 1));
+        let start = Instant::now() - WARM_FRAME;
+        assert!(runtime.grid8_on_time(start));
+        runtime.grid8_current = true;
+        assert!(runtime.valid_at_publish());
+        assert!(!runtime.grid8_on_time(start));
+        assert_eq!(runtime.status.decision.source, Source::Native);
+        assert!(runtime.grid8_receipt().is_none());
+        assert!(runtime.grid8_noo().is_none());
+    }
+
+    #[test]
+    fn grid8_expired_prefix_returns_to_native_before_publication() {
+        let mut test = TestRuntime::new();
+        test.activate();
+        test.submit(FRAME, FRAME_BUDGET_NS);
+        let (mut model, _peer) = model();
+        model.client.session.grid8 = Some(Grid8::NooV8);
+        let runtime = &mut test.runtime;
+        runtime.jetson_peer = true;
+        runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
+        runtime.grid8 = Some((Grid8::NooV8, 1));
+        runtime.status.validated = true;
+        runtime.started = Instant::now();
+        test.results
+            .send(Ok(complete(model, FRAME, 0, 50)))
+            .unwrap();
+        assert!(runtime.finish(None).is_none());
+        assert_eq!(runtime.status.decision.source, Source::Native);
+        assert_eq!(runtime.grid8_receipt(), None);
+        assert!(runtime.grid8_noo().is_none());
     }
 
     #[test]

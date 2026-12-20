@@ -331,23 +331,34 @@ impl Controls {
             limits,
             parallax,
         )?;
-        let finite_target = input.model.desired_curvature.is_finite();
+        // Keep the original model target available at every 100 Hz tick.
+        // Only the verified NOO policy can supply a base correction. It still
+        // passes through lane selection, normal smoothing and lateral limits.
+        let noo = input.model.noo.filter(|noo| {
+            lateral
+                && !self.handoff.continuing()
+                && !self.handoff.blocked()
+                && noo_allowed(input, *noo)
+        });
+        let (desired_curvature, direct_curvature) =
+            input.model.steering_targets(parallax, noo, self.curvature);
+        let finite_target = desired_curvature.is_finite();
         let waiting_for_plan =
             (requested || (lane.use_lane_lines && meb)) && self.handoff.waiting_for_plan(input);
         // Mode 1 must leave lane selection, smoothing and learned corrections intact.
-        let px_curvature = parallax.and_then(|px| px.steering_curvature(input.model.lane_change));
-        self.lane_lines = requested && lane_ready && !waiting_for_plan && px_curvature.is_none();
+        self.lane_lines =
+            requested && lane_ready && !waiting_for_plan && direct_curvature.is_none();
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
-        } else if let Some(curvature) = px_curvature {
+        } else if let Some(curvature) = direct_curvature {
             // Still passes through the same curvature rate, acceleration,
             // actuator and handoff limits as an ordinary lateral target.
             (curvature, None)
         } else if waiting_for_plan {
             // The new model reaches controlsd before the asynchronous MPC.
             // Use only the current prediction, with normal rate limiting.
-            (input.model.desired_curvature, Some(LANELESS_SMOOTH_S))
+            (desired_curvature, Some(LANELESS_SMOOTH_S))
         } else if lane_ready && (meb || requested) {
             let (delay, tau) = lane_timing(
                 params.float("LatSmoothSec")?,
@@ -367,12 +378,12 @@ impl Controls {
             )?;
             (aim, Some(tau))
         } else if meb {
-            (input.model.desired_curvature, None)
+            (desired_curvature, None)
         } else if requested {
             (self.curvature, None)
         } else if !model_current {
             // Do not amplify a stale request or learn lane geometry from it.
-            (input.model.desired_curvature, Some(LANELESS_SMOOTH_S))
+            (desired_curvature, Some(LANELESS_SMOOTH_S))
         } else {
             let model = &input.model;
             let atc = input.carrot.turn_type.as_str();
@@ -395,7 +406,7 @@ impl Controls {
                 limit: f64::from(setting) * 0.01,
                 allowed: lane_keeping,
                 speed: cs.speed,
-                model_curvature: model.desired_curvature,
+                model_curvature: desired_curvature,
                 lane_x: &model.lane_x,
                 left_y: &model.left_y,
                 right_y: &model.right_y,
@@ -424,7 +435,7 @@ impl Controls {
                     speed: cs.speed,
                     jetlink: model.source == Some(Source::Jetlink),
                     starting: boost_starting(input),
-                    model_curvature: model.desired_curvature,
+                    model_curvature: desired_curvature,
                     lane_x: &model.lane_x,
                     left_y: &model.left_y,
                     right_y: &model.right_y,
@@ -439,7 +450,7 @@ impl Controls {
                     && !atc.starts_with("uturn")
                     && !cs.blinker,
                 speed: cs.speed,
-                model_curvature: model.desired_curvature,
+                model_curvature: desired_curvature,
                 lane_x: &model.lane_x,
                 left_y: &model.left_y,
                 right_y: &model.right_y,
@@ -451,10 +462,10 @@ impl Controls {
                 path_y: &model.path_y,
             });
             let turn = if model.lane_change {
-                model.desired_curvature
+                desired_curvature
             } else {
                 crate::turn_gain::apply(
-                    model.desired_curvature,
+                    desired_curvature,
                     cs.speed,
                     f64::from(params.integer("TurnCurvGain")?) * 0.01,
                 )
@@ -468,7 +479,7 @@ impl Controls {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || requested || meb || !model_current || px_curvature.is_some() {
+        if !lateral || requested || meb || !model_current || direct_curvature.is_some() {
             self.reset_model_corrections();
         }
         let (desired, curvature_limited) =
@@ -515,7 +526,7 @@ impl Controls {
             && !self.handoff.accept_steering(
                 input,
                 SteeringSample {
-                    model: input.model.desired_curvature,
+                    model: desired_curvature,
                     aim,
                     desired,
                     command: curvature,
@@ -550,7 +561,8 @@ impl Controls {
             enabled: input.selfdrive.enabled && !impact_reboot,
             lateral,
             longitudinal,
-            parallax_active: parallax.is_some(),
+            parallax_active: parallax
+                .is_some_and(|px| !px.decel_only() || self.longitudinal.parallax_trim > 0.),
             left,
             right,
             assistant_id: assistant_id.to_owned(),
@@ -579,22 +591,81 @@ impl Controls {
 fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
     let car = &input.car;
     let m = &input.model;
+    let plan = &input.longitudinal;
+    // Recheck at 100 Hz. A section can end or change while the camera
+    // request is in flight, even when the two sections use the same wire mode.
+    if px.connection == 0
+        || px.connection != car.parallax_connection
+        || px.section != car.parallax_section
+        || openpilot_messaging::parallax::grid8_wire_mode(px.mode, px.section).is_none()
+    {
+        return false;
+    }
+    if matches!(px.section, 3..=5) {
+        if car.standstill
+            || car.blinker
+            || m.lane_change
+            || plan.stop
+            || !matches!(plan.traffic_state, 0 | 2)
+            || !matches!(plan.signal_color, 0 | 2)
+            || !matches!(plan.signal_action, 0 | 2 | 3)
+        {
+            return false;
+        }
+        if px.section == 3 && (plan.signal_suspended || plan.has_lead || input.radar.lead.status) {
+            return false;
+        }
+        if px.decel_only()
+            && (!(25. ..82.).contains(&(car.speed * 3.6))
+                || px.stop
+                || px.curvature != 0.
+                || px.acceleration >= plan.acceleration.min(0.)
+                || plan.signal_action != 0)
+        {
+            return false;
+        }
+    }
     car.parallax_requested
-        && car.drive
-        && car.can_valid
-        && !car.can_timeout
-        && !car.steering_pressed
-        && !car.brake
-        && !car.gas
-        && !car.soft_hold
-        && !car.brake_hold
-        && !car.parking_brake
+        && policy_allowed(input)
         && match px.mode {
             1 => car.carrot_cruise && px.curvature == 0.,
             2 => car.carrot_cruise,
             3 => !car.carrot_cruise,
             _ => false,
         }
+        && (-3.5..=2.).contains(&px.acceleration)
+        && (-0.2..=0.2).contains(&px.curvature)
+}
+
+fn noo_allowed(input: &Inputs, noo: crate::inputs::Noo) -> bool {
+    noo.connection != 0
+        && input.model.grid8_profile
+            == openpilot_cereal::log_capnp::jetlink_frame_status::Grid8Profile::SpringbockNooV8
+                as u8
+        && input.car.parallax_connection == noo.connection
+        && (-0.2..=0.2).contains(&noo.curvature)
+        && !input.car.standstill
+        && input.car.speed > 2.5
+        && !input.model.lane_change
+        && !input.override_long
+        && policy_allowed(input)
+}
+
+fn policy_allowed(input: &Inputs) -> bool {
+    let car = &input.car;
+    let m = &input.model;
+    car.drive
+        && m.grid8_profile != 0
+        && m.grid8_profile == car.parallax_profile
+        && car.can_valid
+        && !car.can_timeout
+        && !car.cruise_cancelled
+        && !car.steering_pressed
+        && !car.brake
+        && !car.gas
+        && !car.soft_hold
+        && !car.brake_hold
+        && !car.parking_brake
         && car.speed.is_finite()
         && car.speed >= 0.
         && car.accel.is_finite()
@@ -613,8 +684,6 @@ fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
         && !m.jetlink_lost
         && !m.native_standby
         && m.standby_frame_matches
-        && (-3.5..=2.).contains(&px.acceleration)
-        && (-0.2..=0.2).contains(&px.curvature)
 }
 
 #[cfg(test)]
@@ -628,6 +697,8 @@ mod tests {
         use crate::inputs::Parallax;
         let px = Parallax {
             mode: 3,
+            section: 1,
+            connection: 7,
             acceleration: -0.6,
             curvature: 0.001,
             stop: false,
@@ -638,6 +709,10 @@ mod tests {
             input.car.drive = true;
             input.car.can_valid = true;
             input.car.parallax_requested = true;
+            input.car.parallax_section = 1;
+            input.car.parallax_connection = 7;
+            input.car.parallax_profile = 1;
+            input.model.grid8_profile = 1;
             input.model.source = Some(Source::Jetlink);
             input.model.standby_frame_matches = true;
             input.model.jetlink_validated = true;
@@ -689,6 +764,7 @@ mod tests {
         {
             let proposal = Parallax {
                 mode,
+                section: u8::from(mode == 3),
                 curvature: steering.unwrap_or(0.),
                 ..px
             };
@@ -698,6 +774,7 @@ mod tests {
             }
             let mut sample = ready_parallax_input();
             sample.car.carrot_cruise = mode != 3;
+            sample.car.parallax_section = u8::from(mode == 3);
             assert!(parallax_allowed(&sample, proposal));
             sample.model.lane_change = true;
             assert!(parallax_allowed(&sample, proposal));
@@ -713,10 +790,123 @@ mod tests {
             for veto in vetoes {
                 let mut sample = ready_parallax_input();
                 sample.car.carrot_cruise = mode != 3;
+                sample.car.parallax_section = u8::from(mode == 3);
                 veto(&mut sample);
                 assert!(!parallax_allowed(&sample, proposal));
             }
         }
+    }
+
+    #[test]
+    fn grid8_vetoes_old_sections_and_driver_intervention_for_both_readouts() {
+        use super::{noo_allowed, parallax_allowed, Source};
+        use crate::inputs::{Noo, Parallax};
+        let mut i = Inputs::default();
+        i.car.drive = true;
+        i.car.speed = 15.;
+        i.car.can_valid = true;
+        i.car.parallax_requested = true;
+        i.car.parallax_connection = 7;
+        i.car.parallax_profile = 2;
+        i.model.grid8_profile = 2;
+        i.model.source = Some(Source::Jetlink);
+        i.model.standby_frame_matches = true;
+        i.model.jetlink_validated = true;
+        i.model_checks = true;
+        i.selfdrive.active = true;
+        i.selfdrive.fresh = true;
+        i.parallax_fresh = true;
+        let noo = Noo {
+            connection: 7,
+            curvature: 0.01,
+            steering: Some(0.005),
+            timestamp_eof: 1,
+        };
+        assert!(noo_allowed(&i, noo));
+        i.car.parallax_profile = 1;
+        assert!(!noo_allowed(&i, noo));
+        i.car.parallax_profile = 2;
+        assert!(!noo_allowed(
+            &i,
+            Noo {
+                connection: 8,
+                ..noo
+            }
+        ));
+        for section in [1, 3, 4, 5] {
+            let px = Parallax {
+                mode: 3,
+                section,
+                connection: 7,
+                acceleration: -0.5,
+                curvature: 0.,
+                stop: false,
+                timestamp_eof: 1,
+            };
+            i.car.parallax_section = section;
+            assert!(parallax_allowed(&i, px));
+            assert_eq!(px.steering_curvature(false), (section < 4).then_some(0.));
+            for other in [0, 1, 2, 3, 4, 5, 6] {
+                if other != section {
+                    assert!(!parallax_allowed(
+                        &i,
+                        Parallax {
+                            section: other,
+                            ..px
+                        }
+                    ));
+                }
+            }
+            assert!(!parallax_allowed(
+                &i,
+                Parallax {
+                    connection: 8,
+                    ..px
+                }
+            ));
+            i.car.steering_pressed = true;
+            assert!(!parallax_allowed(&i, px));
+            assert!(!noo_allowed(&i, noo));
+            i.car.steering_pressed = false;
+            if section != 1 {
+                i.car.blinker = true;
+                assert!(!parallax_allowed(&i, px));
+                i.car.blinker = false;
+                i.longitudinal.signal_color = 1;
+                assert!(!parallax_allowed(&i, px));
+                i.longitudinal.signal_color = 0;
+            }
+            if px.decel_only() {
+                assert!(!parallax_allowed(&i, Parallax { stop: true, ..px }));
+                assert!(!parallax_allowed(
+                    &i,
+                    Parallax {
+                        curvature: 0.001,
+                        ..px
+                    }
+                ));
+                assert!(!parallax_allowed(
+                    &i,
+                    Parallax {
+                        acceleration: 0.,
+                        ..px
+                    }
+                ));
+                i.longitudinal.acceleration = -1.;
+                assert!(!parallax_allowed(&i, px));
+                i.longitudinal.acceleration = 0.;
+                for speed in [24.9 / 3.6, 82.1 / 3.6] {
+                    i.car.speed = speed;
+                    assert!(!parallax_allowed(&i, px));
+                }
+                i.car.speed = 15.;
+            }
+        }
+        i.car.cruise_cancelled = true;
+        assert!(!noo_allowed(&i, noo));
+        i.car.cruise_cancelled = false;
+        i.parallax_fresh = false;
+        assert!(!noo_allowed(&i, noo));
     }
 
     #[test]

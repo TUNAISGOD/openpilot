@@ -63,41 +63,50 @@ const SPRINGBOK_PREFERENCE: &str = "springbok-1-0:";
 
 pub const PARALLAX_ID: &str = "parallax-personal-v3104";
 pub const PARALLAX_NAME: &str = "Parallax Personal 3.10.4";
-pub const PARALLAX_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
+pub const PARALLAX_SHA: &str = crate::px407_wire::MODEL_SHA;
+pub const PARALLAX407_ID: &str = crate::px407_wire::Profile::Px407.id();
+pub const PARALLAX407_NAME: &str = "Parallax 4.0.7";
+pub const NOO_V8_ID: &str = crate::px407_wire::Profile::NooV8.id();
+pub const NOO_V8_NAME: &str = "Springbock NOO v8";
 
-/// The signed updater probes the engine before making it available. Do not
-/// upload a file, try LS2 provisioning or accept an older policy on this boot.
-pub(crate) fn parallax_pick(
+impl crate::px407_wire::Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Px407 => PARALLAX407_NAME,
+            Self::NooV8 => NOO_V8_NAME,
+        }
+    }
+}
+
+/// The two engines share a graph. A previous approval is only good for
+/// this boot's warmed policy, even if selected.json still has the same SHA.
+pub(crate) fn grid8_pick(
     cache: &Path,
     hello: &Value,
     parked: bool,
-    local: bool,
+    profile: crate::px407_wire::Profile,
 ) -> Result<AppPick, Error> {
     if !orin_peer(hello)
         || hello["protocol"] != 2
-        || hello[crate::parallax::CAPABILITY] != crate::parallax::SPEC_SHA
-        || hello["carrot_source_commit"] != crate::parallax::SOURCE
+        || hello["carrot_source_commit"] != profile.source()
         || hello["carrot_boot_update_v1"] == true
         || hello["engine_state"] == "failed"
-        // A recent unrelated error can remain in Jetson telemetry for 30 s.
-        // Only a negotiated, resident NX4 engine may rejoin through that hold.
-        || (health_error(hello) && !(local && hello["loaded"] == PARALLAX_SHA))
+        || (health_error(hello) && hello["loaded"] != PARALLAX_SHA)
         || !cached(hello, PARALLAX_SHA)
     {
-        return Err(Error::Contract(
-            "Parallax Personal 3.10.4 USB engine unavailable",
-        ));
+        return Err(Error::Contract("Grid8 USB engine unavailable"));
     }
     let spec = crate::parallax::spec()?;
     if !parked
         && (hello["loaded"] != PARALLAX_SHA
+            || crate::parallax::profile(cache).current_id != Some(profile.id())
             || !crate::selection::approved(cache)?.is_some_and(|old| old == spec))
     {
         return Err(Error::Contract("park before changing the Orin model"));
     }
     Ok(AppPick {
-        model: PARALLAX_ID.into(),
-        name: PARALLAX_NAME.into(),
+        model: profile.id().into(),
+        name: profile.name().into(),
         url: String::new(),
         at: 1.,
         spec,
@@ -219,20 +228,21 @@ pub fn waiting_for_ls2_host(link: &Value) -> bool {
         && link["orin_ls2_stage"] == "waiting"
 }
 
-pub fn parallax_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
+pub fn grid8_blocked_reason(link: &Value, parked: bool, id: &str) -> Option<&'static str> {
     if !parked {
         return Some("orin_park_required");
     }
     if link["state"] != "ready" || !ready_usb(link) || link["orin_hello_error"] == true {
         return Some("parallax_host_required");
     }
-    if link["orin_nx4_protected"] == true && link["orin_nx4_local"] != true {
+    if link["orin_nx4_local"] != true {
         return Some("nx4_link_required");
     }
-    if link["orin_parallax_cache_full"] == true {
-        return Some("orin_cache_full");
-    }
-    (link["orin_parallax_ready"] != true).then_some("parallax_host_required")
+    let available = crate::px407_wire::Profile::from_id(id).is_some()
+        && link["orin_grid8_ready"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|v| v == id));
+    (!available).then_some("parallax_host_required")
 }
 
 pub fn springbok_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
@@ -501,8 +511,8 @@ fn read_preference(cache: &Path) -> std::io::Result<String> {
 }
 
 pub fn read(cache: &Path) -> std::io::Result<String> {
-    if crate::parallax::profile(cache).current {
-        return Ok(PARALLAX_ID.into());
+    if let Some(id) = crate::parallax::profile(cache).current_id {
+        return Ok(id.into());
     }
     base_choice(cache)
 }

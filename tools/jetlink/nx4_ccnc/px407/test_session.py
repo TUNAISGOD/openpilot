@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 SERVER = 'third_party/jetlink/jetlink/server'
 GRAPH = 'openpilot/selfdrive/modeld/jetlink/jetson_model.json'
-def exercise(root, cache_root):
+def exercise(root, cache_root, selector=False):
   import numpy as np
   os.environ.update(CCNC_AUX_MODEL_DIR=str(cache_root / "cache"), CCNC_AUX_GPU='0')
   sys.path.insert(0, str(root / 'tools/jetlink'))
@@ -29,6 +29,9 @@ def exercise(root, cache_root):
   from jetlink.transport.base import LinkError, Message
   from jetlink.transport.tcp import TcpTransport
   from jetlink.transport.usbbulk import UsbBulkTransport
+  sys.path.insert(0, str(HERE.parent / 'px_link'))
+  import nx4_px_link as link
+  import prepare_engine
 
   assert server.ROOT == root and Path(aux.__file__).parent == root / SERVER
   assert aux.usable(), 'Requires NumPy and ONNX Runtime'
@@ -61,7 +64,7 @@ def exercise(root, cache_root):
     return data
 
   def hello(*, jetson=True, contract=px.SPEC_SHA):
-    client = {'name': 'jetlinkd-rs', px.CAPABILITY: contract, output_projection.CAPABILITY: output_projection.descriptor(),
+    client = {'name': 'jetlinkd-rs', 'nonce': '00ffff00', px.CAPABILITY: contract, output_projection.CAPABILITY: output_projection.descriptor(),
               deferred_map.CAPABILITY: deferred_map.descriptor()}
     is_file = Path.is_file
     with patch.object(Path, 'is_file', lambda p: jetson if str(p) == '/etc/nv_tegra_release' else is_file(p)):
@@ -99,11 +102,24 @@ def exercise(root, cache_root):
     session.close()
   print('Direct USB requires a runtime HELLO, Jetson, protocol 2 and auxiliary dependencies')
 
-  session = connect(UsbBulkTransport(None))
+  usb = UsbBulkTransport(None)
+  usb.peer = 'usb'
+  cls = server.CarrotSession
+  mode = link.NOO if px.V8 else link.PX
+  if selector:
+    cls = link.session_type(cls, P, UsbBulkTransport, mode, LinkError)
+  session = connect(usb, cls)
   release = threading.Event()
   try:
     assert isinstance(session.t, server.ReadAheadTransport)
-    info = hello()
+    with patch.object(link, 'validate'):
+      info = hello()
+      if selector:
+        assert info[link.CAP] == mode and set(info[link.READY]) == set(link.WIRE)
+        host.request.return_value = {'state': 'ready', 'sha256': link.MODEL}
+        send(P.Msg.ENGINE_REQ, 2, json.dumps({'sha256': link.MODEL, 'nbytes': link.SIZE, 'frame_skip': 4}).encode())
+        assert json.loads(receive(P.Msg.ENGINE_RESP, 2))['state'] == 'ready'
+        info = hello()
     assert info[px.CAPABILITY] == px.SPEC_SHA and info['carrot_aux_v1'] and info['carrot_host'] == 'jetson'
     assert info['carrot_source_commit'] == ('70aafcf42002c02c6d75364876b08ebaa63cc92a' if px.V8 else '4118bbfde0cc1e13729d9d25672e9e75acd39d21')
     for extension in (output_projection, deferred_map, request_chunks):
@@ -176,6 +192,15 @@ def exercise(root, cache_root):
     head, data = aux.decode(receive(aux.RESPONSE, 4))
     assert head['id'] == 70 and head['ok'] and head['outputs_dtype'] == 'f16'
     assert len(data) == 170 and np.all(np.frombuffer(data, '<f2') == 1.) and session.last_seq == 6
+    if selector and not px.V8:
+      assert session._lane_ok and not session._observed
+      row = np.zeros(px.REPLY, np.float32)
+      row[px.PREFIX] = 2
+      parts = (P.pack_infer_resp(18, P.Status.OK, 0, 0, 0), row)
+      with patch('builtins.print') as marker:
+        session._send(P.Msg.INFER_RESP, 6, parts)
+        receive(P.Msg.INFER_RESP, 6)
+        marker.assert_called_once_with('NX4_GRID8_PX407_CCNC_OK', flush=True)
     print('Lane and Parallax replies precede a blocked detector response and keep their own sequences')
 
     send(aux.LOAD, 7, load)
@@ -185,13 +210,35 @@ def exercise(root, cache_root):
     send(aux.CHUNK, 8, chunk)
     send(aux.CHUNK, 8, chunk)
     assert replies.empty() and part.exists()
-    assert px.CAPABILITY not in hello(contract='wrong')
+    with patch.object(link, 'validate'):
+      assert px.CAPABILITY not in hello(contract='wrong')
+    if selector:
+      assert not session._observed
     assert worker.closed and not part.exists() and session.last_seq == 1
     worker.send(aux.RESPONSE, 4, (b'late',))
     session.request = Request(spec.sha256, spec.nbytes, spec.frame_skip)
     send(P.Msg.INFER_REQ, 2, frame)
     assert P.unpack_infer_resp(receive(P.Msg.INFER_RESP, 2))[1] == P.Status.BAD_SHAPE
     engine.run.assert_called_once()
+    if selector:
+      # Exercise the device probe with both real CPU policies and the fake GPU.
+      if px.V8:
+        backend.curb = NS(run=lambda *args: [np.zeros((1, 33), np.float32)])
+      host._warm.return_value = host.loaded
+      prepare_engine.probe(host, spec, Path('synthetic.plan'))
+      assert engine.run.call_count == 37
+      with patch.object(link, 'validate'):
+        response = hello()
+        assert response[link.CAP] == mode and px.CAPABILITY in response
+        target = link.PX if px.V8 else link.NOO
+        try:
+          send(P.Msg.HELLO_REQ, 2, json.dumps({'client': {'name': 'jetlinkd-rs', 'nonce': '00ffff00'},
+                                              link.SELECT: target, link.PARKED: True}).encode())
+        except LinkError as error:
+          assert 'fresh USB' in str(error)
+        else:
+          raise AssertionError('post-inference handover reused a USB session')
+      print('Grid8 selector HELLO, engine request, CPU lane and 36 simulated driving frames checked:', mode)
     current = session._ccnc
     host.session = session
   finally:
@@ -209,6 +256,7 @@ if __name__ == '__main__':
     raise RuntimeError('Run with python -I and without -O')
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('bundle', type=Path)
+  parser.add_argument('--selector', action='store_true')
   args = parser.parse_args()
   with tempfile.TemporaryDirectory() as cache:
-    exercise(args.bundle.resolve(strict=True), Path(cache))
+    exercise(args.bundle.resolve(strict=True), Path(cache), args.selector)

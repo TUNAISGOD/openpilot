@@ -1,9 +1,13 @@
-use crate::{publication::Messages, Error};
-use openpilot_cereal::log_capnp::{event, jetlink_frame_status};
+use crate::{noo_v8::Corrections, parallax::Request, publication::Messages, Error};
+use openpilot_cereal::log_capnp::{
+    event, jetlink_frame_status, jetlink_frame_status::Grid8Profile, model_data_v2,
+};
 use openpilot_jetlink::{
+    px407_wire::{Profile, Scene, LEAD_SECONDS},
     runtime::{Status, LINK_WARNING_SECS},
     transition::{Phase, Source},
 };
+use openpilot_messaging::parallax::{timely, NooValidity, Session};
 use openpilot_params::Params;
 pub fn raw_predictions(
     requested: bool,
@@ -61,13 +65,130 @@ fn fill(
     builder.set_delay_mono_time(status.delay_mono_time);
     builder.set_standby_guard(standby_guard);
 }
+/// Never convert a missing Grid8 response into a legacy session. Both
+/// releases have the same graph SHA and can return the same stock tensors.
+pub fn policy_session(
+    sha: &str,
+    selected: Option<Profile>,
+    receipt: Option<(Profile, u64)>,
+) -> Option<Session> {
+    if sha != openpilot_jetlink::jetson_pick::PARALLAX_SHA {
+        return None;
+    }
+    match (selected, receipt) {
+        (Some(expected), Some((profile, connection))) if profile == expected && connection != 0 => {
+            let profile = match profile {
+                Profile::Px407 => Grid8Profile::Parallax407,
+                Profile::NooV8 => Grid8Profile::SpringbockNooV8,
+            };
+            Some(Session {
+                profile,
+                connection,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub struct Policy<'a> {
+    pub session: Session,
+    pub request: Request,
+    pub scene: Option<&'a Scene>,
+    pub noo: Corrections,
+    pub validity: Option<NooValidity>,
+}
+
+impl Policy<'_> {
+    fn publish(&self, mut model: model_data_v2::Builder<'_>, status: &Status) -> Result<(), Error> {
+        let Session {
+            profile,
+            connection,
+        } = self.session;
+        if connection == 0 || profile == Grid8Profile::None || !timely(status.execution_ms) {
+            return Ok(());
+        }
+        let mut link = model.reborrow().get_jetlink()?;
+        link.set_grid8_profile(profile);
+        link.set_grid8_connection(connection);
+        let mut action = model.reborrow().get_action()?;
+        action.set_parallax_session(true);
+        let is_noo = profile == Grid8Profile::SpringbockNooV8;
+        let in_range = |x: &f32| (-0.2..=0.2).contains(x);
+        if let Some(validity) = self.validity.filter(|_| is_noo) {
+            action.set_noo_map_used(true);
+            action.set_noo_guidance_key(validity.key);
+            action.set_noo_expires_mono_time(validity.expires_ns);
+            if let Some(base) = self
+                .noo
+                .base
+                .filter(in_range)
+                .filter(|_| validity.key != 0 && validity.expires_ns != 0)
+            {
+                action.set_noo_curvature(base);
+                action.set_noo_active(true);
+            }
+        }
+        let req = self.request;
+        let Some(px) = status.parallax.filter(|px| {
+            req.connection == connection
+                && req.wire_mode() == Some(px.mode)
+                && (px.mode != 1 || px.curvature == 0.)
+                && (-3.5..=2.).contains(&px.acceleration)
+                && in_range(&px.curvature)
+        }) else {
+            return Ok(());
+        };
+        if px.mode == 2 && action.reborrow_as_reader().get_noo_active() {
+            if let Some(steering) = self.noo.steering.filter(in_range) {
+                action.set_noo_steering_active(true);
+                action.set_noo_steering_curvature(steering);
+            }
+        }
+        action.set_parallax_mode(req.mode);
+        action.set_parallax_section(req.section);
+        action.set_parallax_acceleration(px.acceleration);
+        action.set_parallax_curvature(px.curvature);
+        action.set_parallax_should_stop(px.should_stop && !matches!(req.section, 4 | 5));
+        model.set_parallax_head("V4.0.7");
+        if let Some(scene) = self.scene {
+            publish_scene(model.init_parallax_scene(), scene)?;
+        }
+        Ok(())
+    }
+}
+
+/// The auxiliary head is for display only. Never overwrite planner inputs.
+fn publish_scene(
+    mut out: model_data_v2::parallax_scene::Builder<'_>,
+    scene: &Scene,
+) -> capnp::Result<()> {
+    out.set_x(&scene.x[..])?;
+    out.set_lane_lines_y(scene.lane_y.as_flattened())?;
+    out.set_lane_line_stds(scene.lane_std.as_flattened())?;
+    out.set_lane_line_probs(&scene.lane_prob[..])?;
+    out.set_road_edges_y(scene.edge_y.as_flattened())?;
+    out.set_road_edge_stds(scene.edge_std.as_flattened())?;
+    let mut leads = out.init_leads(3);
+    let times = LEAD_SECONDS.map(f32::from);
+    for (i, samples) in scene.lead.iter().enumerate() {
+        let mut lead = leads.reborrow().get(i as u32);
+        lead.set_prob(scene.lead_prob[i]);
+        lead.set_t(&times[..])?;
+        lead.set_x(&samples.map(|s| s[0])[..])?;
+        lead.set_y(&samples.map(|s| s[1])[..])?;
+        lead.set_v(&samples.map(|s| s[2])[..])?;
+        lead.set_a(&samples.map(|s| s[3])[..])?;
+    }
+    Ok(())
+}
+
 pub fn publication(
     messages: &mut Messages,
     status: &Status,
     fresh: bool,
     native_standby: Option<u32>,
     standby_guard: bool,
-    parallax_requested: Option<u8>,
+    policy: Option<Policy<'_>>,
 ) -> Result<(), Error> {
     let mut handoff = None;
     if let Some(frame) = native_standby
@@ -110,24 +231,8 @@ pub fn publication(
                     && status.decision.source == Source::Jetlink
                     && status.decision.phase == Phase::Active
                 {
-                    if let Some(requested) =
-                        parallax_requested.filter(|_| !status.decision.loss_latched)
-                    {
-                        let mut action = model.get_action()?;
-                        action.set_parallax_session(true);
-                        if let Some(px) = status.parallax.filter(|px| {
-                            (1..=3).contains(&requested)
-                                && px.mode == requested
-                                && (px.mode != 1 || px.curvature == 0.)
-                                && (0. ..50.).contains(&status.execution_ms)
-                                && (-3.5..=2.).contains(&px.acceleration)
-                                && (-0.2..=0.2).contains(&px.curvature)
-                        }) {
-                            action.set_parallax_mode(px.mode);
-                            action.set_parallax_acceleration(px.acceleration);
-                            action.set_parallax_curvature(px.curvature);
-                            action.set_parallax_should_stop(px.should_stop);
-                        }
+                    if let Some(px) = policy.as_ref().filter(|_| !status.decision.loss_latched) {
+                        px.publish(model, status)?;
                     } else if let Some(logits) = status
                         .lane_audit
                         .filter(|a| a.iter().all(|x| x.is_finite()))
@@ -149,11 +254,31 @@ pub fn publication(
     Ok(())
 }
 
+/// Include publication and serialization work in the Grid8 deadline. A late
+/// readout must neither be applied nor seed the following frame's history.
+pub fn reject_grid8(
+    messages: &mut Messages,
+    readout: &mut crate::noo_v8::Readout,
+    status: &Status,
+) -> Result<(), Error> {
+    *readout = Default::default();
+    let root = messages.model.get_root::<event::Builder>()?;
+    let event::ModelV2(value) = root.which()? else {
+        return Err(Error::Contract("Grid8 model publication"));
+    };
+    let mut model = value?;
+    model.set_parallax_head("");
+    model.reborrow().init_parallax_scene();
+    model.init_action();
+    publication(messages, status, false, None, false, None)
+}
+
 /// Keep display freshness independent of Params' change-only restart flags.
 pub struct ModelStatusWriter {
     path: std::path::PathBuf,
     next: f64,
     previous: Option<(bool, String, Option<&'static str>)>,
+    profile: Option<Profile>,
 }
 impl ModelStatusWriter {
     pub fn new(path: &std::path::Path) -> Self {
@@ -161,10 +286,17 @@ impl ModelStatusWriter {
             path: path.to_owned(),
             next: 0.0,
             previous: None,
+            profile: None,
         }
     }
     pub fn update(&mut self, status: &Status, detail: &str, now: f64) -> Result<(), Error> {
-        self.update_selected(status, detail, now, openpilot_jetlink::contract::SHA256)
+        self.update_selected(
+            status,
+            detail,
+            now,
+            openpilot_jetlink::contract::SHA256,
+            None,
+        )
     }
     pub fn update_selected(
         &mut self,
@@ -172,6 +304,7 @@ impl ModelStatusWriter {
         detail: &str,
         now: f64,
         sha256: &str,
+        profile: Option<Profile>,
     ) -> Result<(), Error> {
         let active = status.decision.source == Source::Jetlink;
         let error = if active {
@@ -183,7 +316,7 @@ impl ModelStatusWriter {
             .link_warning
             .filter(|warning| (0.0..LINK_WARNING_SECS).contains(&(now - warning.observed_at)));
         let current = (active, error, warning.map(|warning| warning.kind));
-        if self.previous.as_ref() == Some(&current) && now < self.next {
+        if self.previous.as_ref() == Some(&current) && self.profile == profile && now < self.next {
             return Ok(());
         }
         openpilot_jetlink::status::write(
@@ -191,11 +324,12 @@ impl ModelStatusWriter {
             &serde_json::json!({
                 "active":active,"updated":now,"error":current.1,"generation":status.generation,
             "ready":matches!(status.decision.phase,Phase::Ready|Phase::Active),"sha256":sha256,
-            "model":openpilot_jetlink::status::model_name(sha256),
+            "model":openpilot_jetlink::status::model_name(sha256), "grid8_profile":profile.map(|p| p.id()),
                 "frame_id":status.frame,"validated":status.validated,"link_warning":warning,
             }),
         )?;
         self.previous = Some(current);
+        self.profile = profile;
         // Coalesce repeated warnings on the usual heartbeat, but refresh by the
         // displayed event's expiry so a newer event of the same kind isn't hidden.
         self.next = now + 1.0;
@@ -341,7 +475,7 @@ mod tests {
     #[test]
     fn parallax_proposals_require_the_same_requested_and_validated_frame() {
         let action = openpilot_jetlink::parallax::Action {
-            mode: 3,
+            mode: 2,
             acceleration: -1.5,
             curvature: 0.002,
             should_stop: true,
@@ -363,7 +497,7 @@ mod tests {
             lane_audit: None,
             parallax: Some(action),
         };
-        let read = |s: &Status, requested, fresh| {
+        let read = |s: &Status, requested: Option<u8>, fresh| {
             let mut m = messages(42);
             let event::ModelV2(model) = m
                 .model
@@ -375,7 +509,21 @@ mod tests {
                 panic!()
             };
             model.unwrap().init_action().set_desired_acceleration(-2.);
-            publication(&mut m, s, fresh, None, false, requested).unwrap();
+            let policy = requested.map(|mode| Policy {
+                session: Session {
+                    profile: Grid8Profile::Parallax407,
+                    connection: 7,
+                },
+                request: Request {
+                    mode,
+                    section: u8::from(mode == 3),
+                    connection: 7,
+                },
+                scene: None,
+                noo: Corrections::default(),
+                validity: None,
+            });
+            publication(&mut m, s, fresh, None, false, policy).unwrap();
             let event::ModelV2(model) = m
                 .model
                 .get_root_as_reader::<event::Reader>()
@@ -406,10 +554,15 @@ mod tests {
                 manual.parallax.as_mut().unwrap().curvature = 0.;
             }
             assert_eq!(read(&manual, Some(mode), true), (true, mode));
-            assert_eq!(read(&manual, Some(3), true), (true, 0));
+            assert_eq!(
+                read(&manual, Some(3), true),
+                (true, if mode == 2 { 3 } else { 0 })
+            );
             assert_eq!(read(&manual, None, true), (false, 0));
-            manual.execution_ms = 50.;
-            assert_eq!(read(&manual, Some(mode), true), (true, 0));
+            for ms in [0., -1., f64::NAN, 50., f64::INFINITY] {
+                manual.execution_ms = ms;
+                assert_eq!(read(&manual, Some(mode), true), (false, 0));
+            }
         }
         for i in 0..10 {
             let mut bad = status.clone();
@@ -421,11 +574,174 @@ mod tests {
                 4 => bad.decision.loss_latched = true,
                 5 => bad.execution_ms = 50.,
                 6 => bad.parallax = None,
-                7 => bad.parallax.as_mut().unwrap().mode = 2,
+                7 => bad.parallax.as_mut().unwrap().mode = 1,
                 8 => bad.parallax.as_mut().unwrap().acceleration = f32::NAN,
                 _ => bad.parallax.as_mut().unwrap().curvature = 0.21,
             }
             assert_eq!(read(&bad, Some(3), true).1, 0);
+        }
+    }
+
+    #[test]
+    fn only_the_negotiated_profile_can_publish_an_action_or_display_scene() {
+        use openpilot_jetlink::jetson_pick::{LS2_SHA, PARALLAX_SHA};
+        let receipt = Some((Profile::NooV8, 8));
+        for (sha, profile, reply) in [
+            (LS2_SHA, Some(Profile::NooV8), receipt),
+            (PARALLAX_SHA, None, None),
+            (PARALLAX_SHA, None, receipt),
+            (PARALLAX_SHA, Some(Profile::NooV8), None),
+            (PARALLAX_SHA, Some(Profile::Px407), receipt),
+            (
+                PARALLAX_SHA,
+                Some(Profile::NooV8),
+                Some((Profile::NooV8, 0)),
+            ),
+        ] {
+            assert_eq!(policy_session(sha, profile, reply), None);
+        }
+        let session = policy_session(PARALLAX_SHA, Some(Profile::NooV8), receipt).unwrap();
+        let scene = Scene {
+            x: [0., 5., 15., 30., 50.],
+            lane_y: [[1.; 5]; 4],
+            lane_std: [[0.1; 5]; 4],
+            lane_prob: [0.9; 4],
+            edge_y: [[2.; 5]; 2],
+            edge_std: [[0.2; 5]; 2],
+            lead_prob: [0.8; 3],
+            lead: [[[1., 2., 3., 4.]; 6]; 3],
+        };
+        for (section, connection, wire, valid) in [
+            (1, 8, 2, true),
+            (3, 8, 2, true),
+            (4, 8, 1, true),
+            (5, 8, 1, true),
+            (4, 8, 2, false),
+            (3, 8, 1, false),
+            (1, 7, 2, false),
+            (6, 8, 2, false),
+        ] {
+            let status = Status {
+                decision: Decision {
+                    source: Source::Jetlink,
+                    phase: Phase::Active,
+                    loss_latched: false,
+                    reset_required: false,
+                },
+                generation: "live".into(),
+                handoff_mono_time: 0,
+                delay_mono_time: 0,
+                frame: 42,
+                execution_ms: 31.,
+                validated: true,
+                link_warning: None,
+                lane_audit: None,
+                parallax: Some(openpilot_jetlink::parallax::Action {
+                    mode: wire,
+                    acceleration: -1.,
+                    curvature: if wire == 1 { 0. } else { 0.005 },
+                    should_stop: true,
+                }),
+            };
+            let mut m = messages(42);
+            let policy = Policy {
+                session,
+                request: Request {
+                    mode: 3,
+                    section,
+                    connection,
+                },
+                scene: Some(&scene),
+                noo: Corrections {
+                    base: Some(0.002),
+                    steering: Some(0.004),
+                },
+                validity: Some(NooValidity {
+                    key: 8,
+                    expires_ns: 1_500_000_000,
+                }),
+            };
+            publication(&mut m, &status, true, None, false, Some(policy)).unwrap();
+            let event::ModelV2(Ok(model)) = m
+                .model
+                .get_root_as_reader::<event::Reader>()
+                .unwrap()
+                .which()
+                .unwrap()
+            else {
+                panic!()
+            };
+            let action = model.get_action().unwrap();
+            assert_eq!(Session::read(model), Some(session));
+            assert!(action.get_noo_active());
+            assert!(action.get_noo_map_used());
+            assert_eq!(action.get_noo_curvature(), 0.002);
+            assert_eq!(action.get_noo_guidance_key(), 8);
+            assert_eq!(action.get_noo_expires_mono_time(), 1_500_000_000);
+            assert_eq!(action.get_noo_steering_active(), valid && wire == 2);
+            assert_eq!(
+                action.get_noo_steering_curvature(),
+                if valid && wire == 2 { 0.004 } else { 0. }
+            );
+            assert_eq!(action.get_desired_curvature(), 0.);
+            assert_eq!(action.get_parallax_mode(), if valid { 3 } else { 0 });
+            assert_eq!(
+                action.get_parallax_section(),
+                if valid { section } else { 0 }
+            );
+            assert_eq!(action.get_parallax_should_stop(), valid && wire == 2);
+            assert_eq!(
+                action.get_parallax_curvature(),
+                if valid && wire == 2 { 0.005 } else { 0. }
+            );
+            assert!(!model.has_lane_lines());
+            assert_eq!(model.has_parallax_scene(), valid);
+            if valid {
+                assert_eq!(model.get_parallax_head().unwrap().as_bytes(), b"V4.0.7");
+                let display = model.get_parallax_scene().unwrap();
+                assert_eq!(display.get_lane_lines_y().unwrap().len(), 20);
+                let lead = display.get_leads().unwrap().get(2);
+                assert_eq!(lead.get_t().unwrap().get(5), 10.);
+                assert_eq!(lead.get_v().unwrap().get(5), 3.);
+            }
+            let mut readout = crate::noo_v8::Readout::default();
+            let mut cmd = [0.; 47];
+            cmd[10] = 1.;
+            let sample = |frame, command| crate::noo_v8::Frame {
+                connection: 8,
+                frame,
+                eof: 1_000_000_000 + u64::from(frame) * 50_000_000,
+                speed: 10.,
+                curvature: 0.02,
+                route: 1,
+                command,
+                row: &[0.; 2066],
+                steering: Some(0.015),
+            };
+            assert!(readout.update(Some(sample(42, &cmd))).base.is_some());
+            reject_grid8(&mut m, &mut readout, &status).unwrap();
+            for message in [&m.model, &m.driving, &m.pose] {
+                assert!(!message
+                    .get_root_as_reader::<event::Reader>()
+                    .unwrap()
+                    .get_valid());
+            }
+            let event::ModelV2(Ok(rejected)) = m
+                .model
+                .get_root_as_reader::<event::Reader>()
+                .unwrap()
+                .which()
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(Session::read(rejected).is_none());
+            assert!(!rejected.get_action().unwrap().get_noo_active());
+            assert_eq!(rejected.get_action().unwrap().get_parallax_mode(), 0);
+            assert_eq!(
+                readout.update(Some(sample(43, &[0.; 47]))),
+                Corrections::default()
+            );
         }
     }
 

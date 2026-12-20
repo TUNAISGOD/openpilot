@@ -6,8 +6,40 @@ use openpilot_cereal::{
     log_capnp::live_calibration_data,
 };
 use openpilot_jetlink::parallax::Motion;
-use openpilot_messaging::state::State;
+use openpilot_messaging::{parallax::grid8_wire_mode, state::State};
 use openpilot_modeld::camera::FrameMeta;
+
+/// Keep the local selection until publication. Different auto sections
+/// have the same wire mode and cannot be distinguished by the reply alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub mode: u8,
+    pub section: u8,
+    pub connection: u64,
+}
+
+impl Request {
+    pub fn new(mode: u8, car: car_state::Reader<'_>) -> Self {
+        let connection = car.get_parallax_connection();
+        let section = if mode == 3 && connection != 0 {
+            car.get_parallax_auto_state()
+        } else {
+            0
+        };
+        Self {
+            mode,
+            section,
+            connection,
+        }
+    }
+
+    pub fn wire_mode(self) -> Option<u8> {
+        if self.connection == 0 {
+            return None;
+        }
+        grid8_wire_mode(self.mode, self.section)
+    }
+}
 
 pub fn motion(
     sm: &State,
@@ -62,8 +94,12 @@ fn sample(
         return None;
     }
     let selected = match mode {
+        0 => false, // Independent NOO motion, never a PX request.
         1 | 2 => cs.get_carrot_cruise() == 1 && cs.get_parallax_auto_state() == 0,
-        3 => cs.get_parallax_auto_state() == 1,
+        3 => {
+            cs.get_carrot_cruise() == 0
+                && grid8_wire_mode(mode, cs.get_parallax_auto_state()).is_some()
+        }
         _ => return None,
     };
     let requested = selected
@@ -76,7 +112,14 @@ fn sample(
         && !cs.get_brake_hold_active()
         && !cs.get_parking_brake()
         && !cs.get_cruise_cancel_state()
-        && cs.get_activate_cruise() >= 0;
+        && cs.get_activate_cruise() >= 0
+        && cs.get_button_events().is_ok_and(|buttons| {
+            buttons.iter().all(|button| {
+                button
+                    .get_type()
+                    .is_ok_and(|t| t != car_state::button_event::Type::Cancel)
+            })
+        });
     Some(Motion {
         mode: if requested { mode } else { 0 },
         speed,
@@ -92,6 +135,52 @@ fn sample(
 mod tests {
     use super::*;
     use capnp::message::Builder;
+
+    #[test]
+    fn grid8_sends_the_actual_wire_mode_and_keeps_the_requesting_section() {
+        let mut car = Builder::new_default();
+        let mut control = Builder::new_default();
+        let mut cs = car.init_root::<car_state::Builder>();
+        let mut cc = control.init_root::<car_control::Builder>();
+        cs.set_gear_shifter(car_state::GearShifter::Drive);
+        cs.set_can_valid(true);
+        cs.set_parallax_connection(77);
+        cc.set_enabled(true);
+        cc.set_long_active(true);
+        for (section, wire) in [
+            (0, 0),
+            (1, 2),
+            (2, 0),
+            (3, 2),
+            (4, 1),
+            (5, 1),
+            (6, 0),
+            (7, 0),
+        ] {
+            cs.set_parallax_auto_state(section);
+            let car = cs.reborrow_as_reader();
+            let motion = sample(car, cc.reborrow_as_reader(), FrameMeta::default(), 3).unwrap();
+            let request = Request::new(motion.mode, car);
+            assert_eq!(request.wire_mode().unwrap_or(0), wire);
+            if wire != 0 {
+                assert_eq!(
+                    (request.mode, request.section, request.connection),
+                    (3, section, 77)
+                );
+            }
+        }
+        cs.set_parallax_auto_state(1);
+        cs.reborrow()
+            .init_button_events(1)
+            .get(0)
+            .set_type(car_state::button_event::Type::Cancel);
+        assert_eq!(
+            sample(cs.into_reader(), cc.into_reader(), FrameMeta::default(), 3)
+                .unwrap()
+                .mode,
+            0
+        );
+    }
 
     #[test]
     fn history_is_separate_from_active_requests_and_invalid_samples() {
@@ -176,7 +265,7 @@ mod tests {
             assert_eq!(query(&cs, &cc, mode), Some(0));
             cc.set_long_active(true);
         }
-        assert_eq!(query(&cs, &cc, 0), None);
+        assert_eq!(query(&cs, &cc, 0), Some(0));
         assert_eq!(query(&cs, &cc, 4), None);
     }
 }

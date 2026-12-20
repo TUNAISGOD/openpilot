@@ -79,7 +79,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         let coordinates = owner.route.send_routes(route, true)?;
         publisher.send(
             "navRoute",
-            &crate::wire::route(&coordinates, clock::timestamp()?)?,
+            &crate::wire::owned_route(&coordinates, clock::timestamp()?, 0)?,
         )?;
     }
     if let Some(payload) = inputs.v2.take() {
@@ -125,7 +125,11 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     if let Some(coordinates) = owner.route.update_borrowed(route_update, navd_updated)? {
         publisher.send(
             "navRoute",
-            &crate::wire::route(&coordinates, clock::timestamp()?)?,
+            &crate::wire::owned_route(
+                &coordinates,
+                clock::timestamp()?,
+                crate::wire::route_owner(&owner.serv),
+            )?,
         )?;
     }
     let factor = f64::from_bits(CURVE_FACTOR_BITS.load(Ordering::Relaxed));

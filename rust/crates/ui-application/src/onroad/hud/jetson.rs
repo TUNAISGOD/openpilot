@@ -133,9 +133,49 @@ fn metric(value: Option<f64>, limit: f64, prefix: &str, suffix: &str) -> (String
     }
 }
 
+const GRID8_PX_LABEL: &str = "PX 4.0.7";
+const GRID8_NOO_LABEL: &str = "SB NOO v8";
+
+// The weights are shared. Only identify the policy after the live USB handshake.
+fn live_policy(context: &Context, now: f64) -> Option<&'static str> {
+    use openpilot_cereal::log_capnp::jetlink_frame_status::Grid8Profile;
+    let sm = context.messages.borrow();
+    if !sm.state.topic("modelV2").ok()?.fresh(now, 0.15) {
+        return None;
+    }
+    match openpilot_messaging::parallax::Session::read(messages::model(&sm.state).ok()?)?.profile {
+        Grid8Profile::Parallax407 => Some(jetson_pick::PARALLAX407_ID),
+        Grid8Profile::SpringbockNooV8 => Some(jetson_pick::NOO_V8_ID),
+        Grid8Profile::None => None,
+    }
+}
+
+fn grid8_label(link: &Value, model: &Value, policy: Option<&str>) -> Option<&'static str> {
+    if model["active"] != true
+        || model["validated"] != true
+        || model["grid8_profile"] != policy?
+        || model["grid8_profile"] != link["grid8_profile"]
+        || model["sha256"] != jetson_pick::PARALLAX_SHA
+    {
+        return None;
+    }
+    if link["transport"] != "usb"
+        || link["peer"]["carrot_host"] != "jetson"
+        || link["orin_nx4_mode"] != link["grid8_profile"]
+        || link["orin_hello_error"] == true
+    {
+        return None;
+    }
+    match link["grid8_profile"].as_str()? {
+        jetson_pick::PARALLAX407_ID => Some(GRID8_PX_LABEL),
+        jetson_pick::NOO_V8_ID => Some(GRID8_NOO_LABEL),
+        _ => None,
+    }
+}
+
 fn connected_label(sha: &str, big: bool) -> String {
     match sha {
-        jetson_pick::PARALLAX_SHA => "jetSON Parallax".into(),
+        jetson_pick::PARALLAX_SHA => "jetSON".into(),
         jetson_pick::LS2_SHA => MICI_LS2_LABEL.into(),
         jetson_pick::SPRINGBOK_SHA => MICI_SPRINGBOK_LABEL.into(),
         jetson_pick::T6W5_SHA if !big => MICI_T6W5_LABEL.into(),
@@ -186,7 +226,18 @@ impl JetsonHud {
         else {
             return;
         };
-        badge.text = connected_label(sha, context.big);
+        badge.text = if sha == jetson_pick::PARALLAX_SHA {
+            let Some(label) = grid8_label(link, &model, live_policy(context, now))
+                .filter(|_| measurement(context, &model, sha).is_some())
+            else {
+                badge.text = "jetSON READY".into();
+                badge.style = "ready".into();
+                return;
+            };
+            label.into()
+        } else {
+            connected_label(sha, context.big)
+        };
         badge.style = "active".into();
         let mut elapsed = None;
         if let Some((generation, frame, ms)) = measurement(context, &model, sha) {
@@ -434,6 +485,29 @@ mod tests {
     }
 
     #[test]
+    fn grid8_requires_verified_profile_instead_of_shared_weights() {
+        let mut link = json!({"transport":"usb","peer":{"carrot_host":"jetson"},"orin_nx4_mode":"parallax407"});
+        let mut model = json!({"active":true,"validated":true,"grid8_profile":"parallax407","sha256":jetson_pick::PARALLAX_SHA});
+        let px = Some(jetson_pick::PARALLAX407_ID);
+        let noo = Some(jetson_pick::NOO_V8_ID);
+        assert_eq!(grid8_label(&link, &model, px), None);
+        link["grid8_profile"] = "parallax407".into();
+        assert_eq!(grid8_label(&link, &model, px), Some("PX 4.0.7"));
+        assert_eq!(grid8_label(&link, &model, None), None);
+        assert_eq!(grid8_label(&link, &model, noo), None);
+        link["grid8_profile"] = "springbock_noo_v8".into();
+        assert_eq!(grid8_label(&link, &model, px), None);
+        link["orin_nx4_mode"] = "springbock_noo_v8".into();
+        model["grid8_profile"] = "springbock_noo_v8".into();
+        assert_eq!(grid8_label(&link, &model, noo), Some("SB NOO v8"));
+        model["active"] = false.into();
+        assert_eq!(grid8_label(&link, &model, noo), None);
+        model["active"] = true.into();
+        link["orin_hello_error"] = true.into();
+        assert_eq!(grid8_label(&link, &model, noo), None);
+    }
+
+    #[test]
     fn orin_models_keep_their_short_names_in_both_mici_layouts() {
         assert_eq!(connected_label(jetson_pick::T6W5_SHA, false), "JetSON T6w5");
         assert_eq!(
@@ -442,10 +516,7 @@ mod tests {
         );
         for big in [false, true] {
             assert_eq!(connected_label(jetson_pick::LS2_SHA, big), "LS2N A0");
-            assert_eq!(
-                connected_label(jetson_pick::PARALLAX_SHA, big),
-                "jetSON Parallax"
-            );
+            assert_eq!(connected_label(jetson_pick::PARALLAX_SHA, big), "jetSON");
             assert_eq!(
                 connected_label(jetson_pick::SPRINGBOK_SHA, big),
                 "Springbok"

@@ -344,7 +344,9 @@ struct CarState {
     selectionMonoTime @156 :UInt64; # most recent selected-path confirmation monotonic ns
     initialDistance @157 :UInt16; # metres at the first observation
   }
-  parallaxAutoState @158 :UInt8; # 0 idle, 1 section request, 2 paused. Never enables cruise.
+  parallaxAutoState @158 :UInt8; # 0 idle, 1 section, 2 off, 3 crossing, 4 curve, 5 stopped lead, 6 ready
+  parallaxConnection @159 :UInt64; # Grid8 session selected by card, zero for other models. Never enables cruise.
+  parallaxProfile @160 :UInt8; # Echo the negotiated Grid8Profile with its connection.
 
   struct TeslaTrafficControl {
     available @0 :Bool;

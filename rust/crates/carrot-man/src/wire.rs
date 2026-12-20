@@ -22,13 +22,32 @@ fn count(value: usize) -> Result<u32, Error> {
 }
 
 pub fn route(coordinates: &[Coordinate], timestamp: u64) -> Result<Vec<u8>, Error> {
+    // A legacy binary route has no verifiable source/session. It remains
+    // available to the display but cannot stand in for a navd route in NOO.
+    owned_route(coordinates, timestamp, u64::MAX)
+}
+
+pub fn route_owner(state: &CarrotServ) -> u64 {
+    state
+        .projected
+        .as_ref()
+        .and_then(|p| p.selection.snapshot.as_ref())
+        .and_then(|s| openpilot_messaging::parallax::route_owner(s.source.name(), &s.session_id))
+        .unwrap_or(u64::MAX)
+}
+
+pub fn owned_route(
+    coordinates: &[Coordinate],
+    timestamp: u64,
+    owner: u64,
+) -> Result<Vec<u8>, Error> {
     let mut output = capnp::message::Builder::new_default();
     let mut event = output.init_root::<event::Builder>();
     event.set_log_mono_time(timestamp);
     event.set_valid(true);
-    let mut list = event
-        .init_nav_route()
-        .init_coordinates(count(coordinates.len())?);
+    let mut route = event.init_nav_route();
+    route.set_carrot_route_owner(owner);
+    let mut list = route.init_coordinates(count(coordinates.len())?);
     for (i, coordinate) in coordinates.iter().enumerate() {
         let mut point = list.reborrow().get(count(i)?);
         point.set_latitude(float(coordinate.latitude)?);
@@ -192,6 +211,7 @@ pub fn instruction(
     if external && state.nav.active_carrot > 1 && state.nav.active_kisa_count <= 0 {
         event.set_valid(true);
         let mut instruction = event.init_nav_instruction_carrot();
+        instruction.set_carrot_route_owner(route_owner(state));
         instruction.set_distance_remaining(float(state.nav.goal_distance)?);
         instruction.set_time_remaining(float(state.nav.goal_time)?);
         instruction.set_time_remaining_typical(float(state.nav.goal_time)?);
@@ -236,6 +256,11 @@ pub fn instruction(
         // Preserve navd's Mapbox instruction alongside an app's road limit.
         event.set_valid(true);
         event.set_nav_instruction_carrot(fallback)?;
+        if let event::NavInstructionCarrot(Ok(mut instruction)) =
+            event.reborrow().which().map_err(capnp::Error::from)?
+        {
+            instruction.set_carrot_route_owner(0);
+        }
         if state.nav.active_kisa_count > 0 || (state.road_limit_valid && state.navi_active) {
             let limit = if decision.published_road_limit > 0. {
                 decision.published_road_limit / 3.6

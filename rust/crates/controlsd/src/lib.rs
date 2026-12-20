@@ -55,7 +55,7 @@ pub enum Error {
     Logging(#[from] openpilot_logging::Error),
 }
 
-pub const SERVICES: [&str; 16] = [
+pub const SERVICES: [&str; 18] = [
     "liveDelay",
     "liveParameters",
     "liveTorqueParameters",
@@ -67,6 +67,8 @@ pub const SERVICES: [&str; 16] = [
     "carState",
     "carOutput",
     "carrotMan",
+    "navRoute",
+    "navInstructionCarrot",
     "lateralPlan",
     "radarState",
     "driverMonitoringState",

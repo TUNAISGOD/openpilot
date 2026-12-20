@@ -145,15 +145,38 @@ impl ProxyClient {
         if !hello.ready {
             return Err(Error::Contract("owner readiness/model"));
         }
-        let session = crate::session_contract::SessionContract::parse(
+        let grid8 = hello
+            .identity
+            .get("grid8_profile")
+            .map(|id| {
+                crate::px407_wire::Profile::from_id(id)
+                    .ok_or(Error::Contract("Grid8 owner profile"))
+            })
+            .transpose()?;
+        let session = crate::session_contract::SessionContract::negotiated(
             hello.spec,
             crate::wire::Version::from_u16(hello.protocol)?,
+            grid8,
         )?;
-        if session.spec.sha256 == crate::jetson_pick::PARALLAX_SHA
-            && (!hello.jetson_peer
-                || hello.identity.get("artifact_sha256") != Some(&session.spec.sha256))
-        {
-            return Err(Error::Contract("Parallax requires a Jetson owner"));
+        if let Some(profile) = grid8 {
+            if !hello.jetson_peer
+                || hello.identity.get("artifact_sha256") != Some(&session.spec.sha256)
+                || hello.identity.get("grid8_source").map(String::as_str) != Some(profile.source())
+                || hello.identity.get(profile.capability()).map(String::as_str)
+                    != Some(crate::px407_wire::SPEC_SHA)
+                || hello
+                    .identity
+                    .keys()
+                    .filter(|name| {
+                        name.starts_with("carrot_parallax_")
+                            || name.starts_with("carrot_springbock_noo_")
+                    })
+                    .count()
+                    != 1
+                || generation(&hello.generation)? == [0; 16]
+            {
+                return Err(Error::Contract("Grid8 requires a verified Jetson owner"));
+            }
         }
         let shared =
             if hello.shared_input && SHARED_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -322,6 +345,80 @@ pub(crate) fn float_values(bytes: &[u8]) -> Result<impl Iterator<Item = f32> + '
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid8_proxy_rejects_ambiguous_or_mismatched_owner_identity() {
+        use crate::px407_wire::{
+            Profile::{NooV8, Px407},
+            MODEL_SHA, SPEC_SHA,
+        };
+        let hello = Hello {
+            ready: true,
+            jetson_peer: true,
+            generation: encode_generation([7; 16]),
+            spec: serde_json::to_value(crate::parallax::spec().unwrap()).unwrap(),
+            identity: [
+                ("artifact_sha256", MODEL_SHA),
+                ("grid8_profile", Px407.id()),
+                ("grid8_source", Px407.source()),
+                (Px407.capability(), SPEC_SHA),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            protocol: 2,
+            shared_input: false,
+        };
+        let connect = |hello: &Hello| {
+            let (client, mut owner) = UnixStream::pair().unwrap();
+            let mut data = vec![b'J'];
+            serde_json::to_writer(&mut data, hello).unwrap();
+            send_packet(
+                &mut owner,
+                &data,
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+            )
+            .unwrap();
+            ProxyClient::from_stream(client)
+        };
+        assert_eq!(connect(&hello).unwrap().session.grid8, Some(Px407));
+        for key in [
+            "grid8_profile",
+            "grid8_source",
+            "artifact_sha256",
+            Px407.capability(),
+        ] {
+            let mut bad = hello.clone();
+            bad.identity.remove(key);
+            assert!(connect(&bad).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("grid8_profile", NooV8.id()),
+            ("grid8_source", NooV8.source()),
+            (NooV8.capability(), SPEC_SHA),
+            ("carrot_parallax_v3104", SPEC_SHA),
+            (Px407.capability(), MODEL_SHA),
+        ] {
+            let mut bad = hello.clone();
+            bad.identity.insert(key.into(), value.into());
+            assert!(connect(&bad).is_err(), "{key}");
+        }
+        assert!(connect(&Hello {
+            protocol: 3,
+            ..hello.clone()
+        })
+        .is_err());
+        assert!(connect(&Hello {
+            jetson_peer: false,
+            ..hello.clone()
+        })
+        .is_err());
+        assert!(connect(&Hello {
+            generation: encode_generation([0; 16]),
+            ..hello
+        })
+        .is_err());
+    }
 
     #[test]
     fn optional_camera_timestamp_fits_without_growing_the_request() {

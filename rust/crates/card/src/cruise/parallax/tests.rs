@@ -268,80 +268,126 @@ fn scene(now: f64, red: i32, x: i32, session: bool) -> State {
             cc.set_long_active(true);
         }),
         packet(now, |e| {
-            e.init_model_v2()
-                .init_action()
-                .set_parallax_session(session)
+            let mut m = e.init_model_v2();
+            m.reborrow().init_action().set_parallax_session(session);
+            let frame = (now * 100.) as u32;
+            m.set_frame_id(frame);
+            live_link(m.reborrow().init_jetlink(), frame, 7);
+            m.reborrow()
+                .init_meta()
+                .set_lane_change_state(LaneChangeState::Off);
+            let mut v = m.init_velocity();
+            v.set_t(&[0., 3., 5.][..]).unwrap();
+            v.set_x(&[0., 0., 0.][..]).unwrap();
+        }),
+        packet(now, |e| {
+            e.init_radar_state().init_lead_one().set_status(false)
         }),
     ];
     sm.update(now, &packets).unwrap();
     sm
 }
 
-const SPEC: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
-
-fn receipt(now: f64, frame_id: u32) -> adapter::Receipt<'static> {
-    adapter::Receipt {
-        verified_profile: Some("springbock"),
-        connection: 7,
-        protocol: 2,
-        stateful_v2: true,
-        model_sha: "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9",
-        spec_sha: SPEC,
-        capabilities: &[("carrot_parallax_v407_grid8", SPEC)],
-        frame_id,
-        model_ns: (now * 1e9).round() as u64,
-        turn_speed_mode: 1,
+fn live_link(
+    mut link: openpilot_cereal::log_capnp::jetlink_frame_status::Builder<'_>,
+    frame: u32,
+    connection: u64,
+) {
+    use openpilot_cereal::log_capnp::jetlink_frame_status::{Grid8Profile, Source};
+    link.set_source(Source::Jetlink);
+    link.set_phase("ACTIVE");
+    link.set_generation("test");
+    link.set_validated(true);
+    link.set_execution_ms(31.);
+    link.set_frame_id(frame);
+    if connection != 0 {
+        link.set_grid8_profile(Grid8Profile::Parallax407);
+        link.set_grid8_connection(connection);
     }
 }
 
 #[test]
-fn px407_requires_a_unique_policy_and_current_matching_frame() {
-    let mut s = Selection::default();
-    let sm = scene(10., 0, 1, true);
-    for mode in 0..=2 {
-        s.configure_407(mode, &sm, 10., None);
-        assert_eq!(s.manual(), mode != 0);
-        assert_eq!(s.state(), 0);
-    }
-    for i in 0..14 {
-        let mut r = receipt(10., 0);
-        match i {
-            0 => r.protocol = 1,
-            1 => r.model_sha = "",
-            2 => r.spec_sha = "",
-            3 => r.capabilities = &[("carrot_parallax_v3104", "")],
-            4 => r.model_ns += 1,
-            5 => r.frame_id += 1,
-            6 => r.connection = 0,
-            7 => r.stateful_v2 = false,
-            8 => r.capabilities = &[("carrot_parallax_v407", SPEC)],
-            9 => r.capabilities = &[("carrot_springbock_noo_v8_px407_grid8", SPEC)],
-            10 => r.verified_profile = None,
-            11 => r.verified_profile = Some("springbock-noo-v8"),
-            12 => {
-                r.capabilities = &[
-                    ("carrot_parallax_v407_grid8", SPEC),
-                    ("carrot_parallax_v407", SPEC),
-                ]
-            }
-            _ => r.turn_speed_mode = 4,
+fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
+    use openpilot_cereal::log_capnp::jetlink_frame_status::{Grid8Profile, Source};
+    let frame = |now, id, connection, fault| {
+        let mut sm = scene(now - 0.01, 0, 1, true);
+        sm.update(
+            now,
+            &[packet(now, |e| {
+                let mut m = e.init_model_v2();
+                m.set_frame_id(id);
+                m.reborrow().init_action().set_parallax_session(fault != 1);
+                let mut link = m.init_jetlink();
+                live_link(link.reborrow(), id, connection);
+                match fault {
+                    2 => link.set_source(Source::Native),
+                    3 => link.set_generation(""),
+                    4 => link.set_frame_id(id + 1),
+                    5 => link.set_validated(false),
+                    6 => link.set_loss_latched(true),
+                    7 => link.set_native_standby(true),
+                    8 => link.set_grid8_connection(0),
+                    9 => link.set_grid8_profile(Grid8Profile::None),
+                    10 => link.set_phase("READY"),
+                    11 => link.set_execution_ms(50.),
+                    12 => link.set_execution_ms(f32::NAN),
+                    13 => link.set_grid8_profile(Grid8Profile::SpringbockNooV8),
+                    14 => link.set_execution_ms(0.),
+                    15 => link.set_execution_ms(-1.),
+                    16 => {
+                        link.set_grid8_connection(0);
+                        link.set_grid8_profile(Grid8Profile::None);
+                    }
+                    _ => {}
+                }
+            })],
+        )
+        .unwrap();
+        sm
+    };
+    for mode in 1..=3 {
+        let mut s = Selection::default();
+        assert!(!s.configure(0, &frame(9., 1, 3, 13), 9., 1));
+        assert_eq!((s.mode, s.connection(), s.state()), (0, 3, 0));
+        assert!(!s.manual() && !s.automatic());
+        let mut s = Selection::default();
+        for fault in (1..=12).chain(14..=16) {
+            s.configure(mode, &frame(10., 7, 1, fault), 10., 1);
+            assert_eq!((s.mode, s.connection()), (0, 0));
         }
-        s.configure_407(3, &sm, 10., Some(r));
-        assert!(!s.automatic());
+        let sm = frame(10., 7, 1, 0);
+        assert!(s.configure(mode, &sm, 10., 1));
+        assert_eq!(
+            (s.manual(), s.state(), s.connection()),
+            (mode != 3, if mode == 3 { 2 } else { 0 }, 1)
+        );
+        assert!(!s.configure(mode, &sm, 10.01, 1));
+        let old = frame(10.05, 6, 1, 0);
+        assert!(s.configure(mode, &old, 10.05, 1));
+        assert_eq!(s.mode, 0);
+        assert!(!s.configure(mode, &old, 10.06, 1));
+        assert!(!s.configure(mode, &sm, 10.07, 1));
+        assert_eq!((s.connection(), s.profile()), (0, 0));
+        assert!(s.configure(mode, &frame(10.08, 8, 1, 0), 10.08, 1));
+        assert_eq!(s.profile(), Grid8Profile::Parallax407 as u8);
+        let conflict = frame(10.09, 9, 1, 13);
+        assert!(s.configure(mode, &conflict, 10.09, 1));
+        assert!(!s.configure(mode, &conflict, 10.10, 1));
+        assert!(!s.configure(mode, &frame(10.11, 10, 1, 0), 10.11, 1));
+        assert_eq!(s.mode, 0);
+        assert!(s.configure(mode, &frame(10.12, 1, 2, 13), 10.12, 1));
+        assert_eq!(s.profile(), Grid8Profile::SpringbockNooV8 as u8);
+        assert_eq!(s.connection(), 2);
+        assert!(s.configure(mode, &frame(10.14, 11, 1, 0), 10.14, 1));
+        assert!(!s.configure(mode, &frame(10.15, 12, 1, 0), 10.15, 1));
+        assert!(!s.configure(mode, &sm, 10.16, 1));
+        assert_eq!(s.mode, 0);
+        assert!(s.configure(mode, &scene(11., 0, 1, true), 11., 1));
+        assert_eq!(
+            (s.state(), s.connection()),
+            (if mode == 3 { 2 } else { 0 }, 7)
+        );
     }
-    let mut noo = receipt(10., 0);
-    noo.verified_profile = Some("springbock-noo-v8");
-    noo.capabilities = &[("carrot_springbock_noo_v8_px407_grid8", SPEC)];
-    s.configure_407(3, &sm, 10., Some(noo));
-    assert_eq!(s.state(), 2);
-    s.configure_407(3, &sm, 10., None);
-    s.configure_407(3, &sm, 10., Some(receipt(10., 0)));
-    assert_eq!(s.state(), 2);
-    s.configure_407(3, &sm, 10.16, Some(receipt(10., 0)));
-    assert!(!s.automatic());
-    s.configure(3, &sm, 10.);
-    assert!(s.automatic());
-    assert_eq!(s.state(), 0);
 }
 
 #[test]
@@ -363,6 +409,7 @@ fn px407_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect()
                 packet(now, |e| {
                     let mut m = e.init_model_v2();
                     m.set_frame_id(i);
+                    live_link(m.reborrow().init_jetlink(), i, if i >= 17 { 8 } else { 7 });
                     m.reborrow().init_action().set_parallax_session(true);
                     m.reborrow()
                         .init_meta()
@@ -384,11 +431,7 @@ fn px407_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect()
             ],
         )
         .unwrap();
-        let mut r = receipt(now, i);
-        if i >= 17 {
-            r.connection += 1;
-        }
-        s.configure_407(3, &sm, now, Some(r));
+        s.configure(3, &sm, now, 1);
         if i == 0 {
             s.toggle_pause();
         }
@@ -408,17 +451,26 @@ fn px407_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect()
 }
 
 fn press(c: &mut super::super::CruiseCarrot, kind: Type, enabled: bool) -> f64 {
+    button_edges(c, kind, enabled, &[true, false])
+}
+
+fn button_edges(
+    c: &mut super::super::CruiseCarrot,
+    kind: Type,
+    enabled: bool,
+    pressed: &[bool],
+) -> f64 {
     use super::super::{Number, SpeedInputs};
     let mut msg = Builder::new_default();
     let mut cs = msg.init_root::<car_state::Builder>();
     cs.set_can_valid(true);
     cs.set_gear_shifter(GearShifter::Drive);
     cs.reborrow().init_cruise_state().set_available(true);
-    let mut edges = cs.reborrow().init_button_events(2);
-    for i in 0..2 {
-        let mut b = edges.reborrow().get(i);
+    let mut edges = cs.reborrow().init_button_events(pressed.len() as u32);
+    for (i, &down) in pressed.iter().enumerate() {
+        let mut b = edges.reborrow().get(i as u32);
         b.set_type(kind);
-        b.set_pressed(i == 0);
+        b.set_pressed(down);
     }
     c.update_buttons(
         cs.into_reader(),
@@ -478,7 +530,7 @@ fn manual_fallback_requires_current_positive_control_and_plan_without_stop_or_fc
         let mut c = cruise();
         c.s.carrot_cruise_active = true;
         for mode in [0, 1, 2, 3] {
-            c.parallax.configure(mode, &sm, now);
+            c.parallax.configure(mode, &sm, now, 1);
             let manual = matches!(mode, 1 | 2);
             assert_eq!(
                 c.carrot_decel(&sm, now),
@@ -489,7 +541,7 @@ fn manual_fallback_requires_current_positive_control_and_plan_without_stop_or_fc
                 if manual { PreserveBraking } else { Standard }
             );
         }
-        c.parallax.configure(2, &scene(11., 0, 1, false), 11.);
+        c.parallax.configure(2, &scene(11., 0, 1, false), 11., 1);
         assert_eq!(c.carrot_decel(&sm, now), Standard);
     }
 }
@@ -501,7 +553,7 @@ fn manual_parallax_toggles_without_engaging_and_keeps_speed_adjustments() {
         let mut c = cruise();
         c.s._lfa_button_mode = 2;
         c.s.v_ego_kph_set = 85.;
-        assert!(c.parallax.configure(mode, &scene(10., 1, 3, true), 10.));
+        assert!(c.parallax.configure(mode, &scene(10., 1, 3, true), 10., 1));
         assert_eq!(press(&mut c, Type::LfaButton, false), 80.);
         assert!(c.s.carrot_cruise_active);
         assert!(!c.s._lat_enabled);
@@ -524,11 +576,68 @@ fn manual_parallax_toggles_without_engaging_and_keeps_speed_adjustments() {
         }
         press(&mut c, Type::LfaButton, true);
         assert!(!c.s.carrot_cruise_active);
-        assert!(c.parallax.configure(mode, &scene(11., 0, 1, false), 11.));
+        assert!(c.parallax.configure(mode, &scene(11., 0, 1, false), 11., 1));
         for _ in 0..2 {
             press(&mut c, Type::LfaButton, true);
             assert!(c.s.carrot_cruise_active);
         }
+    }
+}
+
+#[test]
+fn lfa_release_cannot_cross_session_loss_mode_change_or_reconnect() {
+    use super::super::pedals::tests::cruise;
+    for (before, after, valid) in [(3, 3, false), (3, 1, true), (1, 3, true), (3, 3, true)] {
+        let mut c = cruise();
+        c.s._lfa_button_mode = 2;
+        c.configure_parallax(before, &scene(10., 0, 1, true), 10., 1);
+        button_edges(&mut c, Type::LfaButton, true, &[true]);
+        assert!(c.s.button_cnt > 0);
+        let mut next = scene(10.04, 0, 1, valid);
+        if before == after && valid {
+            next.update(
+                10.05,
+                &[packet(10.05, |e| {
+                    let mut m = e.init_model_v2();
+                    m.set_frame_id(1);
+                    live_link(m.reborrow().init_jetlink(), 1, 8);
+                    m.init_action().set_parallax_session(true);
+                })],
+            )
+            .unwrap();
+        }
+        c.configure_parallax(after, &next, 10.05, 1);
+        assert_eq!(c.s.button_cnt, 0);
+        button_edges(&mut c, Type::LfaButton, true, &[false]);
+        assert!(!c.s.carrot_cruise_active);
+        assert!(c.parallax.px.as_ref().is_none_or(|px| !px.short_lfa));
+    }
+}
+
+#[test]
+fn verified_short_lfa_can_toggle_ready_with_cruise_off_and_no_observation() {
+    use super::super::pedals::tests::cruise;
+    let mut c = cruise();
+    c.s._lfa_button_mode = 2;
+    let mut message = Builder::new_default();
+    let mut car = message.init_root::<car_state::Builder>();
+    car.set_can_valid(true);
+    car.set_gear_shifter(GearShifter::Drive);
+    for (now, expected) in [(10., 6), (10.05, 2)] {
+        let mut sm = scene(now - 0.01, 0, 1, true);
+        sm.update(
+            now,
+            &[packet(now, |e| {
+                e.init_car_control();
+            })],
+        )
+        .unwrap();
+        c.configure_parallax(3, &sm, now, 1);
+        press(&mut c, Type::LfaButton, false);
+        c.parallax.update(&c.s, car.reborrow_as_reader(), &sm, now);
+        assert_eq!(c.parallax.state(), expected);
+        assert!(!c.s.carrot_cruise_active);
+        assert_eq!(c.s._activate_cruise, 0);
     }
 }
 
@@ -538,13 +647,20 @@ fn lfa_only_pauses_the_verified_session_and_minus_keeps_its_speed_step() {
     let mut c = cruise();
     c.s._lfa_button_mode = 2;
     c.s.v_ego_kph_set = 85.;
-    c.parallax.configure(3, &scene(10., 0, 1, false), 10.);
+    c.parallax.configure(3, &scene(10., 0, 1, false), 10., 1);
     press(&mut c, Type::LfaButton, true);
     assert!(c.s.carrot_cruise_active);
     assert_eq!(c.parallax.state(), 0);
-    c.parallax.configure(3, &scene(10., 0, 1, true), 10.);
-    for expected in [2, 0] {
+    c.parallax.configure(3, &scene(10., 0, 1, true), 10., 1);
+    let mut message = Builder::new_default();
+    let mut car = message.init_root::<car_state::Builder>();
+    car.set_can_valid(true);
+    car.set_gear_shifter(GearShifter::Drive);
+    for (now, expected) in [(10., 6), (10.05, 2)] {
+        let sm = scene(now, 0, 1, true);
+        c.parallax.configure(3, &sm, now, 1);
         press(&mut c, Type::LfaButton, true);
+        c.parallax.update(&c.s, car.reborrow_as_reader(), &sm, now);
         assert_eq!(c.parallax.state(), expected);
         assert!(!c.s.carrot_cruise_active);
         assert_eq!(c.s._activate_cruise, 0);
@@ -560,6 +676,7 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
     cs.set_can_valid(true);
     cs.set_gear_shifter(GearShifter::Drive);
     let mut cruise = CruiseState::new(0, 0, false, false);
+    cruise._lfa_button_mode = 2;
     let mut auto = Selection::default();
     let tick = |auto: &mut Selection,
                 configured,
@@ -568,10 +685,14 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
                 x,
                 car: &car_state::Builder<'_>,
                 cruise: &CruiseState| {
+        *auto = Selection::default();
         for i in 0..=5 {
             let now = 10. + i as f64 * 0.05;
             let sm = scene(now, red, x, session);
-            auto.configure(if configured { 3 } else { 0 }, &sm, now);
+            auto.configure(if configured { 3 } else { 0 }, &sm, now, 1);
+            if i == 0 && auto.automatic() {
+                auto.toggle_pause();
+            }
             auto.update(cruise, car.reborrow_as_reader(), &sm, now);
         }
         auto.state()
@@ -579,9 +700,9 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
     for (configured, session, red, x, expected) in [
         (false, true, 1, 3, 0),
         (true, false, 1, 3, 0),
-        (true, true, 2, 3, 0),
-        (true, true, 1, 1, 0),
-        (true, true, 0, 5, 0),
+        (true, true, 2, 3, 6),
+        (true, true, 1, 1, 6),
+        (true, true, 0, 5, 6),
         (true, true, 1, 3, 1),
         (true, true, 1, 5, 1),
     ] {
@@ -590,18 +711,17 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
             expected
         );
     }
-    auto.update(
-        &cruise,
-        cs.reborrow_as_reader(),
-        &scene(10.3, 2, 5, true),
-        10.3,
-    );
-    assert_eq!(auto.state(), 0);
+    let sm = scene(10.3, 2, 5, true);
+    auto.configure(3, &sm, 10.3, 1);
+    auto.update(&cruise, cs.reborrow_as_reader(), &sm, 10.3);
+    assert_eq!(auto.state(), 6);
     auto.toggle_pause();
-    assert_eq!(tick(&mut auto, true, true, 1, 3, &cs, &cruise), 2);
+    auto.update(&cruise, cs.reborrow_as_reader(), &sm, 10.3);
+    assert_eq!(auto.state(), 2);
     assert_eq!(tick(&mut auto, false, true, 1, 3, &cs, &cruise), 0);
     assert_eq!(tick(&mut auto, true, true, 1, 3, &cs, &cruise), 1);
     let stale = scene(10.15, 1, 3, true);
+    auto.configure(3, &stale, 10.3, 1);
     auto.update(&cruise, cs.reborrow_as_reader(), &stale, 10.3);
     assert_eq!(auto.state(), 0);
     for veto in 0..10 {
@@ -621,13 +741,10 @@ fn red_stop_needs_matching_plan_live_cruise_and_verified_session() {
             8 => cruise._soft_hold_active = 1,
             _ => cruise._cruise_cancel_state = true,
         }
-        auto.update(
-            &cruise,
-            tmp.get_root_as_reader().unwrap(),
-            &scene(10.3, 1, 3, true),
-            10.3,
-        );
-        assert_eq!(auto.state(), 0);
+        let sm = scene(10.3, 1, 3, true);
+        auto.configure(3, &sm, 10.3, 1);
+        auto.update(&cruise, tmp.get_root_as_reader().unwrap(), &sm, 10.3);
+        assert_eq!(auto.state(), 6);
         cruise._soft_hold_active = 0;
         cruise._cruise_cancel_state = false;
     }

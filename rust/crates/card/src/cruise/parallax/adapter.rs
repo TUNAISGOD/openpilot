@@ -1,59 +1,19 @@
-//! Mode 3 only. The current modelV2 session bit is shared by both releases.
-//! Call configure_407 instead of configure before processing buttons only when
-//! the transport provides the negotiated HELLO and its matching frame receipt.
+//! Use only a live Grid8 response. A stored choice or legacy session bit
+//! cannot enable the selector or repurpose the driver's buttons.
 use super::px407::{Base, Lead, Observation, Selector, State as Auto};
 use super::*;
+use openpilot_messaging::parallax::Session;
 
-const MODEL: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
-const SPEC: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
-
-/// From one successful Jetlink exchange. Never derive from a saved model choice.
-pub(crate) struct Receipt<'a> {
-    /// Effective model ID only after parallax_profile() validates this boot's profile.
-    pub verified_profile: Option<&'a str>,
-    pub connection: u64,
-    pub protocol: u8,
-    pub stateful_v2: bool,
-    pub model_sha: &'a str,
-    pub spec_sha: &'a str,
-    pub capabilities: &'a [(&'a str, &'a str)],
-    pub frame_id: u32,
-    pub model_ns: u64,
-    pub turn_speed_mode: i32,
-}
-
-impl Receipt<'_> {
-    fn valid(&self, sm: &State, now: f64) -> bool {
-        // 04c3bc80: NOO is a distinct, boot-verified policy on the device.
-        let expected = match self.verified_profile {
-            Some("springbock") => "carrot_parallax_v407_grid8",
-            Some("springbock-noo-v8") => "carrot_springbock_noo_v8_px407_grid8",
-            _ => return false,
-        };
-        let mut policies = self.capabilities.iter().copied().filter(|(name, _)| {
-            name.starts_with("carrot_parallax_") || name.starts_with("carrot_springbock_noo_")
-        });
-        self.connection != 0
-            && self.protocol == 2
-            && self.stateful_v2
-            && self.model_sha == MODEL
-            && self.spec_sha == SPEC
-            && policies.next() == Some((expected, SPEC))
-            && policies.next().is_none()
-            && (0..=3).contains(&self.turn_speed_mode)
-            && sm
-                .topic("modelV2")
-                .is_ok_and(|t| t.log_mono_time == self.model_ns)
-            && model(sm, now).is_some_and(|m| {
-                m.get_frame_id() == self.frame_id
-                    && m.get_action().is_ok_and(|a| a.get_parallax_session())
-            })
-    }
+#[derive(Clone, Copy)]
+pub(super) struct Receipt {
+    session: Session,
+    model_ns: u64,
+    frame_id: u32,
+    conflicted: bool,
 }
 
 pub(super) struct Adapter {
-    connection: u64,
-    noo: bool,
+    session: Session,
     model_ns: u64,
     frame_id: u32,
     turn_speed_mode: i32,
@@ -63,51 +23,99 @@ pub(super) struct Adapter {
 }
 
 impl Selection {
-    // No policy identity on today's bus. Leave the legacy caller untouched.
-    #[allow(dead_code)]
-    pub(crate) fn configure_407(
+    pub(crate) fn connection(&self) -> u64 {
+        self.px.as_ref().map_or(0, |px| px.session.connection)
+    }
+
+    pub(crate) fn profile(&self) -> u8 {
+        self.px.as_ref().map_or(0, |px| px.session.profile as u8)
+    }
+
+    fn accept(&mut self, next: Receipt) -> bool {
+        if let Some(last) = self.receipt.as_mut() {
+            // Jetlink allocates connection IDs from CLOCK_MONOTONIC at HELLO.
+            // A re-published old session cannot replace the current one.
+            if next.session.connection < last.session.connection {
+                return false;
+            }
+            if next.session.connection == last.session.connection {
+                // The negotiated profile is immutable for a transport connection.
+                last.conflicted |= next.session != last.session;
+                if last.conflicted {
+                    return false;
+                }
+                if (next.model_ns, next.frame_id) == (last.model_ns, last.frame_id) {
+                    return self.px.is_some();
+                }
+                if next.frame_id <= last.frame_id {
+                    return false;
+                }
+            }
+            if next.model_ns <= last.model_ns {
+                return false;
+            }
+        }
+        self.receipt = Some(next);
+        true
+    }
+
+    /// Run before reading buttons. Clear any old request on a mode change or
+    /// reconnect, including manual modes and a reconnect to the same model.
+    pub(crate) fn configure(
         &mut self,
         mode: u8,
         sm: &State,
         now: f64,
-        receipt: Option<Receipt<'_>>,
+        turn_speed_mode: i32,
     ) -> bool {
-        if mode != 3 {
-            return self.configure(mode, sm, now);
-        }
-        let Some(r) = receipt.filter(|r| r.valid(sm, now)) else {
-            return self.configure(0, sm, now);
+        let previous = self.mode;
+        let current = model(sm, now);
+        let receipt = current.and_then(|m| {
+            Some(Receipt {
+                session: Session::read(m)?,
+                model_ns: sm.topic("modelV2").ok()?.log_mono_time,
+                frame_id: m.get_frame_id(),
+                conflicted: false,
+            })
+        });
+        // Mode zero may acknowledge the NOO base model. It never selects
+        // Parallax, changes button handling or clears ordinary Carrot Cruise.
+        let Some(Receipt {
+            session,
+            model_ns,
+            frame_id,
+            ..
+        }) = receipt.filter(|r| mode <= 3 && self.accept(*r))
+        else {
+            *self = Self {
+                receipt: self.receipt,
+                ..Self::default()
+            };
+            return previous != 0;
         };
-        let noo = r.verified_profile == Some("springbock-noo-v8");
         if let Some(px) = &mut self.px {
-            if px.connection == r.connection {
-                if px.noo != noo
-                    || r.model_ns < px.model_ns
-                    || (r.model_ns == px.model_ns && r.frame_id != px.frame_id)
-                {
-                    return self.configure(0, sm, now);
-                }
-                px.model_ns = r.model_ns;
-                px.frame_id = r.frame_id;
-                px.turn_speed_mode = r.turn_speed_mode;
+            if px.session == session && previous == mode {
+                px.model_ns = model_ns;
+                px.frame_id = frame_id;
+                px.turn_speed_mode = turn_speed_mode;
                 return false;
             }
         }
         *self = Self {
             mode,
+            receipt: self.receipt,
             px: Some(Adapter {
-                connection: r.connection,
-                noo,
-                model_ns: r.model_ns,
-                frame_id: r.frame_id,
-                turn_speed_mode: r.turn_speed_mode,
+                session,
+                model_ns,
+                frame_id,
+                turn_speed_mode,
                 selector: Selector::default(),
                 short_lfa: false,
                 state: Auto::Off,
             }),
             ..Self::default()
         };
-        true
+        previous != 0 || mode != 0
     }
 }
 
@@ -121,14 +129,16 @@ impl Adapter {
         sm: &State,
         now: f64,
     ) {
+        if mode != 3 {
+            return;
+        }
         let ns = (now * 1e9).round() as u64;
         let short = std::mem::take(&mut self.short_lfa);
         let verified = sm
             .topic("modelV2")
             .is_ok_and(|t| t.log_mono_time == self.model_ns)
             && model(sm, now).is_some_and(|m| {
-                m.get_frame_id() == self.frame_id
-                    && m.get_action().is_ok_and(|a| a.get_parallax_session())
+                m.get_frame_id() == self.frame_id && Session::read(m) == Some(self.session)
             });
         let mut times = [0.; 33];
         let mut velocities = [0.; 33];
@@ -145,9 +155,6 @@ impl Adapter {
         });
         if observation.is_none() {
             *section = Section::default();
-            if short {
-                self.selector = Selector::default();
-            }
         }
         self.state = self
             .selector
@@ -155,7 +162,9 @@ impl Adapter {
                 mode,
                 verified,
                 cruise._lfa_button_mode,
-                short && observation.is_some(),
+                // READY is a preference. Missing control permission must
+                // inhibit a proposal without swallowing a valid short press.
+                short && cs.get_can_valid() && !cs.get_can_timeout(),
                 ns,
                 observation.as_ref(),
             )

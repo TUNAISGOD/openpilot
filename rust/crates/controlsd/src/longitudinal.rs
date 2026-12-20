@@ -21,6 +21,7 @@ pub struct Longitudinal {
     pub pid: Pid,
     pub last: f64,
     pub correction: f64,
+    pub parallax_trim: f64,
     pub stopping_accel: f64,
     pub reads: u8,
 }
@@ -75,6 +76,7 @@ impl Longitudinal {
             pid: Pid::new(gains, [-1e308, 1e308]),
             last: 0.,
             correction: 0.,
+            parallax_trim: 0.,
             stopping_accel: 0.,
             reads: 0,
         };
@@ -93,6 +95,7 @@ impl Longitudinal {
     pub fn reset(&mut self) {
         self.pid.reset();
         self.correction = 0.;
+        self.parallax_trim = 0.;
     }
     fn transition(&mut self, config: &Config, active: bool, input: &Inputs, stop: bool) {
         let cs = &input.car;
@@ -195,7 +198,7 @@ impl Longitudinal {
                 config.start_accel
             }
             State::Pid => {
-                let relief = if parallax.is_some() {
+                let relief = if parallax.is_some_and(|px| !px.decel_only()) {
                     0.
                 } else {
                     eligible_relief(config.openpilot_long, input, limits[1])
@@ -221,19 +224,39 @@ impl Longitudinal {
         };
         // The policy can request a stop with slightly positive acceleration.
         // PID may still be running while the car is already decelerating.
-        let output = if parallax.is_some() && stop {
+        let output = if parallax.is_some_and(|px| !px.decel_only()) && stop {
             minimum(output, 0.)
         } else {
             output
         };
-        let accel = limit_accel(output, limits, &mut self.last);
+        // 04c3bc80 carrot_cruise.brake_trim. Curve and stopped-lead
+        // assistance only trim the normal PID output, never its inputs,
+        // integral, coasting state, jerk or stopping decision.
+        self.parallax_trim = match parallax {
+            Some(px)
+                if px.decel_only()
+                    && active
+                    && self.state == State::Pid
+                    && !stop
+                    && (0. ..=0.2).contains(&input.plan_age)
+                    && output.is_finite()
+                    && px.acceleration < 0. =>
+            {
+                (output - px.acceleration)
+                    .max(0.)
+                    .min(self.parallax_trim + 0.5 * 0.01)
+                    .min(0.35)
+            }
+            _ => 0.,
+        };
+        let accel = limit_accel(output - self.parallax_trim, limits, &mut self.last);
         Ok([accel, acceleration, plan.jerk])
     }
 }
 
 fn targets(input: &Inputs, parallax: Option<Parallax>) -> (f64, f64, bool) {
     let plan = &input.longitudinal;
-    let Some(px) = parallax else {
+    let Some(px) = parallax.filter(|px| !px.decel_only()) else {
         return (plan.acceleration, plan.speed, plan.stop);
     };
     let stop = plan.stop || px.stop;
@@ -322,6 +345,8 @@ mod tests {
         input.longitudinal.stop = true;
         let px = Parallax {
             mode: 2,
+            section: 0,
+            connection: 0,
             acceleration: 1.,
             curvature: 0.001,
             stop: false,
@@ -355,6 +380,7 @@ mod tests {
             pid: Pid::new(Gains::constants(1., 0., 1.), limits),
             last: 0.,
             correction: 0.,
+            parallax_trim: 0.,
             stopping_accel: -0.5,
             reads: 0,
         };
@@ -366,6 +392,8 @@ mod tests {
         // The signed policy sets stop below 0.3 m/s for acceleration < 0.1.
         let px = Some(Parallax {
             mode: 1,
+            section: 0,
+            connection: 0,
             acceleration: 0.09,
             curvature: 0.,
             stop: true,
@@ -389,6 +417,67 @@ mod tests {
         assert_eq!(command, planned);
         assert_eq!(control.pid.control, 0.);
         assert_eq!(control.control(&config, false, &input, limits, px)?[0], 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn grid8_trim_is_bounded_and_never_feeds_the_pid_or_stop_state() -> Result<(), Error> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<openpilot_cereal::car_capnp::car_params::Builder>();
+        cp.set_brand("hyundai");
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&message))?;
+        let limits = [-3.5, 2.];
+        let mut control = Longitudinal {
+            state: State::Pid,
+            pid: Pid::new(Gains::constants(1., 0., 1.), limits),
+            last: 0.,
+            correction: 0.,
+            parallax_trim: 0.,
+            stopping_accel: -0.5,
+            reads: 0,
+        };
+        let mut input = Inputs::default();
+        input.car.speed = 15.;
+        input.longitudinal.speed = 15.;
+        input.longitudinal.jerk = 0.13;
+        let px = Parallax {
+            mode: 3,
+            section: 4,
+            connection: 7,
+            acceleration: -1.,
+            curvature: 0.,
+            stop: false,
+            timestamp_eof: 1,
+        };
+        assert_eq!(targets(&input, Some(px)), targets(&input, None));
+        for section in [4, 5] {
+            let proposal = Some(Parallax { section, ..px });
+            for tick in 1..=80 {
+                let [accel, target, jerk] =
+                    control.control(&config, true, &input, limits, proposal)?;
+                assert!((accel + (f64::from(tick) * 0.005).min(0.35)).abs() < 1e-10);
+                assert_eq!(
+                    (target, jerk, control.pid.i, control.state),
+                    (0., 0.13, 0., State::Pid)
+                );
+            }
+            let weaker = Some(Parallax {
+                acceleration: -0.02,
+                ..px
+            });
+            assert_eq!(
+                control.control(&config, true, &input, limits, weaker)?[0],
+                -0.02
+            );
+            assert_eq!(control.control(&config, true, &input, limits, None)?[0], 0.);
+            assert_eq!(control.parallax_trim, 0.);
+            input.plan_age = 0.21;
+            assert_eq!(
+                control.control(&config, true, &input, limits, proposal)?[0],
+                0.
+            );
+            input.plan_age = 0.;
+        }
         Ok(())
     }
 

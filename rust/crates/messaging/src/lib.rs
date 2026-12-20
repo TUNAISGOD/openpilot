@@ -1,4 +1,5 @@
 pub mod frequency;
+pub mod parallax;
 #[cfg(feature = "native")]
 pub mod runtime;
 pub mod services;

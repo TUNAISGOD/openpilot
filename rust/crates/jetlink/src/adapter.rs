@@ -1,9 +1,11 @@
-use crate::{contract, Deadline, Error};
+use crate::{contract, px407_wire as px, Deadline, Error};
 use openpilot_modeld::{parse::RawOutputs, prediction::DrivingPrediction};
 use std::collections::BTreeMap;
 
 pub struct Adapter {
     parallax: bool,
+    noo: Option<NooInput>,
+    pub(crate) scene: Option<px::Scene>,
     requested_mode: u8,
     pub(crate) policy: Option<crate::parallax::Action>,
     audit_start: Option<usize>,
@@ -20,7 +22,111 @@ pub struct Adapter {
     /// The extra inputs' floats (`behavior_cond`), the last of every frame.
     extra: Vec<f32>,
 }
+/// The validated route and stock prefix always travel with the same
+/// inference. The command is meaningless without a matching fresh map.
+#[derive(Default)]
+struct NooInput {
+    route_id: u64,
+    rendered_ns: u64,
+    stock: Vec<f32>,
+}
+
+impl NooInput {
+    fn live(rendered_ns: u64, now_ns: u64) -> bool {
+        rendered_ns != 0
+            && now_ns
+                .checked_sub(rendered_ns)
+                .is_some_and(|age| age < 500_000_000)
+    }
+
+    fn pack(
+        &mut self,
+        packed: &mut [f32],
+        speed: f32,
+        (route_id, changed_ns): (u64, u64),
+        command: &[f32; 47],
+        map: Option<openpilot_mapsd::output::Map>,
+        now_ns: u64,
+    ) {
+        self.route_id = 0;
+        self.rendered_ns = 0;
+        self.stock.clear();
+        packed[px::SPEED..].fill(0.);
+        if !speed.is_finite() || speed < 0. {
+            return;
+        }
+        packed[px::SPEED] = speed;
+        let Some(map) = map.filter(|map| {
+            route_id != 0
+                && map.valid
+                && route_id == map.route_id
+                && changed_ns != 0
+                && map.rendered_ns >= changed_ns
+                && Self::live(map.rendered_ns, now_ns)
+                && map.image.len() == openpilot_mapsd::output::MAP_BYTES
+                && map.image.iter().any(|v| *v != 0)
+                && command.iter().all(|x| x.is_finite())
+        }) else {
+            return;
+        };
+        self.route_id = route_id;
+        self.rendered_ns = map.rendered_ns;
+        for (dest, shift) in packed[px::ROUTE..px::COMMAND]
+            .iter_mut()
+            .zip([48, 32, 16, 0])
+        {
+            *dest = f32::from((route_id >> shift) as u16);
+        }
+        packed[px::COMMAND..px::PIXELS].copy_from_slice(command);
+        for (dest, pair) in packed[px::PIXELS..]
+            .iter_mut()
+            .zip(map.image.as_chunks::<2>().0)
+        {
+            *dest = f32::from(u16::from_le_bytes(*pair));
+        }
+    }
+}
+
 impl Adapter {
+    pub(crate) fn for_session(
+        session: &crate::session_contract::SessionContract,
+    ) -> Result<Self, Error> {
+        let mut adapter = Self::for_spec(&session.spec)?;
+        if session.grid8 == Some(px::Profile::NooV8) {
+            adapter.noo = Some(NooInput::default());
+        }
+        Ok(adapter)
+    }
+
+    pub(crate) fn set_noo(
+        &mut self,
+        packed: &mut [f32],
+        speed: f32,
+        route: (u64, u64),
+        command: &[f32; 47],
+    ) {
+        if let Some(noo) = &mut self.noo {
+            let map = (route.0 != 0)
+                .then(|| {
+                    openpilot_mapsd::output::read(std::path::Path::new(
+                        openpilot_mapsd::output::PATH,
+                    ))
+                })
+                .flatten();
+            noo.pack(packed, speed, route, command, map, crate::now_ns());
+        }
+    }
+
+    pub(crate) fn noo_row(&self) -> Option<(&[f32], u64, u64)> {
+        let noo = self.noo.as_ref()?;
+        let route = if NooInput::live(noo.rendered_ns, crate::now_ns()) {
+            noo.route_id
+        } else {
+            0
+        };
+        (noo.stock.len() == px::PREFIX).then_some((&noo.stock, route, noo.rendered_ns))
+    }
+
     pub fn new() -> Result<Self, Error> {
         Self::for_spec(&crate::model_spec::ModelSpec::parse(
             contract::CONTRACT_JSON.as_bytes(),
@@ -64,6 +170,8 @@ impl Adapter {
         }
         Ok(Self {
             parallax,
+            noo: None,
+            scene: None,
             requested_mode: 0,
             policy: None,
             audit_start,
@@ -89,6 +197,11 @@ impl Adapter {
     }
     pub fn reset(&mut self) {
         self.policy = None;
+        self.scene = None;
+        if let Some(noo) = &mut self.noo {
+            noo.stock.clear();
+            noo.route_id = 0;
+        }
         self.requested_mode = 0;
         self.lane_audit = None;
         self.previous_desire.fill(0.0);
@@ -148,7 +261,9 @@ impl Adapter {
         };
         let scalars = 12
             + self.extra.len()
-            + if self.parallax {
+            + if self.noo.is_some() {
+                px::Profile::NooV8.packed_count() - px::BASE
+            } else if self.parallax {
                 crate::parallax::MOTION
             } else {
                 0
@@ -187,7 +302,7 @@ impl Adapter {
         sample: Option<crate::parallax::Sample>,
     ) {
         self.requested_mode = sample
-            .and_then(|s| s.pack(frame, &mut packed[12..]))
+            .and_then(|s| s.pack(frame, packed.get_mut(px::BASE..px::SPEED)?))
             .unwrap_or(0);
     }
     pub fn parse(
@@ -197,6 +312,10 @@ impl Adapter {
     ) -> Result<DrivingPrediction, Error> {
         self.lane_audit = None;
         self.policy = None;
+        self.scene = None;
+        if let Some(noo) = &mut self.noo {
+            noo.stock.clear();
+        }
         let mode = std::mem::take(&mut self.requested_mode);
         deadline.remaining()?;
         if output.len() != self.output_count || !output.iter().all(|v| v.is_finite()) {
@@ -224,6 +343,12 @@ impl Adapter {
         deadline.remaining()?;
         if self.parallax {
             self.policy = crate::parallax::Action::decode(mode, output);
+            if self.policy.is_some() {
+                self.scene = px::Scene::decode(&output[px::ACTION_END..]);
+            }
+            if let Some(noo) = &mut self.noo {
+                noo.stock.extend_from_slice(base);
+            }
         }
         // Keep these logits out of DrivingPrediction, even for accepted frames.
         self.lane_audit = self
@@ -236,6 +361,96 @@ impl Adapter {
 #[cfg(test)]
 mod n16_tests {
     use super::*;
+
+    #[test]
+    fn grid8_map_requires_a_fresh_nonblank_render_of_the_requested_route() {
+        use openpilot_mapsd::output::{Map, MAP_BYTES};
+        let mut packed = vec![0.; px::Profile::NooV8.packed_count()];
+        let mut input = NooInput::default();
+        let route = 0x1234_5678_abcd_ef01;
+        let now = 1_000_000_000;
+        let mut command = [0.; 47];
+        command[10] = 1.;
+        command[46] = 0.25;
+        let mut map = Map {
+            route_id: route,
+            valid: true,
+            rendered_ns: now - 499_999_999,
+            image: vec![0; MAP_BYTES],
+        };
+        map.image[..2].copy_from_slice(&[0xcd, 0xab]);
+        map.image[MAP_BYTES - 1] = 0xff;
+        let current = (route, map.rendered_ns);
+        input.pack(&mut packed, 12., current, &command, Some(map.clone()), now);
+        assert_eq!(input.route_id, route);
+        assert_eq!(
+            &packed[px::ROUTE..px::COMMAND],
+            &[4660., 22136., 43981., 61185.]
+        );
+        assert_eq!(&packed[px::COMMAND..px::PIXELS], &command);
+        assert_eq!(packed[px::PIXELS], 43981.);
+        assert_eq!(*packed.last().unwrap(), 65280.);
+        // A new source can publish exactly the same geometry as the old one.
+        input.pack(
+            &mut packed,
+            12.,
+            (route, map.rendered_ns + 1),
+            &command,
+            Some(map.clone()),
+            now,
+        );
+        assert_eq!((input.route_id, input.rendered_ns), (0, 0));
+        assert!(packed[px::ROUTE..].iter().all(|x| *x == 0.));
+        for bad in [
+            None,
+            Some(Map {
+                route_id: route + 1,
+                ..map.clone()
+            }),
+            Some(Map {
+                route_id: 0,
+                ..map.clone()
+            }),
+            Some(Map {
+                rendered_ns: now - 500_000_000,
+                ..map.clone()
+            }),
+            Some(Map {
+                rendered_ns: now + 1,
+                ..map.clone()
+            }),
+            Some(Map {
+                valid: false,
+                ..map.clone()
+            }),
+            Some(Map {
+                image: vec![0; MAP_BYTES],
+                ..map.clone()
+            }),
+            Some(Map {
+                image: vec![1; MAP_BYTES - 1],
+                ..map.clone()
+            }),
+        ] {
+            packed[px::SPEED..].fill(1.);
+            input.pack(&mut packed, 6., current, &command, bad, now);
+            assert_eq!(input.route_id, 0);
+            assert_eq!(packed[px::SPEED], 6.);
+            assert!(packed[px::ROUTE..].iter().all(|x| *x == 0.));
+        }
+        input.pack(
+            &mut packed,
+            f32::NAN,
+            current,
+            &command,
+            Some(map.clone()),
+            now,
+        );
+        assert!(packed[px::SPEED..].iter().all(|x| *x == 0.));
+        command[0] = f32::NAN;
+        input.pack(&mut packed, 1., current, &command, Some(map), now);
+        assert!(packed[px::ROUTE..].iter().all(|x| *x == 0.));
+    }
 
     #[test]
     fn springbok_sends_no_navigation_and_reads_the_entire_graph() {

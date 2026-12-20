@@ -672,19 +672,11 @@ test('Jetson telemetry updates in place, preserves zero and clears missing or st
   assert.deepEqual(values(), empty);
 });
 
-test('Parallax is a parked Jetson choice and can restore LS2 without a working host', async t => {
+test('retired profile cannot be selected from older servers and can restore LS2 offline', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson };
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
   const id = 'parallax-personal-v3104', ls2 = 'ls2-nav-v2-a0';
-  const priorConfirm = globalThis.confirm;
-  t.after(() => { if (priorConfirm) globalThis.confirm = priorConfirm; else delete globalThis.confirm; });
-  let confirmed = false;
-  globalThis.confirm = message => {
-    assert.match(message, /NX4 CCNC/);
-    assert.match(message, /does not restore custom patches/);
-    return confirmed;
-  };
   const candidate = { id, name: 'Parallax Personal 3.10.4', noo: false, sha256: '7'.repeat(64) };
   const library = (requested, parked, current = false) => ({
     ...data, models: [...data.models, candidate],
@@ -701,56 +693,37 @@ test('Parallax is a parked Jetson choice and can restore LS2 without a working h
     return { library: library(body.action === 'orin', true) };
   };
   const orin = () => cardSelect(editor, 'jetson');
-  const full = library(false, true);
-  Object.assign(full.orin_models[1], { available: false, blocked_reason: 'orin_cache_full' });
-  renderLibrary(full, true);
-  assert.ok(rows(editor).some(e => /Parallax Personal.*6 or more engines/.test(e.textContent)));
-  assert.ok(orin().children[1].disabled);
-  assert.equal(orin().value, ls2);
-  orin().value = id;
-  await orin().events.change();
-  assert.deepEqual(calls, []);
-  renderLibrary(library(false, false), true);
-  for (const kind of ['internal', 'egpu']) {
-    assert.ok(!cardSelect(editor, kind).children.some(option => option.value === id));
+  for (const parked of [true, false]) {
+    renderLibrary(library(false, parked), true);
+    for (const kind of ['internal', 'egpu', 'jetson']) {
+      assert.ok(!cardSelect(editor, kind).children.some(option => option.value === id));
+    }
+    orin().value = id;
+    await orin().events.change();
+    assert.equal(orin().value, ls2);
+    assert.deepEqual(calls, []);
   }
-  assert.ok(orin().children[1].disabled);
-  orin().value = id;
-  await orin().events.change();
-  assert.deepEqual(calls, []);
-  renderLibrary(library(false, true));
-  assert.match(orin().children[1].textContent, /NOO not supported/);
-  assert.ok(rows(editor).some(e => e.textContent.includes('NX4 CCNC')));
-  orin().value = id;
-  await orin().events.change();
-  assert.equal(orin().value, ls2);
-  assert.deepEqual(calls, []);
-  confirmed = true;
-  orin().value = id;
-  await orin().events.change();
-  assert.equal(orin().value, id);
-  assert.ok(rows(editor).some(e => e.textContent.includes('Restart the comma and Jetson')));
   const restore = () => rows(editor).find(e => e.tag === 'button' && e.textContent.includes('LS2 Nav'));
   renderLibrary(library(true, false, true));
   assert.ok(restore().disabled);
   await restore().events.click();
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 0);
   renderLibrary(library(true, true, true));
   await restore().events.click();
   assert.equal(orin().value, ls2);
-  assert.deepEqual(calls, [{ action: 'orin', model: id }, { action: 'restore_orin', model: id }]);
+  assert.deepEqual(calls, [{ action: 'restore_orin', model: id }]);
 });
 
 test('NX4 keeps CCNC, blocks missing links and restores V8 after a local Parallax selection', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
-  const id = 'parallax-personal-v3104', base = 'n16-kr-v8';
+  const id = 'parallax407', base = 'n16-kr-v8';
   const library = (requested, current) => ({
     ...data, orin_model: requested ? id : base,
     orin_models: [{ id: base, name: 'N16 KR V8', available: true },
-      { id, name: 'Parallax Personal 3.10.4', available: true }, data.models[0]],
-    parallax: { local: true, parked: true, base, requested, current },
+      { id, name: 'Parallax 4.0.7', available: true }, data.models[0]],
+    parallax: { local: true, park_switch: true, parked: true, base, requested, current, requested_id: requested ? id : null },
   });
   const calls = [], prompts = [], notices = [];
   let accept = false;
@@ -771,28 +744,28 @@ test('NX4 keeps CCNC, blocks missing links and restores V8 after a local Paralla
   Object.assign(blocked.orin_models[1], { available: false, blocked_reason: 'nx4_link_required' });
   renderLibrary(blocked, true);
   assert.ok(orin().children[1].disabled);
-  assert.match(content(), /Official installation is disabled/);
+  assert.match(orin().children[1].textContent, /Grid8 engine and CCNC/);
   assert.doesNotMatch(content(), /replaces the active host/);
   await choose(id);
   assert.deepEqual(prompts, []);
   renderLibrary(library(false, false));
-  assert.match(content(), /keeps Jetson V8 and NX4 CCNC/);
+
   await choose(id);
-  assert.match(prompts[0], /NOO is unsupported/);
-  assert.match(prompts[0], /restart only the comma 4/);
+  assert.match(prompts[0], /no navigation input/);
+  assert.doesNotMatch(prompts[0], /restart/);
   assert.doesNotMatch(prompts[0], /replaces the active host/);
   assert.equal(orin().value, base);
   assert.deepEqual(calls, []);
   accept = true;
   await choose(id);
   assert.equal(orin().value, id);
-  assert.match(content(), /restart only the comma 4/);
+  assert.doesNotMatch(content(), /restart only the comma 4/);
   assert.doesNotMatch(content(), /Restart the comma and Jetson/);
   renderLibrary(library(true, true));
   await rows(editor).find(e => e.tag === 'button' && e.textContent.includes('N16 KR V8')).events.click();
   assert.equal(orin().value, base);
   assert.equal(notices.length, 2);
-  for (const notice of notices) assert.match(notice, /restart only the comma 4/);
+  for (const notice of notices) assert.doesNotMatch(notice, /restart/);
   renderLibrary(library(false, false));
   await choose('n16');
   assert.deepEqual(calls, [{ action: 'orin_nx4', model: id }, { action: 'restore_orin', model: id }, { action: 'orin', model: 'n16' }]);
@@ -802,12 +775,12 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
   const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
-  const px = { id: 'parallax-personal-v3104', name: 'Parallax Personal 3.10.4', sha256: '7'.repeat(64), available: true };
+  const px = { id: 'parallax407', name: 'Parallax 4.0.7', sha256: '7'.repeat(64), available: true };
   const base = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav', sha256: '2'.repeat(64), available: true };
   const host = { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256: base.sha256 };
   const library = (requested, current, parked = true) => ({
     ...data, orin_model: requested ? px.id : base.id, orin_models: [base, px],
-    parallax: { park_switch: true, local: true, base: base.id, parked, requested, current },
+    parallax: { park_switch: true, local: true, base: base.id, parked, requested, current, current_id: current ? px.id : null, requested_id: requested ? px.id : null },
   });
   const pick = () => cardSelect(editor, 'jetson');
   const retry = () => rows(editor).find(e => e.textContent === 'Retry model switch');
@@ -818,7 +791,7 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
     return { library: library(body.action === 'orin_nx4', false) };
   };
   globalThis.confirm = prompt => {
-    assert.match(prompt, /Switch to Parallax Personal 3.10.4 now/);
+    assert.match(prompt, /Parallax 4.0.7/);
     assert.doesNotMatch(prompt, /restart|next boot/i);
     return true;
   };
@@ -838,7 +811,7 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
   assert.deepEqual(calls, Array(2).fill({ action: 'orin_nx4', model: px.id }));
   renderLibrary(library(true, true), false, host);
   assert.match(content(), /Waiting for model switch/);
-  const ready = { ...host, sha256: px.sha256 };
+  const ready = { ...host, sha256: px.sha256, grid8_profile: px.id, orin_nx4_mode: px.id };
   renderLibrary(library(true, true), false, ready);
   assert.match(content(), /Running model matches/);
   assert.equal(retry(), undefined);
@@ -864,4 +837,81 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
   pending.parallax.switch_error = 'orin_engine_unavailable';
   renderLibrary(pending, false, ready);
   assert.match(content(), /Prepared engine unavailable/);
+});
+
+test('Grid8 shared SHA needs a fresh verified policy, park and explicit consent', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const sha256 = 'a'.repeat(64);
+  const px = { id: 'parallax407', name: 'Parallax 4.0.7', sha256, available: true, noo: false };
+  const noo = { id: 'springbock_noo_v8', name: 'Springbock NOO v8', sha256, available: true, noo: true };
+  const lib = { ...data, orin_model: noo.id, orin_models: [px, noo],
+    parallax: { park_switch: true, local: true, parked: true, requested: true, current: true, requested_id: noo.id, current_id: noo.id } };
+  const host = { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256, orin_nx4_mode: noo.id };
+  const content = () => editor.children[0].children.map(e => e.textContent).join(' ');
+  const pick = () => cardSelect(editor, 'jetson');
+  const change = async id => { pick().value = id; await pick().events.change(); };
+  const calls = [];
+  globalThis.postJson = async (_, body) => { calls.push(body); return { library: lib }; };
+  globalThis.showAppToast = () => {};
+  renderLibrary(lib, true, host);
+  assert.doesNotMatch(content(), /Running model matches|running: Springbock/);
+  renderLibrary(lib, false, { ...host, grid8_profile: px.id });
+  assert.doesNotMatch(content(), /Running model matches|running: Parallax/);
+  host.grid8_profile = noo.id;
+  renderLibrary(lib, false, host);
+  assert.match(content(), /Running model matches/);
+  assert.match(content(), /running: Springbock NOO v8/);
+  assert.doesNotMatch(content(), /3\.10\.4/);
+  renderLibrary(lib, false, { ...host, fresh: false });
+  assert.doesNotMatch(content(), /Running model matches|running: Springbock/);
+  renderLibrary(lib, true, host);
+  globalThis.confirm = message => { assert.match(message, /4\.0\.7/); return false; };
+  await change(px.id);
+  assert.equal(pick().value, noo.id);
+  assert.deepEqual(calls, []);
+  globalThis.confirm = () => true;
+  await change(px.id);
+  assert.deepEqual(calls, [{ action: 'orin_nx4', model: px.id }]);
+  globalThis.confirm = message => { assert.match(message, /navigation route/); return true; };
+  await change(noo.id);
+  assert.deepEqual(calls.at(-1), { action: 'orin_nx4', model: noo.id });
+  lib.parallax.failed = true;
+  renderLibrary(lib, false, host);
+  assert.match(content(), /Model switch failed/);
+  assert.doesNotMatch(content(), /Running model matches|Waiting for model switch/);
+  const again = () => rows(editor).find(e => e.textContent === 'Retry model switch');
+  assert.ok(again());
+  lib.parallax.legacy_official = true;
+  renderLibrary(lib, false, host);
+  assert.match(content(), /restart both devices/);
+  assert.equal(again(), undefined);
+  lib.parallax.failed = lib.parallax.legacy_official = false;
+  noo.available = false;
+  renderLibrary(lib, true, host);
+  await change(noo.id);
+  lib.parallax.parked = false;
+  renderLibrary(lib, true, host);
+  await change(px.id);
+  assert.equal(calls.length, 2);
+});
+
+
+test('retired Jetson policy can only restore the base server', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const retired = 'parallax-personal-v3104';
+  const sha256 = 'b'.repeat(64);
+  const lib = { ...data, orin_model: 'n16', orin_models: [{ id: 'n16', name: 'N16 Nav', available: true },
+    { id: 'parallax407', name: 'Parallax 4.0.7', available: false, sha256 }],
+    parallax: { local: true, park_switch: true, parked: true, base: 'n16', requested: false, current: true, current_id: retired } };
+  const calls = [];
+  globalThis.postJson = async (_, body) => { calls.push(body); return { library: lib }; };
+  globalThis.showAppToast = () => {};
+  renderLibrary(lib, true, { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256, orin_nx4_mode: 'parallax' });
+  assert.ok(cardSelect(editor, 'jetson').children.every(o => o.value !== retired));
+  await rows(editor).find(e => e.textContent.startsWith('Restore previous Jetson choice')).events.click();
+  assert.deepEqual(calls, [{ action: 'restore_orin', model: retired }]);
 });

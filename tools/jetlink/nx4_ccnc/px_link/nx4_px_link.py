@@ -1,4 +1,4 @@
-"""Optional USB v2 selector for the local NX4 memfix release only."""
+"""USB v2 Grid8 selector for the protected NX4 memfix release only."""
 import hashlib
 import json
 import os
@@ -12,24 +12,30 @@ import sys
 
 HOST = Path('/opt/carrot-jetlink')
 V8 = '84087a5b78118acc40234bfd8ef64235421f1aab'
-PX = 'c335f5e14a242a2ea9f72f8769b19626d6877173'
 BASE = HOST / 'releases' / (V8 + '-memfix')
 TOOLS = BASE / 'tools/jetlink'
-ADDON = TOOLS / 'nx4_px_v1'
-CANDIDATE = Path('/run/carrot-data/nx4-px-3104-1220/candidate')
-RUNTIME = CANDIDATE / 'runtime'
-CACHE = CANDIDATE / 'cache'
+ADDON = TOOLS / 'nx4_grid8_v1'
+DATA = Path('/run/carrot-data')
+STORE = DATA / 'nx4-grid8'
 MODEL = '74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9'
+SIZE = 766236295
 SPEC = '50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900'
-ONNX = CACHE / 'models' / (MODEL[:16] + '.onnx')
-PLAN = CACHE / 'engines' / (MODEL[:16] + '.trt10.3.0.Orin-sm87.plan')
-LARGE = {ONNX: MODEL, PLAN: '430533671259d303b3a68705121b477ec9d1b6ca940964423b093bafe10b309d'}
+TAG = 'trt10.3.0.Orin-sm87'
+ENGINE = Path('cache/engines') / (MODEL[:16] + '.' + TAG + '.plan')
+GRAPH = 'openpilot/selfdrive/modeld/jetlink/jetson_model.json'
+LIB = 'third_party/jetlink/jetlink'
 AUX = {'ccnc_lane_aux.py': 'acbe9f5c8be75e498c12afae793e59455f0f76dad92e58d962de65b88beb08b0',
        'lane_strip_v4.onnx': '4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb'}
+PX = 'parallax407'
+NOO = 'springbock_noo_v8'
+WIRE = {PX: 'carrot_parallax_v407_grid8', NOO: 'carrot_springbock_noo_v8_px407_grid8'}
+SOURCES = {PX: '4118bbfde0cc1e13729d9d25672e9e75acd39d21', NOO: '70aafcf42002c02c6d75364876b08ebaa63cc92a'}
+MANIFESTS = {PX: 'c94ce55290902f3b5b6a596ff3c8193bf4b80d75328d5c380507a7c15c99400c',
+             NOO: '282f41f6f8eec97faa605a09c078c1e5c50983cf5d9d78f0822ed602305c4562'}
 CAP = 'tuna_nx4_px_v1'
+READY = 'tuna_nx4_grid8_v1'
 SELECT = 'tuna_nx4_select_v1'
 PARKED = 'tuna_nx4_parked'
-WIRE = 'carrot_parallax_v3104'
 BASE_ARGS = ['--backend', 'trt', '--transport', 'usb', '--cache', str(HOST / 'cache'),
              '--control-socket', '/run/carrot-jetlink/control.sock']
 
@@ -54,59 +60,101 @@ def check_gate():
   require((HOST / 'current').resolve(strict=True) == BASE and (BASE / 'SOURCE_COMMIT').read_text().strip() == V8,
           'not the NX4 memfix release')
   require((HOST / 'boot-update-required').is_file() and (HOST / 'protected-runtime.json').is_file()
-          and json.loads(Path('/run/carrot-storage.json').read_bytes())['state'] == 'protected', 'storage/gate')
+          and json.loads(Path('/run/carrot-storage.json').read_bytes())['state'] == 'protected'
+          and DATA.is_mount() and not DATA.is_symlink(), 'storage/gate')
   ready = json.loads(Path('/run/carrot-jetlink-boot-ready.json').read_bytes())
   require(ready['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
           and ready['source_commit'] == V8, 'V8 boot not approved')
   for name in ('transaction.json', 'pending.json'):
-    require(not (HOST / 'updates' / name).exists(), 'update pending')
-
-
-def marks():
-  # The root-owned record binds the two large SHA-checked files across restarts.
-  # ctime also changes on a same-length rewrite with restored mtime.
-  result = {}
-  for path in LARGE:
-    st = path.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, path)
-    result[path.name] = [st.st_ino, st.st_size, st.st_ctime_ns]
-  return result
-
-
-def validate(*, installing=False, full=False):
-  check_gate()
-  uid = pwd.getpwnam('jetlink').pw_uid
-  for p in (CANDIDATE, RUNTIME, CACHE, CACHE / 'models', CACHE / 'engines', CACHE / 'ccnc_models'):
-    require(p.resolve(strict=True) == p and p.is_dir() and p.stat().st_uid == uid, p)
+    require(not os.path.lexists(HOST / 'updates' / name), 'update pending')
   for name, sha in AUX.items():
     require(digest(TOOLS / name) == sha, name)
-  manifest = CANDIDATE / 'nx4-manifest.json'
-  require(digest(manifest) == '593869c0a50dadf48f200edf501da8366ac11954a08380002c32b538245ec6df', manifest)
+
+
+def trusted(path):
+  st = path.lstat()
+  require(path.resolve(strict=True) == path and st.st_uid == 0 and not st.st_mode & 0o022
+          and (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)), path)
+  return st
+
+
+def mark(path):
+  st = trusted(path)
+  require(stat.S_ISREG(st.st_mode) and st.st_size > 0, path)
+  return [st.st_ino, st.st_size, st.st_ctime_ns]
+
+
+def inventory(runtime):
+  return {str(p.relative_to(runtime)): 'link:' + os.readlink(p) if p.is_symlink() else digest(p)
+          for p in runtime.rglob('*') if p.is_symlink() or not p.is_dir()}
+
+
+def check_runtime(root, mode):
+  folder = root / mode
+  runtime = folder / 'runtime'
+  manifest = folder / 'nx4-manifest.json'
+  require(digest(manifest) == MANIFESTS[mode], manifest)
   files = json.loads(manifest.read_bytes())['files']
+  require(inventory(runtime) == files, 'Grid8 runtime changed: ' + mode)
+  require((runtime / 'SOURCE_COMMIT').read_text().strip() == SOURCES[mode], 'Grid8 source')
+  for name, sha in AUX.items():
+    require(files[LIB + '/server/' + name] == sha, name)
+  for p in (folder, manifest, runtime, *runtime.rglob('*')):
+    if not p.is_symlink():
+      trusted(p)
+
+
+def runtime_marks(root, mode):
+  runtime = root / mode / 'runtime'
+  files = ['tools/jetlink/server.py', 'SOURCE_COMMIT', GRAPH, 'openpilot/selfdrive/modeld/parallax/heads/parallax_v4.npz',
+           LIB + '/parallax_wire.py', LIB + '/server/session.py', *(LIB + '/server/' + name for name in AUX)]
+  for name in ('turn.plan', 'curb.plan'):
+    key = LIB + '/' + name
+    if mode == NOO:
+      files.append(key)
+    else:
+      require(not os.path.lexists(runtime / key), 'unexpected NOO engine')
+  return {key: mark(runtime / key) for key in files}
+
+
+def validate(mode, *, full=False, root=None):
+  root = STORE if root is None else root
+  check_gate()
+  require(mode in WIRE, 'unknown Grid8 profile')
+  for p in (root, root / 'cache', root / 'cache/engines', root / 'cache/models', root / 'prepared.json', root / mode):
+    trusted(p)
+  aux = root / 'ccnc_models'
+  require(aux.resolve(strict=True) == aux and aux.is_dir() and aux.stat().st_uid == pwd.getpwnam('jetlink').pw_uid, aux)
+  plan = root / ENGINE
+  proof = json.loads((root / 'prepared.json').read_bytes())
+  require(proof['plan'] == mark(plan) and proof['profiles'][mode] == runtime_marks(root, mode),
+          'Grid8 artifacts changed; prepare again')
+  require(list(plan.parent.glob('*.plan')) == [plan] and not any((root / 'cache/models').iterdir()), 'mixed cache')
+  sidecar = plan.with_suffix('.json')
+  preload = root / 'cache/last-loaded.json'
+  trusted(sidecar)
+  trusted(preload)
+  meta = json.loads(sidecar.read_bytes())
+  spec = meta['spec']
+  require(meta['backend'] == 'trt' and meta['trt_version'] == '10.3.0' and meta['device'] == 'Orin-sm87'
+          and hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest() == SPEC
+          and spec == json.loads((root / mode / 'runtime' / GRAPH).read_bytes()), 'Grid8 engine contract')
+  require(json.loads(preload.read_bytes()) == {'sha256': MODEL, 'frame_skip': 4, 'backend': 'trt'}, 'Grid8 preload')
   if full:
-    inventory = {str(p.relative_to(RUNTIME)): 'link:' + os.readlink(p) if p.is_symlink() else digest(p)
-                 for p in RUNTIME.rglob('*') if p.is_symlink() or not p.is_dir()}
-    require(inventory == files, 'NX4 runtime changed')
-  else:
-    for key in ('tools/jetlink/server.py', 'third_party/jetlink/jetlink/server/session.py',
-                'third_party/jetlink/jetlink/server/ccnc_lane_aux.py', 'third_party/jetlink/jetlink/server/lane_strip_v4.onnx'):
-      require(digest(RUNTIME / key) == files[key], key)
-  require((RUNTIME / 'SOURCE_COMMIT').read_text().strip() == PX, 'PX source')
-  require(digest(PLAN.with_suffix('.json')) == '59158916339005a8d0447f9797f056f6d004d297fbb017e5605ba73af6148ebb',
-          'PX engine metadata')
-  require(list((CACHE / 'engines').glob('*.plan')) == [PLAN] and list((CACHE / 'models').glob('*.onnx')) == [ONNX],
-          'mixed PX cache')
-  last = CACHE / 'last-loaded.json'
-  require(not last.is_symlink() and json.loads(last.read_bytes()) == {
-    'sha256': MODEL, 'frame_skip': 4, 'backend': 'trt'}, 'PX preload')
-  initial = marks()
-  if installing:
-    for path, sha in LARGE.items():
-      require(digest(path) == sha, path)
-    require(initial == marks(), 'PX files changed during check')
-  else:
-    require(initial == json.loads((ADDON / 'verified.json').read_bytes()), 'PX model or plan changed')
-  return initial
+    check_runtime(root, mode)
+    require(digest(plan) == proof['sha256'], 'Grid8 plan checksum')
+
+
+def available():
+  ready = []
+  for mode in WIRE:
+    try:
+      validate(mode)
+    except Exception as exc:
+      print('NX4 unavailable:', mode, exc, flush=True)
+    else:
+      ready.append(mode)
+  return ready
 
 
 class Switch(BaseException):
@@ -126,12 +174,15 @@ def request(msg):
 
 def session_type(parent, protocol, usb_type, mode, link_error):
   msg = protocol.Msg
-  px = mode == 'parallax'
+  grid = mode in WIRE
+  require(grid or mode == 'base', 'unexpected runtime')
 
   class Selector(parent):
     _offer = None
-    _eligible = False
+    _nonce = None
+    _nx4_policy = False
     _driving = False
+    _lane_ok = _forecast_ok = _observed = False
 
     def _usb2(self):
       transport = getattr(self.t, 'transport', self.t)
@@ -139,29 +190,66 @@ def session_type(parent, protocol, usb_type, mode, link_error):
               and getattr(transport, 'peer', None) == 'usb')
 
     def on_infer(self, packet):
-      # The PX wrapper can assemble a chunked frame inside its own handle().
+      # The candidate may assemble a chunked frame inside its own handle().
       self._offer = None
       self._driving = True
       return super().on_infer(packet)
 
+    def _start_ccnc(self):
+      super()._start_ccnc()
+      if mode != PX or self._ccnc is None:
+        return
+      from jetlink.server import ccnc_lane_aux as aux
+      worker = self._ccnc
+      send = worker.send
+      self._lane_ok = self._forecast_ok = self._observed = False
+
+      def observe(kind, seq, parts):
+        send(kind, seq, parts)
+        if kind == aux.RESPONSE and not self._lane_ok and self._ccnc is worker:
+          head = aux.decode(parts[0])[0]
+          if head.get('ok') is True and {o['name'] for o in head['outputs']} == {'color', 'type'}:
+            self._lane_ok = True
+            self._report_probe()
+
+      worker.send = observe
+
+    def _report_probe(self):
+      if self._lane_ok and self._forecast_ok and not self._observed:
+        self._observed = True
+        print('NX4_GRID8_PX407_CCNC_OK', flush=True)
+
+    def _send(self, kind, seq, parts=(), flags=0):
+      result = super()._send(kind, seq, parts, flags)
+      # Keep the evidence in the boot journal. Never write to disk per frame.
+      if (mode == PX and kind == msg.INFER_RESP and self._nx4_policy and not self._forecast_ok
+          and protocol.unpack_infer_resp(parts[0])[1] == protocol.Status.OK
+          and len(parts) >= 2 and len(parts[1]) > 2066 and parts[1][2066] in (1, 2)):
+        self._forecast_ok = True
+        self._report_probe()
+      return result
+
     def _send_json(self, kind, seq, obj, flags=0):
+      if kind == msg.HELLO_RESP and grid and not self._usb2():
+        self._nx4_policy = self._parallax_negotiated = False
+        obj = {key: v for key, v in obj.items() if key != WIRE[mode]}
       if kind == msg.HELLO_RESP and self._usb2():
-        # V8 CarrotSession adds both AUX flags one level later, from this same worker.
-        aux = (obj.get('carrot_aux_v1') is True and obj.get('carrot_aux_v2') is True
-               and obj.get(WIRE) == SPEC) if px else self.lane_aux.enabled
-        if aux:
-          try:
-            validate()
-          except Exception as exc:
-            print('NX4 selector unavailable:', exc, flush=True)
-            if px and not self._driving:
-              raise Switch('base') from exc
-          else:
-            obj = {**obj, CAP: mode}
-            if self._eligible:
-              self._offer = seq
-        elif px and obj.get(WIRE) == SPEC and not self._driving:
-          raise Switch('base')
+        # The V8 wrapper adds both AUX flags one level later from this same worker.
+        aux = (obj.get('carrot_aux_v1') is True and obj.get('carrot_aux_v2') is True) if grid else self.lane_aux.enabled
+        ready = available() if aux else []
+        if grid:
+          self._nx4_policy = self._nx4_policy and mode in ready and obj.get(WIRE[mode]) == SPEC
+          if not self._nx4_policy:
+            obj = {key: v for key, v in obj.items() if key != WIRE[mode]}
+            self._parallax_negotiated = False
+          if mode not in ready and not self._driving:
+            raise Switch('base')
+        # A request for a different policy still needs to discover the current
+        # runtime and get back to V8. Only ENGINE_REQ requires a matching echo.
+        if aux or grid:
+          obj = {**obj, CAP: mode, READY: ready}
+          if self._nonce:
+            self._offer = (seq, self._nonce, ready)
       return super()._send_json(kind, seq, obj, flags)
 
     def handle(self, packet):
@@ -172,70 +260,93 @@ def session_type(parent, protocol, usb_type, mode, link_error):
       elif kind == msg.HELLO_REQ:
         obj = request(packet)
         client = obj.get('client')
-        self._eligible = isinstance(client, dict) and SELECT not in obj and PARKED not in obj
-        target = obj.get(SELECT)
-        if (previous is not None and packet.seq > previous and self._usb2()
-            and obj.get(PARKED) is True and target == ('base' if px else 'parallax')):
-          if not px:
+        client = client if isinstance(client, dict) else {}
+        nonce = client.get('nonce')
+        if client.get('name') != 'jetlinkd-rs' or not isinstance(nonce, str) or not nonce:
+          nonce = None
+        self._nx4_policy = False
+        self._nonce = None
+        if SELECT in obj or PARKED in obj:
+          target = obj.get(SELECT)
+          if (not previous or not self._usb2() or packet.seq != previous[0] + 1 or nonce != previous[1]
+              or obj.get(PARKED) is not True or target == mode or (target != 'base' and target not in previous[2])):
+            return self._error(packet.seq, 'nx4_invalid_switch')
+          if target != 'base':
             try:
-              validate()
+              validate(target)
             except Exception as exc:
               return self._error(packet.seq, 'nx4_unavailable', str(exc))
           if self._driving:
-            # _serve closes this USB transport and opens a fresh session with the
-            # same engine. Never carry this request or its parked flag across.
+            # Neither a target nor parking permission survives this disconnect.
             raise link_error('NX4 requires a fresh USB session after inference')
           raise Switch(target)
+        self._nonce = nonce
+        policies = {k: v for k, v in client.items() if k.startswith(('carrot_parallax_', 'carrot_springbock_noo_'))}
+        self._nx4_policy = bool(grid and nonce and self._usb2() and policies == {WIRE[mode]: SPEC})
       elif kind == msg.ENGINE_REQ:
         obj = request(packet)
-        if px:
-          if (not self._usb2() or not self._parallax_negotiated or self._ccnc is None
-              or obj.get('sha256') != MODEL or obj.get('nbytes') != 766236295 or obj.get('frame_skip', 4) != 4):
+        if grid:
+          if (not self._usb2() or not self._nx4_policy or not self._parallax_negotiated or self._ccnc is None
+              or obj.get('sha256') != MODEL or obj.get('nbytes') != SIZE or obj.get('frame_skip', 4) != 4):
             return self._error(packet.seq, 'nx4_px_contract')
-        elif str(obj.get('sha256', '')).lower().startswith(MODEL[:16]):
+          try:
+            validate(mode)
+          except Exception as exc:
+            return self._error(packet.seq, 'nx4_unavailable', str(exc))
+        elif not obj or str(obj.get('sha256', '')).lower().startswith(MODEL[:16]):
           return self._error(packet.seq, 'nx4_px_separate_cache')
-      elif px and kind in (msg.UPLOAD_CHUNK, msg.UPLOAD_DONE):
+      elif grid and kind in (msg.UPLOAD_CHUNK, msg.UPLOAD_DONE):
         return self._error(packet.seq, 'nx4_px_prebuilt_only')
       return super().handle(packet)
 
   return Selector
 
 
+def serve(server):
+  try:
+    return server.main()
+  except Switch as switch:
+    target, = switch.args
+    if target == 'base':
+      print('NX4 returning to V8', flush=True)
+      return 0  # Restart=always starts the original V8 boot gate.
+    require(target in WIRE, 'unexpected target')
+    print('NX4 switching to', target, flush=True)
+    os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), target])
+
+
 def attach(server, parent, protocol):
   # Called only by the local V8 entry point after its unmodified boot gate.
   from jetlink.transport.usbbulk import UsbBulkTransport
   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and sys.argv[1:] == BASE_ARGS, 'service arguments')
-  validate(full=True)
+  check_gate()
   server.Session = session_type(parent, protocol, UsbBulkTransport, 'base', server.LinkError)
-
-  def run():
-    try:
-      return server.main()
-    except Switch as switch:
-      require(switch.args == ('parallax',), 'unexpected target')
-      print('NX4 switching to separate Parallax runtime', flush=True)
-      os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), 'parallax'])
-
-  return run
+  return lambda: serve(server)
 
 
-def parallax():
+def grid8(mode):
   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and Path(__file__).resolve() == ADDON / 'nx4_px_link.py',
           'installed selector required')
-  validate(full=True)
-  os.chdir(RUNTIME)
-  os.environ.update(CCNC_AUX_MODEL_DIR=str(CACHE / 'ccnc_models'), CCNC_AUX_GPU='0', JETLINK_CACHE=str(CACHE))
-  # Import classes only. Never call the candidate's updater, stock boot or CAN driver setup.
-  entry = RUNTIME / 'tools/jetlink/server.py'
-  sys.argv = [str(entry), '--backend', 'trt', '--transport', 'usb', '--cache', str(CACHE)]
+  validate(mode)
+  check_runtime(STORE, mode)
+  runtime = STORE / mode / 'runtime'
+  cache = STORE / 'cache'
+  os.chdir(runtime)
+  os.environ.update(CCNC_AUX_MODEL_DIR=str(STORE / 'ccnc_models'), CCNC_AUX_GPU='0', JETLINK_CACHE=str(cache),
+                    OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1')
+  # Only import classes, never a candidate updater, stock boot or CAN driver setup.
+  entry = runtime / 'tools/jetlink/server.py'
+  sys.argv = [str(entry), '--backend', 'trt', '--transport', 'usb', '--cache', str(cache)]
   ns = runpy.run_path(str(entry))
+  from jetlink import parallax_wire as px
   from jetlink.transport.usbbulk import UsbBulkTransport
+  require(px.CAPABILITY == WIRE[mode] and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
   server = ns['server']
-  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, 'parallax', server.LinkError)
+  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError)
 
   class PrebuiltHost(server.EngineHost):
     def _load_engine(self, artifact):
-      require(artifact == PLAN, 'unexpected engine path')
+      require(artifact == STORE / ENGINE, 'unexpected engine path')
       try:
         return super()._load_engine(artifact)
       except Exception as exc:
@@ -251,18 +362,13 @@ def parallax():
       finally:
         if job.state != 'ready':
           print('NX4 engine load failed; returning to V8', flush=True)
-          # main() handles SIGINT with USB, control and GPU cleanup. Restart=always starts V8.
           os.kill(os.getpid(), signal.SIGINT)
 
   server.EngineHost = PrebuiltHost
   ns['health_worker']()
-  try:
-    return server.main()
-  except Switch:
-    print('NX4 returning to V8', flush=True)
-    return 0
+  return serve(server)
 
 
 if __name__ == '__main__':
-  require(sys.argv[1:] == ['parallax'], 'not a standalone server')
-  raise SystemExit(parallax())
+  require(len(sys.argv) == 2 and sys.argv[1] in WIRE, 'not a standalone server')
+  raise SystemExit(grid8(sys.argv[1]))
