@@ -33,7 +33,8 @@
 //!   as the path leaves the lane (a turn or a lane change the model has begun),
 //!   and as the car's offset or the width stops being plausible.
 //! * The push itself changes by at most `OUT_RATE`; `RELEASE_RATE` when the
-//!   driver steers, a turn, lane change or ATC starts or the path leaves the lane.
+//!   path leaves the lane. An explicit override fades only the push already
+//!   applied, over at most half a second.
 //! * A path within 5 cm of the centre is left alone.
 //!
 //! Never away from the centre: the pursuit looks at the path 2 s ahead, and in
@@ -107,9 +108,11 @@ const ACCEL_TAU_S: f64 = 0.5;
 const ACCEL_RATE_MAX: f64 = 0.4;
 const RAMP_IN_S: f64 = 1.5;
 const RAMP_OUT_S: f64 = 0.7;
+/// TUNA's half-second release at 100 Hz for driver steering, manoeuvres and off.
+const OVERRIDE_STEPS: u32 = 50;
 /// The same limit on what is finally added, ramps included.
 const OUT_RATE: f64 = 0.25;
-/// The same two as the correction lets go of a turn, a lane change or the driver.
+/// The same two as the path leaves the lane or the road gate closes.
 const RELEASE_TAU_S: f64 = 0.15;
 const RELEASE_RATE: f64 = 1.;
 /// The limits above do not get slower than at 50 %.
@@ -183,6 +186,7 @@ pub struct Centering {
     width: f64,
     /// 0..1: how far speed, curvature and `allowed` let the correction act.
     blend: f64,
+    override_steps_left: u32,
     integral: f64,
     /// m/s² asked for by the last believable lane, and the same smoothed.
     target: f64,
@@ -207,6 +211,7 @@ impl Default for Centering {
         Self {
             width: WIDTH_START,
             blend: 0.,
+            override_steps_left: 0,
             integral: 0.,
             target: 0.,
             smoothed: 0.,
@@ -231,21 +236,35 @@ impl Centering {
             *self = Self::default();
             return 0.;
         }
+        if !sample.allowed || sample.strength <= 0. {
+            // Don't follow a changing path while the driver or ATC owns it.
+            // Fade the actual output, even if the rate limiter was still
+            // catching up. Re-entry must not replay a pending target.
+            let steps = self.override_steps_left;
+            self.override_steps_left = steps.saturating_sub(1);
+            let remaining = f64::from(self.override_steps_left) / f64::from(steps.max(1));
+            self.accel *= remaining;
+            self.blend *= remaining;
+            self.smoothed = self.accel;
+            self.target = self.accel;
+            self.integral = 0.;
+            self.clear = false;
+            self.bend *= remaining;
+            self.hold = (self.hold - DT).max(0.);
+            return self.accel / sample.speed.max(MIN_SPEED).powi(2);
+        }
+        self.override_steps_left = OVERRIDE_STEPS;
         // Above 100 % the limits grow too (to 2×): a model that pulls back to
         // its own line hard needs more than 0.15 m/s².
         let scale = sample.strength.clamp(0., STRENGTH_MAX);
-        let reach = if scale > 0. && sample.limit.is_finite() {
+        let reach = if sample.limit.is_finite() {
             sample.limit.clamp(scale, STRENGTH_MAX)
         } else {
             scale
         };
-        let gate = if sample.allowed && scale > 0. {
-            rising(sample.speed, SPEED_RANGE)
-                * falling(sample.model_curvature.abs(), CURVATURE_RANGE)
-        } else {
-            0.
-        };
-        let lane = (scale > 0.).then(|| self.lane(sample)).flatten();
+        let gate = rising(sample.speed, SPEED_RANGE)
+            * falling(sample.model_curvature.abs(), CURVATURE_RANGE);
+        let lane = self.lane(sample);
         if let Some(lane) = &lane {
             self.bend += (lane.bend - self.bend) * DT / BEND_TAU_S;
             if self
@@ -268,7 +287,7 @@ impl Centering {
             .as_ref()
             .filter(|_| !held)
             .map_or(0., |lane| lane.trust);
-        // The driver steers, or a turn or a lane change begins: let go now.
+        // Release as the road gate closes or the path leaves the lane.
         let mut leaving = gate == 0.;
         if let Some(lane) = lane.as_ref().filter(|_| trust > 0.) {
             if gate > 0. {
@@ -298,8 +317,9 @@ impl Centering {
             // a lane half believed moves the target half as fast
             self.target += (push * staying * lane.plausible - self.target) * trust * DT / FRAME_S;
         }
+        let decay = (-DT / HOLD_S).exp();
         if trust < LINES_MIN {
-            self.target *= (-DT / HOLD_S).exp();
+            self.target *= decay;
         }
         self.target = self.target.clamp(-cap, cap);
         if gate == 0. {
@@ -321,7 +341,14 @@ impl Centering {
             self.smoothed = 0.;
             self.target = 0.;
         }
-        self.accel += (self.blend * self.smoothed - self.accel).clamp(-out, out);
+        let mut output = self.blend * self.smoothed;
+        if trust == 0. {
+            // A pending target can still grow the applied push after both
+            // lines disappear. Fade only what was actually being applied.
+            let held = self.accel * decay;
+            output = output.clamp(held.min(0.), held.max(0.));
+        }
+        self.accel += (output - self.accel).clamp(-out, out);
         self.road +=
             (sample.model_curvature * sample.speed.powi(2) - self.road) * DT / CLEAR_ROAD_TAU_S;
         self.clear = !held
@@ -530,6 +557,25 @@ mod tests {
         assert!((c.accel / push).abs() < 0.1, "{}", c.accel / push);
         settle(&mut c, &none, 1500);
         assert!(c.accel.abs() < 1e-5);
+    }
+
+    #[test]
+    fn losing_both_lines_during_ramp_in_cannot_grow_or_reverse_the_push() {
+        for side in [-1., 1.] {
+            let lines = straight(0.5 * side, 0.);
+            let mut s = sample(20., &lines);
+            let mut c = Centering::default();
+            settle(&mut c, &s, 40);
+            assert!(c.accel * side > 0. && c.target.abs() > c.accel.abs());
+            s.left_prob = 0.1;
+            s.right_prob = 0.1;
+            for _ in 0..500 {
+                let before = c.accel * side;
+                c.update(&s);
+                assert!((0. ..=before).contains(&(c.accel * side)));
+                assert!(!c.clear);
+            }
+        }
     }
 
     #[test]
@@ -767,6 +813,51 @@ mod tests {
         let part = settle(&mut c, &off, 10);
         assert!(part.abs() < full.abs() && part.abs() > full.abs() * 0.4);
         assert_eq!(settle(&mut c, &off, 70), 0.);
+    }
+
+    #[test]
+    fn an_override_cannot_start_a_push_or_learn_from_the_new_path() {
+        let mut c = Centering::default();
+        settle(&mut c, &sample(20., &straight(0., 0.)), 300);
+        assert!(c.clear);
+        let shifted = straight(0., -0.5);
+        let mut s = sample(20., &shifted);
+        s.allowed = false;
+        for _ in 0..100 {
+            assert_eq!(c.update(&s), 0.);
+            assert!(!c.clear);
+        }
+        assert_eq!(c.update(&sample(20., &straight(0., 0.))), 0.);
+    }
+
+    #[test]
+    fn steering_atc_or_switching_off_releases_the_actual_push_in_half_a_second() {
+        for side in [-1., 1.] {
+            for switched_off in [false, true] {
+                let lines = straight(0.5 * side, 0.);
+                let mut s = sample(20., &lines);
+                s.strength = 0.8;
+                s.limit = 2.;
+                let mut c = Centering::default();
+                settle(&mut c, &s, 500);
+                let full = c.accel * side;
+                assert!(full > 0.29 && c.clear);
+                if switched_off {
+                    s.strength = 0.;
+                    s.limit = 0.;
+                } else {
+                    s.allowed = false;
+                }
+                for step in 1..=50 {
+                    c.update(&s);
+                    let expected = full * (1. - f64::from(step) / 50.);
+                    assert!((c.accel * side - expected).abs() < 1e-12);
+                    assert!(!c.clear);
+                }
+                assert_eq!(c.accel, 0.);
+                assert_eq!(c.update(&sample(20., &straight(0., 0.))), 0.);
+            }
+        }
     }
 
     #[test]

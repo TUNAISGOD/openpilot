@@ -102,6 +102,7 @@ impl Strength {
             self.learnt = Some(f64::from(start.clamp(MIN, MAX)));
             self.saved = None;
             self.window = Window::default();
+            self.pause();
         }
         self.read = stored;
         let learnt = self.learnt.unwrap_or(f64::from(DEFAULT));
@@ -149,10 +150,10 @@ impl Strength {
         let learnt = self.learnt.as_mut()?;
         *learnt += (fits - *learnt) * STEP;
         let rounded = learnt.round() as i32;
-        (rounded != self.saved.unwrap_or(self.read)).then(|| {
-            self.saved = Some(rounded);
-            rounded
-        })
+        // Enqueuing is not proof of persistence. Retry at the next clear
+        // minute if the write failed, even if the rounded value is unchanged.
+        self.saved = (rounded != self.read).then_some(rounded);
+        self.saved
     }
 
     /// The road is not clear, or centring is not in use: keep what was
@@ -255,6 +256,51 @@ mod tests {
         assert!((s.apply(150, 77) - 0.766).abs() < 1e-9);
         // the driver sets 95
         assert!((s.apply(150, 95) - 0.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_failed_write_retries_the_same_rounded_value_until_it_is_read_back() {
+        let mut s = Strength::default();
+        s.apply(150, 99);
+        s.learnt = Some(99.9);
+        let quiet = Observation {
+            clear: true,
+            strength: 1.,
+            accel: 0.,
+            commanded: 0.,
+            driven: 0.,
+        };
+        for (stored, expected) in [(99, Some(100)), (99, Some(100)), (100, None)] {
+            s.apply(150, stored);
+            s.clear_s = super::SETTLE_S;
+            s.window.steps = super::WINDOW_S / super::DT - 1.;
+            assert_eq!(s.learn(&quiet), expected);
+        }
+    }
+
+    #[test]
+    fn manual_mode_and_value_changes_restart_filter_settling() {
+        let mut s = Strength::default();
+        let mut stored = 80;
+        drive(&mut s, 150, &mut stored, 0., 1., 1);
+        let steps = s.window.steps;
+        assert!(steps > 0.);
+        s.pause();
+        let changed = Observation {
+            clear: true,
+            strength: 0.8,
+            accel: 0.15,
+            commanded: 0.15,
+            driven: 0.15,
+        };
+        for _ in 0..190 {
+            assert_eq!(s.learn(&changed), None);
+        }
+        assert_eq!(s.window.steps, steps);
+        assert!(s.window.correction < 1e-9);
+        s.apply(150, 95);
+        assert_eq!(s.clear_s, 0.);
+        assert_eq!(s.window.steps, 0.);
     }
 
     #[test]

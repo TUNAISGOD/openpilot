@@ -145,9 +145,9 @@ pub struct Controls {
     /// LanelessCentering's state (see `centering.rs`).
     pub centering: Centering,
     /// LanelessCenteringAuto: the strength learnt on this car (see
-    /// `centering_strength.rs`), and a new value for runtime.rs to store.
+    /// `centering_strength.rs`), and (observed, new) for runtime.rs to store.
     pub centering_strength: Strength,
-    pub centering_learnt: Option<i32>,
+    pub centering_learnt: Option<(i32, i32)>,
     /// JetlinkLaneChangeBoost's state (see `lane_change_boost.rs`).
     pub lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
     /// PocketLaneHold's state (see `pocket_hold.rs`).
@@ -381,11 +381,12 @@ impl Controls {
                 && keeping_lane(&model.desire);
             let setting = params.integer("LanelessCentering")?.max(0);
             let auto = setting > 0 && params.integer("LanelessCenteringAuto")? > 0;
-            let strength = if auto {
-                self.centering_strength
-                    .apply(setting, params.integer("LanelessCenteringLearned")?)
+            let (strength, stored) = if auto {
+                let stored = params.integer("LanelessCenteringLearned")?;
+                (self.centering_strength.apply(setting, stored), stored)
             } else {
-                f64::from(setting) * 0.01
+                self.centering_strength.pause();
+                (f64::from(setting) * 0.01, 0)
             };
             let correction = self.centering.update(&Sample {
                 strength,
@@ -410,7 +411,9 @@ impl Controls {
                     commanded: self.desired * square,
                     driven: self.curvature * square,
                 });
-                self.centering_learnt = learnt.or(self.centering_learnt);
+                if let Some(value) = learnt {
+                    self.centering_learnt = Some((stored, value));
+                }
             }
             let boost = self
                 .lane_change_boost

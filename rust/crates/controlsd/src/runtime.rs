@@ -59,29 +59,44 @@ impl Monitor {
         self.frames += 1;
     }
 }
-/// Stores the learnt centring strength from its own thread: a put syncs the
-/// file and its directory, which can take longer than a control step.
-fn centering_store() -> Result<mpsc::Sender<i32>, Error> {
-    use crate::parameters::Parameters;
-    let mut params = Params::for_runtime()?;
-    let (sender, values) = mpsc::channel();
-    thread::spawn(move || {
-        for value in values {
-            // not stored this time; the next change tries again
-            let _ = params.put_integer("LanelessCenteringLearned", value);
-        }
-    });
-    Ok(sender)
+
+fn save_centering(params: &Params, (expected, value): (i32, i32)) -> Result<bool, Error> {
+    const KEY: &str = "LanelessCenteringLearned";
+    // A manual edit can arrive either before the worker receives the
+    // update or during fsync. Check the latter under the Params writer lock.
+    let observed = params.get(KEY)?;
+    if openpilot_beepd::integer(observed.as_deref().unwrap_or_default()).unwrap_or(0) != expected {
+        return Ok(false);
+    }
+    Ok(params.put_if_unchanged(KEY, observed.as_deref(), value.to_string().as_bytes())?)
+}
+
+/// Keep fsync and retries off the control thread. A failed or dropped
+/// write is reconsidered after the next minute of usable observations.
+fn centering_store(params: Params) -> Option<mpsc::SyncSender<(i32, i32)>> {
+    let (sender, values) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("centering-store".into())
+        .spawn(move || {
+            for update in values {
+                if let Err(error) = save_centering(&params, update) {
+                    eprintln!("controlsd: cannot save centering strength: {error}");
+                }
+            }
+        })
+        .inspect_err(|error| eprintln!("controlsd: cannot start centering writer: {error}"))
+        .ok()?;
+    Some(sender)
 }
 
 pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Error> {
     // before configure(): this thread must not run at the control priority
-    let store = centering_store()?;
+    let mut params = Params::for_runtime()?;
+    let store = centering_store(params.clone());
     platform::configure()?;
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
-    let mut params = Params::for_runtime()?;
     let mut logger = Factory::for_runtime()?.logger();
     logger.emit(
         log_site!(),
@@ -130,8 +145,8 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
             model,
         )?;
         let command = controls.control(&input, &mut params)?;
-        if let Some(value) = controls.centering_learnt.take() {
-            let _ = store.send(value);
+        if let (Some(store), Some(update)) = (&store, controls.centering_learnt.take()) {
+            let _ = store.try_send(update);
         }
         for error in &command.errors {
             logger.emit(log_site!(), Record::text(Level::Error, error.clone()))?;
@@ -149,4 +164,25 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{save_centering, Params};
+
+    #[test]
+    fn queued_centering_update_preserves_a_newer_manual_value() {
+        let key = "LanelessCenteringLearned";
+        let root = std::env::temp_dir().join(format!("centering-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let params = Params::open(&root, "d").unwrap();
+        assert!(save_centering(&params, (0, 80)).unwrap());
+        let pending = (80, 77);
+        params.put(key, b"95").unwrap();
+        assert!(!save_centering(&params, pending).unwrap());
+        assert_eq!(params.get(key).unwrap().as_deref(), Some(b"95".as_slice()));
+        assert!(save_centering(&params, (95, 93)).unwrap());
+        assert_eq!(params.get(key).unwrap().as_deref(), Some(b"93".as_slice()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
