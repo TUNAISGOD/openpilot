@@ -78,7 +78,7 @@ def worker(action, root, mode, wire, model, tag):
   cache = EngineCache(root / ('scratch' if action == 'build' else 'cache'), backend)
   entry = cache.entry(spec.sha256)
   if action == 'build':
-    check(not entry.path.exists() and spec_from_onnx(str(model), spec.frame_skip).to_dict() == spec, 'ONNX mismatch')
+    check(not entry.path.exists() and spec_from_onnx(str(model), spec.frame_skip).to_dict() == spec.to_dict(), 'ONNX mismatch')
     # Passing the full spec selects the signed runtime's low-memory Orin builder.
     backend.build(model, entry.path, meta_extra={'spec': spec.to_dict()},
                   report=lambda stage, frac, detail: print(stage, f'{frac:.0%}', detail, flush=True))
