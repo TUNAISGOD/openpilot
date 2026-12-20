@@ -101,7 +101,8 @@ impl Application {
         let dashcam = crate::dashcam::Service::original(&config);
         let dashcam_metadata = crate::dashcam::MetadataFiles::original(Arc::clone(&dashcam));
         let dashcam_media = crate::dashcam::Media::original(&dashcam, &config);
-        let dashcam_uploads = crate::dashcam::Uploads::original(&dashcam);
+        let dashcam_uploads =
+            crate::dashcam::Uploads::original(&dashcam, params.native_params().cloned());
         let dashcam_sync_uploads = crate::dashcam::SyncUploads::original(&dashcam);
         let dashcam_upload_health =
             crate::dashcam::UploadHealth::original(&config, params.native_params().cloned());

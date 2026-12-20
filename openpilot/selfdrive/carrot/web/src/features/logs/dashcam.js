@@ -1258,7 +1258,7 @@ function dashcamUploadSummaryLabel(stats) {
   return `${fileLabel} · ${sizeLabel}`;
 }
 
-function dashcamUploadConfirmHtml(stats) {
+function dashcamUploadConfirmHtml(stats, pin = false) {
   const segmentCountLabel = getUIText("upload_segment_count", "{count} segments", {
     count: Number(stats?.segments || 0),
   });
@@ -1281,7 +1281,7 @@ function dashcamUploadConfirmHtml(stats) {
   return `<section class="app-dialog__uploadBrief" aria-label="${escapeHtml(getUIText("upload_summary_label", "Upload summary"))}">
     <div class="app-dialog__uploadBriefCopy">
       <strong class="app-dialog__uploadBriefTitle">${escapeHtml(segmentCountLabel)}</strong>
-      <span class="app-dialog__uploadBriefKinds">${escapeHtml(kindsLabel)}</span>
+      ${pin ? "" : `<span class="app-dialog__uploadBriefKinds">${escapeHtml(kindsLabel)}</span>`}
     </div>
     <div class="app-dialog__uploadBriefAmount">
       <strong>${escapeHtml(sizeLabel)}</strong>
@@ -1635,27 +1635,54 @@ async function uploadDashcamSegments(segments, options = {}) {
     bytes: 0,
   };
   let includeAllFiles = false;
+  let pin = false;
+  let pinNotice = "";
   if (options.confirm !== false) {
     const scope = await openAppDialog({
       mode: "choice",
       title: getUIText("log_upload", "Upload Logs"),
-      message: getUIText("upload_scope_help", "Choose which files to send. All files includes ecamera, fcamera and other files in the selected folders, and may take longer."),
+      message: getUIText("upload_scope_help", "Default and original uploads exclude cabin video. Originals add HD road and available wide video to qcamera and rlog. All files may include cabin footage."),
       choiceLayout: "list",
       choices: [
         { label: getUIText("upload_scope_default", "Default: qcamera + rlog"), value: "default", current: true },
+        { label: getUIText("upload_scope_pin", "Send originals"), value: "pin" },
         { label: getUIText("upload_scope_all", "All files in selected folders"), value: "all" },
       ],
     });
-    if (scope !== "default" && scope !== "all") return;
+    if (!["default", "pin", "all"].includes(scope)) return;
+    pin = scope === "pin";
     includeAllFiles = scope === "all";
     try {
-      const summary = await postJson("/api/dashcam/upload/summary", { segments: targets, includeAllFiles });
+      const summary = pin
+        ? await postJson("/api/dashcam/upload/pin-summary", { segments: targets })
+        : await postJson("/api/dashcam/upload/summary", { segments: targets, includeAllFiles });
       if (!Array.isArray(summary?.summaries) || summary.summaries.length !== targets.length) {
         throw new Error(getUIText("upload_summary_unavailable", "Upload information is unavailable."));
       }
+      if (pin) {
+        if (summary.receiver !== "https://lunabox.myqnapcloud.com:18443") {
+          throw new Error(getUIText("upload_summary_unavailable", "Upload information is unavailable."));
+        }
+        let wide = 0;
+        for (const item of summary.summaries) {
+          const names = new Set(item.files.map(file => file.name));
+          if (!names.has("fcamera.hevc") || !(names.has("qcamera.ts") || names.has("qcamera.mp4"))
+              || !["rlog.zst", "rlog.bz2", "rlog"].some(name => names.has(name))
+              || item.files.some(file => !/^(?:[fe]camera\.hevc|qcamera\.(?:ts|mp4)|rlog(?:\.(?:zst|bz2))?)$/.test(file.name) || !(file.size > 0))) {
+            throw new Error(getUIText("upload_pin_missing", "Check the road video, low-resolution video and rlog in every segment."));
+          }
+          if (names.has("ecamera.hevc")) wide++;
+        }
+        pinNotice = `<p><strong>${escapeHtml(summary.receiver)}</strong></p>
+          <p>fcamera × ${targets.length} · ecamera × ${wide} · qcamera × ${targets.length} · rlog × ${targets.length}</p>
+          <p>${escapeHtml(getUIText("upload_pin_notice", "Send original road footage, location logs and device information to an external server. Cabin camera files are excluded. Wi-Fi recommended."))}</p>`.replace(/>\s+</g, "><");
+      }
       uploadStats = dashcamUploadStats(summary.summaries);
     } catch (error) {
-      showAppToast(`${getUIText("log_upload", "Upload Logs")} ${getUIText("error", "Error")}: ${error?.message || error}`, {
+      const detail = pin && /missing or empty (fcamera|qcamera|rlog)/.test(error?.message || "")
+        ? getUIText("upload_pin_missing", "Check the road video, low-resolution video and rlog in every segment.")
+        : error?.message || error;
+      showAppToast(`${getUIText("log_upload", "Upload Logs")} ${getUIText("error", "Error")}: ${detail}`, {
         tone: "error",
         duration: 4200,
       });
@@ -1664,8 +1691,8 @@ async function uploadDashcamSegments(segments, options = {}) {
     const ok = await appConfirm("", {
       title: getUIText("log_upload", "Upload Logs"),
       html: true,
-      messageHtml: dashcamUploadConfirmHtml(uploadStats),
-      confirmLabel: getUIText("upload_send", "Send"),
+      messageHtml: pinNotice + dashcamUploadConfirmHtml(uploadStats, pin),
+      confirmLabel: pin ? getUIText("upload_pin_send", "Send originals") : getUIText("upload_send", "Send"),
     });
     if (!ok) return;
   }
@@ -1714,7 +1741,9 @@ async function uploadDashcamSegments(segments, options = {}) {
       progress: null,
     }, targets.length);
     if (cancelRequested) throw makeDashcamUploadCanceledError();
-    const started = await postJson("/api/dashcam/upload/start", { segments: targets, includeAllFiles });
+    const started = pin
+        ? await postJson("/api/dashcam/upload/pin-start", { segments: targets })
+        : await postJson("/api/dashcam/upload/start", { segments: targets, includeAllFiles });
     jobId = started.job_id;
     rememberDashcamUploadJob(jobId);
     if (cancelRequested) {

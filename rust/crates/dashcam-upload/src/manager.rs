@@ -1,7 +1,8 @@
 use crate::{
-    catalog,
+    catalog::{self, Scope},
+    pin,
     state::{Job, Jobs},
-    worker::{self, Event, Packet, Request, Settings},
+    worker::{self, Event, Launch, Packet, Request, Settings},
     Error,
 };
 use serde_json::{json, Value};
@@ -90,7 +91,25 @@ impl Manager {
         settings: Option<Settings>,
         include_all_files: bool,
     ) -> Result<Value, Error> {
-        let segments = catalog::validate_selection(root, segments)?;
+        self.start_with_scope(
+            root,
+            segments,
+            settings,
+            Scope::Configured(include_all_files),
+        )
+    }
+    pub fn start_with_scope(
+        &mut self,
+        root: &Path,
+        segments: &[String],
+        settings: Option<Settings>,
+        scope: Scope,
+    ) -> Result<Value, Error> {
+        let (segments, selection) = match scope {
+            Scope::Configured(_) => (catalog::validate_selection(root, segments)?, None),
+            Scope::Pin => (segments.to_vec(), Some(pin::summaries(root, segments)?)),
+        };
+        let include_all_files = scope == Scope::Configured(true);
         self.expire(None)?;
         let mut jobs = lock(&self.jobs)?;
         if let Some(job) = jobs.0.iter().find(|job| job.status == "running") {
@@ -121,23 +140,29 @@ impl Manager {
                 .stdout
                 .take()
                 .ok_or_else(|| Error::Runtime("worker output pipe missing".into()))?;
-            if let Err(error) = serde_json::to_writer(
-                &mut control,
-                &Request {
+            let launch = match selection {
+                Some(pin_segments) => Launch::Pin {
+                    parent_pid: std::process::id(),
+                    root: root.to_owned(),
+                    pin_segments,
+                },
+                None => Launch::Configured(Request {
                     parent_pid: std::process::id(),
                     include_all_files,
                     root: root.to_owned(),
                     id: id.clone(),
                     segments,
                     settings,
-                },
-            )
-            .map_err(Error::from)
-            .and_then(|_| {
-                control.write_all(b"\n")?;
-                control.flush()?;
-                Ok(())
-            }) {
+                }),
+            };
+            if let Err(error) = serde_json::to_writer(&mut control, &launch)
+                .map_err(Error::from)
+                .and_then(|_| {
+                    control.write_all(b"\n")?;
+                    control.flush()?;
+                    Ok(())
+                })
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);

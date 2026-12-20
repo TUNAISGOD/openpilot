@@ -2,7 +2,7 @@ use super::{lock, Error};
 use crate::{
     report,
     state::{Finish, Progress},
-    worker::{Event, Output, Settings},
+    worker::{Event, Output, Selection, Settings},
 };
 use serde_json::{json, Value};
 use std::{
@@ -44,7 +44,7 @@ pub(super) struct Context {
     pub(super) settings: Settings,
     pub(super) webdav: Option<openpilot_web_upload::WebDav>,
     pub(super) segments: Vec<String>,
-    pub(super) include_all_files: bool,
+    pub(super) selection: Selection,
     pub(super) canceled: Arc<AtomicBool>,
     pub(super) output: Output,
     pub(super) transfer: Mutex<Transfer>,

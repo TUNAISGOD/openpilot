@@ -49,7 +49,7 @@ pub struct FolderUpload<'a> {
     pub filenames: Option<&'a [String]>,
 }
 impl FolderUpload<'_> {
-    fn entries(&self) -> Result<Vec<String>, Error> {
+    fn entries(&self, opened: bool) -> Result<Vec<String>, Error> {
         if let Some(filenames) = self.filenames {
             let mut seen = HashSet::new();
             let mut entries = Vec::new();
@@ -63,13 +63,15 @@ impl FolderUpload<'_> {
                 if seen.contains(name) {
                     continue;
                 }
-                if !self.local_folder.join(name).is_file() {
+                if !opened && !self.local_folder.join(name).is_file() {
                     return Err(Error::MissingFile(name.clone()));
                 }
                 seen.insert(name);
                 entries.push(name.clone());
             }
             Ok(entries)
+        } else if opened {
+            Err(Error::InvalidFilename)
         } else {
             let mut entries = Vec::new();
             for entry in fs::read_dir(self.local_folder).map_err(Error::Folder)? {
@@ -88,23 +90,61 @@ impl FolderUpload<'_> {
         }
     }
     pub fn run(&self, observer: &mut Observer<'_>) -> Result<bool, Error> {
+        self.transfer(None, observer)
+    }
+    /// Use only the supplied descriptors for the default receiver, including
+    /// on retries. Do not enumerate or reopen the local folder.
+    pub fn run_opened(
+        &self,
+        files: &[(File, u64)],
+        observer: &mut Observer<'_>,
+    ) -> Result<bool, Error> {
+        if self.base_url != crate::DEFAULT_WEB_UPLOAD_URL {
+            return Err(Error::InvalidBaseUrl);
+        }
+        self.transfer(Some(files), observer)
+    }
+    fn transfer(
+        &self,
+        opened: Option<&[(File, u64)]>,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool, Error> {
         observer.check()?;
-        let entries = self.entries()?;
+        let entries = self.entries(opened.is_some())?;
+        if opened.is_some_and(|files| files.is_empty() || files.len() != entries.len()) {
+            return Err(Error::InvalidFilename);
+        }
         if self.token.is_empty() {
             return Err(Error::MissingSession);
         }
-        let client = Client::file();
-        for filename in entries {
+        let client = if opened.is_some() {
+            Client::file().without_redirects()
+        } else {
+            Client::file()
+        };
+        for (index, filename) in entries.into_iter().enumerate() {
             let path = self.local_folder.join(&filename);
             let url = api_url(
                 self.base_url,
                 &["upload", self.directory, self.remote_path, &filename],
             )?;
-            let size = fs::metadata(&path)?.len();
+            let source = opened.map(|files| &files[index]);
+            let size = match source {
+                Some((_, size)) => *size,
+                None => fs::metadata(&path)?.len(),
+            };
             let mut last_error = None;
             for _ in 0..2 {
                 observer.check()?;
                 let mut stream = Stream::new(&path, observer, &filename, size);
+                if let Some((file, _)) = source {
+                    if file.metadata()?.len() != size {
+                        return Err(Error::Source("upload file size changed".into()));
+                    }
+                    let mut file = file.try_clone()?;
+                    file.rewind()?;
+                    stream.file = Some(file);
+                }
                 let mut headers = auth(self.token);
                 headers.insert("Content-Type".into(), "application/octet-stream".into());
                 headers.insert("X-File-Size".into(), size.to_string());

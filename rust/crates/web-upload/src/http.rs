@@ -40,6 +40,7 @@ pub(crate) struct Client {
     agent: ureq::Agent,
     total: Option<Duration>,
     requests: bool,
+    allow_redirects: bool,
 }
 impl Client {
     pub(crate) fn total() -> Self {
@@ -47,6 +48,7 @@ impl Client {
             agent: agent(Policy::Total),
             total: Some(Duration::from_secs(12)),
             requests: false,
+            allow_redirects: true,
         }
     }
     pub(crate) fn file() -> Self {
@@ -54,6 +56,7 @@ impl Client {
             agent: agent(Policy::File),
             total: None,
             requests: false,
+            allow_redirects: true,
         }
     }
     pub(crate) fn socket(seconds: u64) -> Self {
@@ -61,7 +64,12 @@ impl Client {
             agent: agent(Policy::Socket(Duration::from_secs(seconds))),
             total: None,
             requests: true,
+            allow_redirects: true,
         }
+    }
+    pub(crate) fn without_redirects(mut self) -> Self {
+        self.allow_redirects = false;
+        self
     }
     pub(crate) fn request(
         &self,
@@ -141,6 +149,9 @@ impl Client {
             if let Some(location) =
                 location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
             {
+                if !self.allow_redirects {
+                    return Err(Error::Source("unexpected upload redirect".into()));
+                }
                 if count + 1 >= limit && !self.requests || count >= limit {
                     return Err(Error::Source(format!("exceeded {limit} redirects")));
                 }

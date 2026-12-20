@@ -5,7 +5,7 @@ use context::{Context, Transfer};
 use crate::{
     catalog, metadata, report,
     state::{Finish, Progress},
-    worker::{self, Event, Output, Settings},
+    worker::{self, Event, Output, Selection, Settings},
     Error,
 };
 use openpilot_web_upload::SessionMode;
@@ -56,7 +56,7 @@ fn pool<T: Send + 'static>(
 pub(crate) fn run(
     mut settings: Settings,
     segments: Vec<String>,
-    include_all_files: bool,
+    selection: Selection,
     canceled: Arc<AtomicBool>,
     output: Output,
 ) -> Result<Finish, Error> {
@@ -76,7 +76,9 @@ pub(crate) fn run(
         .filter(|s| !s.is_empty())
         .unwrap_or("none");
     let directory = format!("{car} {device}").trim().to_owned();
-    if webdav.is_none() && settings.token.is_empty() {
+    if matches!(selection, Selection::Pin(_)) {
+        settings.token = openpilot_web_upload::create_default_dashcam_session(&fields)?;
+    } else if webdav.is_none() && settings.token.is_empty() {
         settings.token =
             openpilot_web_upload::create_session(&settings.base_url, &fields, SessionMode::Async)?;
     }
@@ -90,7 +92,7 @@ pub(crate) fn run(
         settings,
         webdav,
         segments,
-        include_all_files,
+        selection,
         canceled,
         output,
         transfer: Mutex::new(Transfer {
@@ -133,10 +135,13 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     let total = context.segments.len();
     let concurrency = context.settings.concurrency.clamp(1, 6);
     let prepare = context.clone();
-    let receiver = pool(total, concurrency, move |index| {
-        catalog::segment_dir(&prepare.settings.root, &prepare.segments[index])
-            .and_then(|path| catalog::file_summary_scoped(&path, prepare.include_all_files))
-            .map_err(source_error)
+    let receiver = pool(total, concurrency, move |index| match &prepare.selection {
+        Selection::Configured(all) => {
+            catalog::segment_dir(&prepare.settings.root, &prepare.segments[index])
+                .and_then(|path| catalog::file_summary_scoped(&path, *all))
+                .map_err(source_error)
+        }
+        Selection::Pin(opened) => Ok(opened[index].summary.clone()),
     });
     let mut prepared = vec![Err("segment preparation did not complete".to_owned()); total];
     let mut count = 0;
@@ -196,7 +201,17 @@ fn execute(context: Arc<Context>) -> Result<Value, Error> {
     result["shareText"] = json!(report::share_text(&result));
     context.notified("Sending notification", 98.0, 0)?;
     context.check()?;
-    if context.webdav.is_none() {
+    if matches!(context.selection, Selection::Pin(_)) {
+        result["webComplete"] = openpilot_web_upload::send_default_dashcam_complete(
+            &context.settings.token,
+            &metadata::fields(&result)?,
+        );
+        if result["webComplete"]["ok"] != true {
+            result["ok"] = json!(false);
+            result["error"] =
+                json!("원본전송 완료 확인에 실패했습니다. 파일은 이미 업로드되었을 수 있습니다.");
+        }
+    } else if context.webdav.is_none() {
         result["webComplete"] = openpilot_web_upload::send_complete(
             &context.settings.base_url,
             &context.settings.token,

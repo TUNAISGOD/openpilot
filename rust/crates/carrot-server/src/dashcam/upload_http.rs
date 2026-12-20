@@ -8,8 +8,8 @@ use hyper::{header, Method, Request, Response, StatusCode};
 use std::sync::Arc;
 
 enum Route {
-    Summary,
-    Start,
+    Summary { pin: bool },
+    Start { pin: bool },
     Job,
     Cancel,
 }
@@ -30,8 +30,10 @@ fn route(path: &str) -> Option<Route> {
         return None;
     }
     [
-        ("summary", Route::Summary),
-        ("start", Route::Start),
+        ("summary", Route::Summary { pin: false }),
+        ("start", Route::Start { pin: false }),
+        ("pin-summary", Route::Summary { pin: true }),
+        ("pin-start", Route::Start { pin: true }),
         ("job", Route::Job),
         ("cancel", Route::Cancel),
     ]
@@ -82,7 +84,9 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
             matches!(request.method(), &Method::GET | &Method::HEAD),
             "GET,HEAD",
         ),
-        Route::Summary | Route::Start | Route::Cancel => (request.method() == Method::POST, "POST"),
+        Route::Summary { .. } | Route::Start { .. } | Route::Cancel => {
+            (request.method() == Method::POST, "POST")
+        }
     };
     if !allowed {
         let mut response = text(
@@ -110,7 +114,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
             };
             uploads.snapshot(id).await
         }
-        Route::Summary | Route::Start | Route::Cancel => {
+        Route::Summary { .. } | Route::Start { .. } | Route::Cancel => {
             let body = match crate::http_request::read_json_detailed(request).await {
                 Ok(body) => body,
                 Err(error) => {
@@ -120,24 +124,11 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                     Value::Object(Vec::new())
                 }
             };
-            let include_all_files = if matches!(route, Route::Summary | Route::Start) {
-                match parse::include_all_files(&body) {
-                    Ok(value) => value,
-                    Err(Failure::Http { status, message }) => {
-                        return rejected(status, &message, head)
-                    }
-                    Err(_) => return failed(head),
-                }
-            } else {
-                false
-            };
             match route {
-                Route::Summary => match parse::segments(&body) {
-                    Ok(segments) => {
-                        match tokio::task::spawn_blocking(move || {
-                            uploads.summary(&segments, include_all_files)
-                        })
-                        .await
+                Route::Summary { pin } => match parse::selection(&body, pin) {
+                    Ok((segments, scope)) => {
+                        match tokio::task::spawn_blocking(move || uploads.summary(&segments, scope))
+                            .await
                         {
                             Ok(result) => result,
                             Err(_) => return rejected(500, "dashcam upload summary failed", head),
@@ -145,8 +136,8 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
                     }
                     Err(error) => Err(error),
                 },
-                Route::Start => match parse::segments(&body) {
-                    Ok(segments) => uploads.start(segments, include_all_files).await,
+                Route::Start { pin } => match parse::selection(&body, pin) {
+                    Ok((segments, scope)) => uploads.start(segments, scope).await,
                     Err(error) => Err(error),
                 },
                 Route::Cancel => {
@@ -165,7 +156,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
         Ok(payload) => {
             let status = if payload.get("ok").truth() {
                 200
-            } else if matches!(route, Route::Start) {
+            } else if matches!(route, Route::Start { .. }) {
                 409
             } else {
                 404
@@ -173,7 +164,7 @@ pub async fn handle(request: Request<RequestBody>, uploads: Arc<Uploads>) -> Res
             reply(status, payload, head)
         }
         Err(Failure::Http { status, message }) => rejected(status, &message, head),
-        Err(error) if matches!(route, Route::Summary | Route::Start) => {
+        Err(error) if matches!(route, Route::Summary { .. } | Route::Start { .. }) => {
             rejected(500, &error.to_string(), head)
         }
         Err(_) => failed(head),

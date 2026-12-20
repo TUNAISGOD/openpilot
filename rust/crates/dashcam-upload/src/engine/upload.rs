@@ -1,5 +1,8 @@
 use super::{catalog, lock, source_error, worker, Context, Error, Progress};
-use crate::{catalog::SourceFile, worker::Event};
+use crate::{
+    catalog::SourceFile,
+    worker::{Event, Selection},
+};
 use openpilot_web_upload::{FolderUpload, Observer};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::atomic::Ordering};
@@ -34,10 +37,21 @@ pub(super) fn upload_one(
         if let Err(error) = prepared {
             return Err(error.clone());
         }
-        let directory =
-            catalog::segment_dir(&context.settings.root, segment).map_err(source_error)?;
+        let (directory, opened) = match &context.selection {
+            Selection::Configured(_) => (
+                catalog::segment_dir(&context.settings.root, segment).map_err(source_error)?,
+                None,
+            ),
+            Selection::Pin(opened) => (context.settings.root.join(segment), Some(&opened[index])),
+        };
         let mut transport_error = None;
         let mut should_cancel = || {
+            if let Some(source) = opened {
+                if let Err(error) = source.check_unlocked() {
+                    transport_error = Some(error.into());
+                    return true;
+                }
+            }
             if let Err(error) = context.output.emit(Event::Touch) {
                 transport_error = Some(error);
                 return true;
@@ -101,7 +115,17 @@ pub(super) fn upload_one(
             cancel: Some(&mut should_cancel),
             progress: Some(&mut progress),
         };
-        let result = if let Some(webdav) = &context.webdav {
+        let result = if let Some(source) = opened {
+            FolderUpload {
+                local_folder: &directory,
+                directory: &context.device,
+                remote_path: segment,
+                base_url: openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL,
+                token: &context.settings.token,
+                filenames: Some(&filenames),
+            }
+            .run_opened(&source.files, &mut observer)
+        } else if let Some(webdav) = &context.webdav {
             let car = context
                 .settings
                 .metadata

@@ -2,6 +2,7 @@ pub mod catalog;
 mod engine;
 pub mod manager;
 pub mod metadata;
+mod pin;
 pub mod report;
 pub mod state;
 pub mod worker;

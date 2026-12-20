@@ -1,5 +1,40 @@
 use super::{paths, Failure};
 use crate::{param_changes::text, Error, Value};
+use openpilot_dashcam_upload::catalog::{Scope, PIN_SEGMENT_LIMIT};
+
+pub(super) fn selection(body: &Value, pin: bool) -> Result<(Vec<String>, Scope), Failure> {
+    if !pin {
+        return Ok((segments(body)?, Scope::Configured(include_all_files(body)?)));
+    }
+    let invalid = || Failure::http(400, "원본전송에는 비어 있지 않은 구간 목록만 지정하세요.");
+    if !matches!(body, Value::Object(fields) if fields.len() == 1) {
+        return Err(invalid());
+    }
+    let values = match body.get("segments") {
+        Value::Array(values) if values.len() > PIN_SEGMENT_LIMIT => {
+            return Err(Failure::http(
+                400,
+                "원본전송은 한 번에 최대 64개 구간까지 가능합니다.",
+            ));
+        }
+        Value::Array(values) if !values.is_empty() => values,
+        _ => return Err(invalid()),
+    };
+    let names = values
+        .iter()
+        .map(|value| {
+            if !matches!(value, Value::Text(_)) {
+                return Err(invalid());
+            }
+            let name = value.string().map_err(|_| invalid())?;
+            if name.trim() != name || name.is_empty() {
+                return Err(invalid());
+            }
+            Ok(name)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((names, Scope::Pin))
+}
 
 pub(super) fn object(body: &Value) -> Result<(), Failure> {
     if matches!(body, Value::Object(_)) {
@@ -68,6 +103,27 @@ pub(super) fn include_all_files(body: &Value) -> Result<bool, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pin_accepts_only_the_explicit_selection() {
+        for input in [
+            r#"{"segment":"a--0"}"#,
+            r#"{"segments":[]}"#,
+            r#"{"segments":["a--0",null]}"#,
+            r#"{"segments":["a--0"],"includeAllFiles":true}"#,
+            r#"{"segments":["a--0"],"url":"https://example.invalid"}"#,
+        ] {
+            assert!(matches!(
+                selection(&Value::parse(input).unwrap(), true),
+                Err(Failure::Http { status: 400, .. })
+            ));
+        }
+        let body = Value::parse(r#"{"segments":["a--0"]}"#).unwrap();
+        assert_eq!(
+            selection(&body, true).unwrap(),
+            (vec!["a--0".into()], Scope::Pin)
+        );
+        assert_eq!(selection(&body, false).unwrap().1, Scope::Configured(false));
+    }
     #[test]
     fn scope_rejects_nonboolean_before_segment_validation() {
         for input in ["null", "[]", "1", "true"] {

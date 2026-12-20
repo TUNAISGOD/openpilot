@@ -62,8 +62,26 @@ pub fn create_session_with_purpose(
         SessionMode::Async => Client::total(),
         SessionMode::Sync => Client::socket(12),
     };
+    session(&client, base, metadata, purpose, mode)
+}
+pub fn create_default_dashcam_session(metadata: &Fields) -> Result<String, Error> {
+    session(
+        &Client::total().without_redirects(),
+        crate::DEFAULT_WEB_UPLOAD_URL,
+        metadata,
+        "dashcam",
+        SessionMode::Async,
+    )
+}
+fn session(
+    client: &Client,
+    base: &str,
+    metadata: &Fields,
+    purpose: &str,
+    mode: SessionMode,
+) -> Result<String, Error> {
     let response = json_request(
-        &client,
+        client,
         &api_url(base, &["session"])?,
         "",
         &session_payload(metadata, purpose)?,
@@ -109,16 +127,22 @@ pub fn health(base: &str, token: &str) -> serde_json::Value {
     value
 }
 pub fn send_complete(base: &str, token: &str, payload: &Fields) -> serde_json::Value {
+    complete(&Client::total(), base, token, payload)
+}
+pub fn send_default_dashcam_complete(token: &str, payload: &Fields) -> serde_json::Value {
+    complete(
+        &Client::total().without_redirects(),
+        crate::DEFAULT_WEB_UPLOAD_URL,
+        token,
+        payload,
+    )
+}
+fn complete(client: &Client, base: &str, token: &str, payload: &Fields) -> serde_json::Value {
     if token.is_empty() {
         return serde_json::json!({"ok":false,"error":Error::MissingSession.to_string()});
     }
     let result = (|| {
-        let response = json_request(
-            &Client::total(),
-            &api_url(base, &["complete"])?,
-            token,
-            payload,
-        )?;
+        let response = json_request(client, &api_url(base, &["complete"])?, token, payload)?;
         let text = response.text()?;
         Ok::<_, Error>(if (200..300).contains(&response.status) {
             serde_json::json!({"ok":true,"status":response.status})

@@ -1,11 +1,16 @@
 use super::{paths, Failure, Service};
 use crate::{Error, Value};
-use openpilot_dashcam_upload::{catalog, manager::Manager, worker::Settings};
+use openpilot_dashcam_upload::{
+    catalog::{self, Scope},
+    manager::Manager,
+    worker::{pin_device_id, Settings},
+};
+use openpilot_params::Params;
 use std::{path::PathBuf, sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot};
 
 enum Operation {
-    Start(Vec<String>, bool),
+    Start(Vec<String>, Scope),
     Snapshot(String),
     Cancel(String),
 }
@@ -34,6 +39,7 @@ enum Owner {
 pub struct Uploads {
     root: PathBuf,
     owner: Owner,
+    params: Option<Params>,
 }
 fn failure(error: openpilot_dashcam_upload::Error) -> Failure {
     match error {
@@ -50,28 +56,40 @@ fn value(value: &serde_json::Value) -> Result<Value, Failure> {
         .map_err(Failure::from)
 }
 impl Uploads {
-    pub fn original(service: &Service) -> Arc<Self> {
+    pub fn original(service: &Service, params: Option<Params>) -> Arc<Self> {
         let executable = std::env::current_exe().map_or_else(
             |_| PathBuf::from("openpilot-dashcam-upload"),
             |path| path.with_file_name("openpilot-dashcam-upload"),
         );
-        Self::for_test(service.root.clone(), executable, None)
+        Self::new(service.root.clone(), executable, None, params)
     }
     pub fn for_test(root: PathBuf, executable: PathBuf, settings: Option<Settings>) -> Arc<Self> {
+        Self::new(root, executable, settings, None)
+    }
+    pub(super) fn new(
+        root: PathBuf,
+        executable: PathBuf,
+        settings: Option<Settings>,
+        params: Option<Params>,
+    ) -> Arc<Self> {
         let (commands, mut receiver) = mpsc::channel::<Command>(16);
         let worker_root = root.clone();
+        let worker_params = params.clone();
         let owner = match thread::Builder::new()
             .name("dashcam-upload-manager".into())
             .spawn(move || {
                 let mut manager = Manager::new(executable);
                 while let Some(command) = receiver.blocking_recv() {
                     let result = match command.operation {
-                        Operation::Start(segments, include_all_files) => manager.start_scoped(
-                            &worker_root,
-                            &segments,
-                            settings.clone(),
-                            include_all_files,
-                        ),
+                        Operation::Start(segments, scope) => {
+                            let settings = match scope {
+                                Scope::Configured(_) => Ok(settings.clone()),
+                                Scope::Pin => pin_device_id(worker_params.as_ref()).map(|_| None),
+                            };
+                            settings.and_then(|settings| {
+                                manager.start_with_scope(&worker_root, &segments, settings, scope)
+                            })
+                        }
                         Operation::Snapshot(id) => manager.snapshot(&id),
                         Operation::Cancel(id) => manager.cancel(&id),
                     };
@@ -86,7 +104,11 @@ impl Uploads {
             }),
             Err(error) => Owner::Unavailable(error.to_string()),
         };
-        Arc::new(Self { root, owner })
+        Arc::new(Self {
+            root,
+            owner,
+            params,
+        })
     }
     async fn request(&self, operation: Operation) -> Result<Value, Failure> {
         let controller = match &self.owner {
@@ -111,17 +133,13 @@ impl Uploads {
             .map_err(failure)?;
         value(&result)
     }
-    pub(super) fn summary(
-        &self,
-        segments: &[String],
-        include_all_files: bool,
-    ) -> Result<Value, Failure> {
-        let segments = catalog::validate_selection(&self.root, segments).map_err(failure)?;
+    pub(super) fn summary(&self, segments: &[String], scope: Scope) -> Result<Value, Failure> {
+        if scope == Scope::Pin {
+            pin_device_id(self.params.as_ref()).map_err(failure)?;
+        }
+        let segments = catalog::summaries(&self.root, segments, scope).map_err(failure)?;
         let mut summaries = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let directory = catalog::segment_dir(&self.root, &segment).map_err(failure)?;
-            let files =
-                catalog::file_summary_scoped(&directory, include_all_files).map_err(failure)?;
+        for (segment, files) in segments {
             let total = files.iter().try_fold(0_u64, |total, file| {
                 total
                     .checked_add(file.size)
@@ -146,6 +164,16 @@ impl Uploads {
                 ("totalSizeLabel", Value::text(&catalog::size_label(total))),
             ]));
         }
+        if scope == Scope::Pin {
+            return Ok(Value::object([
+                ("ok", Value::Bool(true)),
+                (
+                    "receiver",
+                    Value::text(openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL),
+                ),
+                ("summaries", Value::Array(summaries)),
+            ]));
+        }
         Ok(Value::object([
             ("ok", Value::Bool(true)),
             ("summaries", Value::Array(summaries)),
@@ -154,15 +182,57 @@ impl Uploads {
     pub(super) async fn start(
         &self,
         segments: Vec<String>,
-        include_all_files: bool,
+        scope: Scope,
     ) -> Result<Value, Failure> {
-        self.request(Operation::Start(segments, include_all_files))
-            .await
+        self.request(Operation::Start(segments, scope)).await
     }
     pub(super) async fn snapshot(&self, id: String) -> Result<Value, Failure> {
         self.request(Operation::Snapshot(id)).await
     }
     pub(super) async fn cancel(&self, id: String) -> Result<Value, Failure> {
         self.request(Operation::Cancel(id)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn pin_summary_needs_a_dongle_id_and_exposes_only_the_receiver() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let params = Params::open(&root.join("params"), "d").unwrap();
+        let folder = root.join("test--0");
+        fs::create_dir(&folder).unwrap();
+        for name in ["fcamera.hevc", "qcamera.ts", "rlog", "dcamera.hevc"] {
+            fs::write(folder.join(name), b"data").unwrap();
+        }
+        let uploads = Uploads::new(
+            root.into(),
+            root.join("no-worker"),
+            None,
+            Some(params.clone()),
+        );
+        let segments = ["test--0".into()];
+        assert!(matches!(
+            uploads.summary(&segments, Scope::Pin),
+            Err(Failure::Http { status: 409, .. })
+        ));
+        params.put("DongleId", b"test_device").unwrap();
+        let summary = uploads.summary(&segments, Scope::Pin).unwrap();
+        assert!(summary
+            .get("receiver")
+            .text_eq(openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL));
+        assert!(!summary.has("deviceId"));
+        let Value::Array(items) = summary.get("summaries") else {
+            panic!()
+        };
+        assert!(items[0].get("totalSize").number_eq(12));
+        assert!(!uploads
+            .summary(&segments, Scope::Configured(false))
+            .unwrap()
+            .has("receiver"));
     }
 }

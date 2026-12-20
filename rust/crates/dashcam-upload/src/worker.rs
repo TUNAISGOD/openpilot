@@ -1,5 +1,5 @@
 use crate::{
-    metadata,
+    metadata, pin,
     state::{Clock, Finish, Progress},
     Error,
 };
@@ -29,7 +29,45 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_upload: Option<PathBuf>,
 }
+pub fn pin_device_id(params: Option<&openpilot_params::Params>) -> Result<String, Error> {
+    let device = params
+        .and_then(|params| params.get("DongleId").ok().flatten())
+        .and_then(|value| String::from_utf8(value).ok())
+        .unwrap_or_default();
+    let device = device.trim();
+    validate_pin_id(device)?;
+    Ok(device.to_owned())
+}
+
+fn validate_pin_id(device: &str) -> Result<(), Error> {
+    if !(8..=64).contains(&device.len())
+        || !device
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        || device == "UnregisteredDevice"
+    {
+        return Err(Error::Http {
+            status: 409,
+            text: "원본전송에 필요한 기기 식별자(DongleId)를 확인할 수 없습니다.".into(),
+        });
+    }
+    Ok(())
+}
+
 impl Settings {
+    fn for_pin(root: PathBuf, device: &str) -> Result<Self, Error> {
+        validate_pin_id(device)?;
+        Ok(Self {
+            root,
+            base_url: openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL.into(),
+            token: String::new(),
+            metadata: serde_json::json!({"deviceId": device}),
+            webhook: String::new(),
+            concurrency: 3,
+            private_upload: None,
+        })
+    }
+
     pub fn for_runtime(logger: &mut openpilot_logging::producer::Logger) -> Result<Self, Error> {
         let params = openpilot_params::Params::for_runtime()
             .map_err(|error| Error::Runtime(error.to_string()))?;
@@ -110,6 +148,7 @@ pub fn concurrency(value: Option<&str>) -> usize {
     }
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     pub parent_pid: u32,
     #[serde(default)]
@@ -118,6 +157,63 @@ pub struct Request {
     pub id: String,
     pub segments: Vec<String>,
     pub settings: Option<Settings>,
+}
+
+// A Pin request deliberately has no ordinary "segments" field. An older
+// worker must reject it instead of falling back to the configured destination.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Launch {
+    Pin {
+        parent_pid: u32,
+        root: PathBuf,
+        pin_segments: pin::Manifest,
+    },
+    Configured(Request),
+}
+
+pub(crate) enum Selection {
+    Configured(bool),
+    Pin(Vec<pin::Opened>),
+}
+
+impl Launch {
+    fn parent_pid(&self) -> u32 {
+        match self {
+            Self::Pin { parent_pid, .. } => *parent_pid,
+            Self::Configured(request) => request.parent_pid,
+        }
+    }
+
+    fn prepare(
+        self,
+        logger: &mut openpilot_logging::producer::Logger,
+    ) -> Result<(Settings, Vec<String>, Selection), Error> {
+        match self {
+            Self::Pin {
+                root, pin_segments, ..
+            } => {
+                let opened = pin::prepare(&root, &pin_segments)?;
+                let params = openpilot_params::Params::for_runtime()
+                    .map_err(|error| Error::Runtime(error.to_string()))?;
+                let device = pin_device_id(Some(&params))?;
+                let settings = Settings::for_pin(root, &device)?;
+                let segments = pin_segments.into_iter().map(|(name, _)| name).collect();
+                Ok((settings, segments, Selection::Pin(opened)))
+            }
+            Self::Configured(request) => {
+                let mut settings = request
+                    .settings
+                    .map_or_else(|| Settings::for_runtime(logger), Ok)?;
+                settings.root = request.root;
+                Ok((
+                    settings,
+                    request.segments,
+                    Selection::Configured(request.include_all_files),
+                ))
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -181,8 +277,8 @@ pub fn run() -> Result<(), Error> {
         .map_err(std::io::Error::from)?;
     let mut first = String::new();
     io::stdin().read_line(&mut first)?;
-    let request: Request = serde_json::from_str(&first)?;
-    if rustix::process::getppid().map(|pid| pid.as_raw_pid() as u32) != Some(request.parent_pid) {
+    let launch: Launch = serde_json::from_str(&first)?;
+    if rustix::process::getppid().map(|pid| pid.as_raw_pid() as u32) != Some(launch.parent_pid()) {
         return Err(Error::Runtime("upload manager no longer exists".into()));
     }
     let output = Output(Arc::new(Mutex::new(io::stdout())));
@@ -196,18 +292,10 @@ pub fn run() -> Result<(), Error> {
         }
     });
     let mut logger = openpilot_logging::producer::Factory::for_runtime()?.logger();
-    let result = request
-        .settings
-        .map_or_else(|| Settings::for_runtime(&mut logger), Ok)
-        .and_then(|mut settings| {
-            settings.root = request.root;
-            crate::engine::run(
-                settings,
-                request.segments,
-                request.include_all_files,
-                canceled,
-                output.clone(),
-            )
+    let result = launch
+        .prepare(&mut logger)
+        .and_then(|(settings, segments, selection)| {
+            crate::engine::run(settings, segments, selection, canceled, output.clone())
         });
     match result {
         Ok(patch) => output.emit(Event::Finish { patch }),
@@ -224,5 +312,53 @@ pub fn run() -> Result<(), Error> {
                 },
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pin_uses_only_the_receiver_device_id_and_a_fresh_session() {
+        let settings = Settings::for_pin("/unused".into(), "test_device").unwrap();
+        assert_eq!(
+            settings.base_url,
+            openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL
+        );
+        assert!(settings.private_upload.is_none());
+        assert!(settings.token.is_empty() && settings.webhook.is_empty());
+        assert_eq!(settings.metadata, json!({"deviceId":"test_device"}));
+        let fields = metadata::fields(&settings.metadata).unwrap();
+        let payload = openpilot_web_upload::session_payload(&fields, "dashcam").unwrap();
+        let payload: Value = serde_json::from_str(&payload.to_json().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"deviceId":"test_device","purpose":"dashcam"})
+        );
+        for invalid in ["unknown", "UnregisteredDevice", "", "invalid/id"] {
+            assert!(Settings::for_pin("/unused".into(), invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn pin_worker_protocol_rejects_mixed_requests_and_cannot_fall_back() {
+        let mut pin = json!({"parent_pid":9,"root":"/test","pin_segments":[]});
+        assert!(matches!(
+            serde_json::from_value::<Launch>(pin.clone()),
+            Ok(Launch::Pin { .. })
+        ));
+        assert!(serde_json::from_value::<Request>(pin.clone()).is_err());
+        pin["include_all_files"] = json!(true);
+        assert!(serde_json::from_value::<Launch>(pin.clone()).is_err());
+        pin["id"] = json!("test");
+        pin["segments"] = json!(["abc--0"]);
+        assert!(serde_json::from_value::<Launch>(pin.clone()).is_err());
+        pin.as_object_mut().unwrap().remove("pin_segments");
+        assert!(matches!(
+            serde_json::from_value::<Launch>(pin),
+            Ok(Launch::Configured(_))
+        ));
     }
 }

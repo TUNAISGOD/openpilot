@@ -15,8 +15,8 @@ mod transport;
 mod webdav;
 
 pub use api::{
-    create_session, create_session_with_purpose, health, post_bytes_socket, post_json_total,
-    send_complete,
+    create_default_dashcam_session, create_session, create_session_with_purpose, health,
+    post_bytes_socket, post_json_total, send_complete, send_default_dashcam_complete,
 };
 pub use folder::{FolderUpload, Observer, Progress, CHUNK_SIZE};
 pub use multipart::TmuxUpload;

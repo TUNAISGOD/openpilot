@@ -1,5 +1,5 @@
 use crate::Error;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -181,7 +181,14 @@ pub fn segment_dir(root: &Path, segment: &str) -> Result<PathBuf, Error> {
     }
     Ok(path)
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Configured(bool),
+    Pin,
+}
+pub const PIN_SEGMENT_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SourceFile {
     pub kind: String,
     pub name: String,
@@ -190,6 +197,24 @@ pub struct SourceFile {
     pub size_label: String,
 }
 pub const RLOG_NAMES: &[&str] = &["rlog.zst", "rlog.bz2", "rlog"];
+pub(crate) const QCAMERA_NAMES: &[&str] = &["qcamera.ts", "qcamera.mp4"];
+
+pub fn summaries(
+    root: &Path,
+    segments: &[String],
+    scope: Scope,
+) -> Result<Vec<(String, Vec<SourceFile>)>, Error> {
+    match scope {
+        Scope::Configured(all) => validate_selection(root, segments)?
+            .into_iter()
+            .map(|segment| {
+                let files = file_summary_scoped(&segment_dir(root, &segment)?, all)?;
+                Ok((segment, files))
+            })
+            .collect(),
+        Scope::Pin => crate::pin::summaries(root, segments),
+    }
+}
 pub fn file_summary(directory: &Path) -> Result<Vec<SourceFile>, Error> {
     file_summary_scoped(directory, false)
 }
@@ -198,12 +223,15 @@ pub fn file_summary_scoped(
     include_all_files: bool,
 ) -> Result<Vec<SourceFile>, Error> {
     let mut files = Vec::new();
-    for (kind, names) in [
-        ("qcamera", &["qcamera.ts", "qcamera.mp4"][..]),
-        ("rlog", RLOG_NAMES),
-    ] {
+    for (kind, names) in [("qcamera", QCAMERA_NAMES), ("rlog", RLOG_NAMES)] {
         for name in names {
-            if let Ok(meta) = fs::metadata(directory.join(name)) {
+            if let Ok(meta) = fs::symlink_metadata(directory.join(name)) {
+                // A cabin recording must never be selected via a qcamera/rlog alias.
+                if !include_all_files
+                    && (meta.is_symlink() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1)
+                {
+                    return Err(bad("linked recording is not allowed", 409));
+                }
                 if meta.is_file() && meta.len() > 0 {
                     files.push(SourceFile {
                         kind: kind.into(),

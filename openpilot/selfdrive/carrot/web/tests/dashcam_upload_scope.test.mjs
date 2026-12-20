@@ -7,9 +7,10 @@ import { dashcamUploadStats } from "../src/features/logs/upload_summary.js";
 const source = await readFile(new URL("../src/features/logs/dashcam.js", import.meta.url), "utf8");
 const uploadFunction = source.slice(source.indexOf("async function uploadDashcamSegments("), source.indexOf("async function uploadRecentDashcamSegments("));
 
-async function runUpload(scope, confirm = true) {
+async function runUpload(scope, confirm = true, extra = [], receiver = "https://lunabox.myqnapcloud.com:18443") {
   const requests = [];
   const summaries = [];
+  const dialogs = [];
   const context = vm.createContext({
     dashcamUploadActiveJobId: null,
     getRememberedDashcamUploadJob: () => null,
@@ -20,15 +21,17 @@ async function runUpload(scope, confirm = true) {
       assert.equal(options.choices[0].current, true);
       return scope;
     },
-    appConfirm: async () => confirm,
+    escapeHtml: value => value,
+    appConfirm: async (_, dialog) => { dialogs.push(dialog); return confirm; },
     dashcamUploadConfirmHtml: (stats) => { summaries.push(stats); return "summary"; },
     dashcamUploadStats,
     postJson: async (url, body) => {
       requests.push({ url, ...body });
-      if (url.endsWith("/summary")) return { summaries: [{
+      if (url.endsWith("summary")) return { receiver, summaries: [{
         segment: "route--0",
         files: [
           { name: "qcamera.ts", size: 10 }, { name: "rlog.zst", size: 20 },
+          ...extra,
           ...(body.includeAllFiles ? [{ name: "ecamera.hevc", size: 100 }, { name: "fcamera.hevc", size: 200 }] : []),
         ],
       }] };
@@ -43,7 +46,7 @@ async function runUpload(scope, confirm = true) {
   await context.uploadDashcamSegments(["route--0"], {
     showProgress: false, showResult: false, showSuccessToast: false,
   });
-  return { requests, summaries };
+  return { requests, summaries, dialogs };
 }
 
 for (const scope of ["default", "all"]) {
@@ -65,4 +68,29 @@ test("canceling size confirmation never starts an upload", async () => {
   const { requests } = await runUpload("all", false);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, "/api/dashcam/upload/summary");
+});
+
+test("Pin confirms HD, wide, low resolution and log before using the dedicated route", async () => {
+  const files = [{ name: "fcamera.hevc", size: 200 }, { name: "ecamera.hevc", size: 100 }];
+  const { requests, dialogs, summaries } = await runUpload("pin", true, files);
+  assert.deepEqual(requests.map(r => r.url), ["/api/dashcam/upload/pin-summary", "/api/dashcam/upload/pin-start"]);
+  assert.ok(requests.every(r => !("includeAllFiles" in r)));
+  assert.equal(summaries[0].bytes, 330);
+  assert.match(dialogs[0].messageHtml, /lunabox.myqnapcloud.com:18443/);
+  assert.match(dialogs[0].messageHtml, /ecamera × 1/);
+  assert.match(dialogs[0].messageHtml, /qcamera × 1/);
+  const canceled = await runUpload("pin", false, files.slice(0, 1));
+  assert.equal(canceled.requests.length, 1);
+  assert.match(canceled.dialogs[0].messageHtml, /ecamera × 0/);
+});
+
+test("Pin refuses missing HD and unexpected cabin files", async () => {
+  await assert.rejects(runUpload("pin"), /Check the road video/);
+  await assert.rejects(runUpload("pin", true, [
+    { name: "fcamera.hevc", size: 2 }, { name: "dcamera.hevc", size: 5 },
+  ]), /Check the road video/);
+});
+
+test("original upload refuses a different receiver", async () => {
+  await assert.rejects(runUpload("pin", true, [{ name: "fcamera.hevc", size: 2 }], "https://example.com"), /unavailable/);
 });
