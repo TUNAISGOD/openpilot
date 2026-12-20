@@ -701,6 +701,15 @@ test('Parallax is a parked Jetson choice and can restore LS2 without a working h
     return { library: library(body.action === 'orin', true) };
   };
   const orin = () => cardSelect(editor, 'jetson');
+  const full = library(false, true);
+  Object.assign(full.orin_models[1], { available: false, blocked_reason: 'orin_cache_full' });
+  renderLibrary(full, true);
+  assert.ok(rows(editor).some(e => /Parallax Personal.*6 or more engines/.test(e.textContent)));
+  assert.ok(orin().children[1].disabled);
+  assert.equal(orin().value, ls2);
+  orin().value = id;
+  await orin().events.change();
+  assert.deepEqual(calls, []);
   renderLibrary(library(false, false), true);
   for (const kind of ['internal', 'egpu']) {
     assert.ok(!cardSelect(editor, kind).children.some(option => option.value === id));

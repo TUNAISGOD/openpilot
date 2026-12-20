@@ -394,7 +394,13 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
     jetson = modelCard("jetson", t("jetson"), orin,
       orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name);
     jetson.append(text("p", t(reboot ? "parallax_reboot" : "orin_label")));
-    if (choices.some(model => model.id === PARALLAX)) {
+    const parallax = choices.find(model => model.id === PARALLAX);
+    if (parallax) {
+      if (parallax.blocked_reason === "orin_cache_full") {
+        const notice = text("p", `${parallax.name} · ${unavailableReason(parallax)}`);
+        notice.setAttribute("role", "status");
+        jetson.append(notice);
+      }
       jetson.append(text("p", t("parallax_warning")));
     }
     if (profile?.requested || profile?.current) {

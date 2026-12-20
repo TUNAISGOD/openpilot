@@ -181,8 +181,8 @@
   padding: 18px;
   border: 1px solid var(--md-outline-var);
   border-radius: 18px;
-  background: var(--md-surface-container);
-  color: var(--md-on-surface);
+  background: #171b23;
+  color: #f2f4f8;
 }
 .model-library-dialog::backdrop { background: #0009; }
 .model-library-dialog__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
