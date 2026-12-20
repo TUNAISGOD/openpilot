@@ -1504,7 +1504,7 @@ window.CarrotTranslations.register("en", {
     upload_scope_default: "Default: qcamera + rlog",
     upload_scope_pin: "Send originals",
     upload_pin_missing: "Check the road video, low-resolution video and rlog in every segment.",
-    upload_pin_notice: "Send original road and available wide footage, low-resolution video, logs with location and vehicle data, and device ID to an external server. Cabin camera files are excluded. Wi-Fi recommended.",
+    upload_pin_notice: "Send original road and available wide footage, low-resolution video and logs with location and vehicle data to an external server. The server uses the vehicle name, model year and device identifier for the folder name. Cabin camera files are excluded. Wi-Fi recommended.",
     upload_pin_send: "Send originals",
     upload_scope_all: "All files in selected folders",
     upload_scope_help: "Default and original uploads exclude cabin video. Originals add HD road and available wide video to qcamera and rlog. All files may include cabin footage.",

@@ -1395,7 +1395,7 @@ window.CarrotTranslations.register("zh", {
     upload_scope_default: "默认：qcamera + rlog",
     upload_scope_pin: "发送原始文件",
     upload_pin_missing: "请检查每个片段的前视原片、低清视频和 rlog。",
-    upload_pin_notice: "将前视原片、可用的广角视频、低清视频、含位置和车辆信息的日志及设备标识符发送至外部服务器。不含车内摄像头文件。建议使用 Wi-Fi。",
+    upload_pin_notice: "将前视原片、可用的广角视频、低清视频和含位置及车辆信息的日志发送至外部服务器。接收文件夹以车辆名称、年款和设备标识符命名。不含车内摄像头文件。建议使用 Wi-Fi。",
     upload_pin_send: "发送原始文件",
     upload_scope_all: "所选文件夹中的所有文件",
     upload_scope_help: "默认发送和发送原始文件均排除车内视频。原始文件包括低清视频、rlog、高清前视和可用的广角视频。所有文件可能包含车内视频。",

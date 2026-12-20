@@ -83,6 +83,8 @@ test("Pin confirms HD, wide, low resolution and log before using the dedicated r
   assert.match(dialogs[0].messageHtml, /lunabox.myqnapcloud.com:18443/);
   assert.match(dialogs[0].messageHtml, /ecamera × 1/);
   assert.match(dialogs[0].messageHtml, /qcamera × 1/);
+  assert.match(dialogs[0].messageHtml, /vehicle name, model year and device identifier/);
+  assert.match(dialogs[0].messageHtml, /Cabin camera files are excluded/);
   const canceled = await runUpload("pin", false, files.slice(0, 1));
   assert.equal(canceled.requests.length, 1);
   assert.match(canceled.dialogs[0].messageHtml, /ecamera × 0/);

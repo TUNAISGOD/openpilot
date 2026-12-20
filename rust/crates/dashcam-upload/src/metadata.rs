@@ -111,6 +111,43 @@ pub fn hardware_serial() -> String {
         .and_then(|line| serial_from_cmdline(&line).map(str::to_owned))
         .unwrap_or_default()
 }
+
+// The receiver stores routes/<carName> <deviceId>/<segment>. Use the same
+// bounded ASCII component in the session, completion manifest and share links.
+pub(crate) fn pin_car_name(params: &Params, nx4_marker: &Path) -> String {
+    let label = |key: &str| {
+        let raw = params.get(key).ok()??;
+        let text = std::str::from_utf8(&raw).ok()?.trim();
+        if text.len() > 96
+            || text.contains("..")
+            || text.starts_with('.')
+            || text.ends_with('.')
+            || !text.bytes().any(|b| b.is_ascii_alphabetic())
+            || matches!(
+                text.to_ascii_lowercase().as_str(),
+                "mock" | "none" | "null" | "unknown"
+            )
+        {
+            return None;
+        }
+        // Account for the punctuation and spelling in Carrot Web's car list.
+        let name = text.replace('Š', "S").replace(['(', ')', ',', '&'], "_");
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_. -".contains(&b))
+            .then_some(name)
+    };
+    let selected = label("CarSelected3");
+    // The catalog entry alone cannot distinguish a 2024 car from a 2022/23.
+    if selected.as_deref() == Some("Hyundai Tucson Hybrid 2022-24")
+        && fs::symlink_metadata(nx4_marker).is_ok_and(|m| m.is_file() && m.len() == 0)
+    {
+        return "TUCSON NX4 2024".into();
+    }
+    selected
+        .or_else(|| label("CarName"))
+        .unwrap_or_else(|| "Unknown Car".into())
+}
+
 pub fn upload_metadata(
     params: Option<&Params>,
     repo: &Path,

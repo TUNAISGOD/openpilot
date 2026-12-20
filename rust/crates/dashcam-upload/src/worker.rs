@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     env,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -55,13 +55,18 @@ fn validate_pin_id(device: &str) -> Result<(), Error> {
 }
 
 impl Settings {
-    fn for_pin(root: PathBuf, device: &str) -> Result<Self, Error> {
-        validate_pin_id(device)?;
+    fn for_pin(
+        root: PathBuf,
+        params: &openpilot_params::Params,
+        nx4_marker: &Path,
+    ) -> Result<Self, Error> {
+        let device = pin_device_id(Some(params))?;
+        let car = metadata::pin_car_name(params, nx4_marker);
         Ok(Self {
             root,
             base_url: openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL.into(),
             token: String::new(),
-            metadata: serde_json::json!({"deviceId": device}),
+            metadata: serde_json::json!({"deviceId": device, "carName": car}),
             webhook: String::new(),
             concurrency: 3,
             private_upload: None,
@@ -196,8 +201,11 @@ impl Launch {
                 let opened = pin::prepare(&root, &pin_segments)?;
                 let params = openpilot_params::Params::for_runtime()
                     .map_err(|error| Error::Runtime(error.to_string()))?;
-                let device = pin_device_id(Some(&params))?;
-                let settings = Settings::for_pin(root, &device)?;
+                let settings = Settings::for_pin(
+                    root,
+                    &params,
+                    Path::new("/data/carrot/state/tuna_tucson_nx4_2024"),
+                )?;
                 let segments = pin_segments.into_iter().map(|(name, _)| name).collect();
                 Ok((settings, segments, Selection::Pin(opened)))
             }
@@ -318,28 +326,114 @@ pub fn run() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openpilot_params::Params;
     use serde_json::json;
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
-    fn pin_uses_only_the_receiver_device_id_and_a_fresh_session() {
-        let settings = Settings::for_pin("/unused".into(), "test_device").unwrap();
+    fn pin_session_sends_only_device_and_car_to_the_fixed_receiver() {
+        let temp = tempfile::tempdir().unwrap();
+        let params = Params::open(temp.path(), "d").unwrap();
+        let marker = temp.path().join("marker");
+        fs::write(&marker, b"").unwrap();
+        params.put("DongleId", b"test_device").unwrap();
+        params
+            .put("CarSelected3", b"Hyundai Tucson Hybrid 2022-24")
+            .unwrap();
+        params.put("CarName", b"HYUNDAI_TUCSON_4TH_GEN").unwrap();
+        params.put("HardwareSerial", b"never-send-this").unwrap();
+        let settings = Settings::for_pin("/unused".into(), &params, &marker).unwrap();
         assert_eq!(
             settings.base_url,
             openpilot_web_upload::DEFAULT_WEB_UPLOAD_URL
         );
         assert!(settings.private_upload.is_none());
         assert!(settings.token.is_empty() && settings.webhook.is_empty());
-        assert_eq!(settings.metadata, json!({"deviceId":"test_device"}));
+        assert_eq!(
+            settings.metadata,
+            json!({"deviceId":"test_device","carName":"TUCSON NX4 2024"})
+        );
         let fields = metadata::fields(&settings.metadata).unwrap();
         let payload = openpilot_web_upload::session_payload(&fields, "dashcam").unwrap();
         let payload: Value = serde_json::from_str(&payload.to_json().unwrap()).unwrap();
         assert_eq!(
             payload,
-            json!({"deviceId":"test_device","purpose":"dashcam"})
+            json!({"deviceId":"test_device","carName":"TUCSON NX4 2024","purpose":"dashcam"})
         );
         for invalid in ["unknown", "UnregisteredDevice", "", "invalid/id"] {
-            assert!(Settings::for_pin("/unused".into(), invalid).is_err());
+            params.put("DongleId", invalid.as_bytes()).unwrap();
+            assert!(Settings::for_pin("/unused".into(), &params, &marker).is_err());
         }
+    }
+
+    #[test]
+    fn pin_alias_requires_the_exact_selection_and_a_local_empty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let params = Params::open(temp.path(), "d").unwrap();
+        let marker = temp.path().join("marker");
+        let name = || metadata::pin_car_name(&params, &marker);
+        let tucson = "Hyundai Tucson Hybrid 2022-24";
+        params.put("CarSelected3", tucson.as_bytes()).unwrap();
+        assert_eq!(name(), tucson);
+        fs::write(&marker, b"private contents").unwrap();
+        assert_eq!(name(), tucson);
+        fs::remove_file(&marker).unwrap();
+        let empty = temp.path().join("empty");
+        fs::write(&empty, b"").unwrap();
+        symlink(&empty, &marker).unwrap();
+        assert_eq!(name(), tucson);
+        fs::remove_file(&marker).unwrap();
+        fs::rename(empty, &marker).unwrap();
+        assert_eq!(name(), "TUCSON NX4 2024");
+        params.put("CarName", b"HYUNDAI_TUCSON_4TH_GEN").unwrap();
+        for (selected, expected) in [
+            ("Hyundai Tucson 2023-24", "Hyundai Tucson 2023-24"),
+            (" Kia EV4 2025\n", "Kia EV4 2025"),
+            (
+                "Kia EV6 (with HDA II) 2022-24",
+                "Kia EV6 _with HDA II_ 2022-24",
+            ),
+            ("Škoda Octavia 2015-19", "Skoda Octavia 2015-19"),
+            ("MOCK", "HYUNDAI_TUCSON_4TH_GEN"),
+        ] {
+            params.put("CarSelected3", selected.as_bytes()).unwrap();
+            assert_eq!(name(), expected);
+        }
+    }
+
+    #[test]
+    fn pin_rejects_unsafe_or_missing_labels_without_sending_other_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let params = Params::open(temp.path(), "d").unwrap();
+        let marker = temp.path().join("missing");
+        let name = || metadata::pin_car_name(&params, &marker);
+        assert_eq!(name(), "Unknown Car");
+        params.put("CarName", b"None").unwrap();
+        for invalid in [
+            "",
+            "NONE",
+            "mock",
+            "unknown",
+            "null",
+            "-",
+            "..",
+            "../route",
+            "a\\b",
+            "a%2Fb",
+            "a?b",
+            "a#b",
+            "a\nb",
+            "a\0b",
+            &"a".repeat(97),
+        ] {
+            params.put("CarSelected3", invalid.as_bytes()).unwrap();
+            assert_eq!(name(), "Unknown Car", "{invalid:?}");
+        }
+        params.put("CarSelected3", b"car\xff").unwrap();
+        params.put("CarName", b"../unsafe").unwrap();
+        assert_eq!(name(), "Unknown Car");
+        params.put("CarName", b"KIA_EV4").unwrap();
+        assert_eq!(name(), "KIA_EV4");
     }
 
     #[test]

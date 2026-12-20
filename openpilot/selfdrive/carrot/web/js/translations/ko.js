@@ -1589,7 +1589,7 @@ window.CarrotTranslations.register("ko", {
     upload_scope_default: "기본: qcamera + rlog",
     upload_scope_pin: "원본전송",
     upload_pin_missing: "선택한 모든 구간의 전방 원본, 저화질 영상과 rlog를 확인하세요.",
-    upload_pin_notice: "외부 서버로 전방 원본과 광각 영상(있는 경우), 저화질 영상, 위치·차량 정보가 담긴 주행 로그와 기기 식별자를 보냅니다. 실내 카메라 파일은 제외합니다. 대용량이므로 Wi-Fi를 권장합니다.",
+    upload_pin_notice: "외부 서버로 전방 원본과 광각 영상(있는 경우), 저화질 영상, 위치·차량 정보가 담긴 주행 로그를 보냅니다. 수신 폴더 이름에 차량명·연식과 기기 식별자를 사용합니다. 실내 카메라 파일은 제외합니다. 대용량이므로 Wi-Fi를 권장합니다.",
     upload_pin_send: "원본전송",
     upload_scope_all: "선택한 폴더의 모든 파일",
     upload_scope_help: "기본 전송과 원본전송은 실내 영상을 제외합니다. 원본전송은 저화질 영상과 rlog에 고화질 전방·광각(있는 경우)을 추가합니다. 모든 파일을 선택하면 실내 영상도 포함될 수 있습니다.",

@@ -1692,7 +1692,7 @@ async function uploadDashcamSegments(segments, options = {}) {
         }
         pinNotice = `<p><strong>${escapeHtml(summary.receiver)}</strong></p>
           <p>fcamera × ${targets.length} · ecamera × ${wide} · qcamera × ${targets.length} · rlog × ${targets.length}</p>
-          <p>${escapeHtml(getUIText("upload_pin_notice", "Send original road footage, location logs and device information to an external server. Cabin camera files are excluded. Wi-Fi recommended."))}</p>`.replace(/>\s+</g, "><");
+          <p>${escapeHtml(getUIText("upload_pin_notice", "Send original road and available wide footage, low-resolution video and logs with location and vehicle data to an external server. The server uses the vehicle name, model year and device identifier for the folder name. Cabin camera files are excluded. Wi-Fi recommended."))}</p>`.replace(/>\s+</g, "><");
       }
       uploadStats = dashcamUploadStats(summary.summaries);
     } catch (error) {
