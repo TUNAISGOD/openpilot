@@ -1245,23 +1245,23 @@
       "group": "크루즈",
       "name": "CarrotCruiseMode",
       "title": "당근크루즈모드",
-      "descr": "0: 기존 방식\n3: Parallax 자동 (실험용). Jetson에서 Parallax를 선택하고 일반 크루즈가 작동 중일 때만 신호 정지와 경로의 회전·분기 구간에서 사용합니다. 조향은 허용된 경우에만 적용합니다. 준비 전이나 오류 시 기존 제어를 사용합니다.",
+      "descr": "0 기존 당근크루즈\n1 가감속과 정지에 Parallax 제안 반영, 조향은 기존 방식\n2 1번에 더해 조향 허용 시 Parallax 곡률 반영\n3 당크레디를 켠 뒤 신호 정지·회전·분기 구간에서만 자동 적용\n1~3은 실험 기능입니다. 주차 중 설정하세요. 젯슨 Parallax와 크루즈가 활성화되어야 하며 응답이 유효하지 않으면 기존 제어를 사용합니다.",
       "egroup": "CRUISE",
       "etitle": "Carrot Cruise Mode",
-      "edescr": "0: Standard\n3: Automatic Parallax (experimental). Requires the Parallax model on Jetson and active cruise. Only for signal stops and guided turns or forks. Steering requires lateral control. Standard control during warm-up or errors.",
+      "edescr": "0 Standard cruise\n1 Parallax acceleration and stops with standard steering\n2 Mode 1 plus Parallax curvature when steering is allowed\n3 Auto during signal stops, turns and forks with Carrot Ready on\nModes 1–3 are experimental. Set while parked. Requires active Jetson Parallax and cruise. Invalid responses fall back to standard control.",
       "cgroup": "巡航设置",
       "ctitle": "胡萝卜巡航模式",
-      "cdescr": "0: 常规\n3: 自动 Parallax（实验性）。需在 Jetson 上选择 Parallax 且巡航已开启。仅用于信号灯停车、导航转弯和分岔，转向须已获准。准备中或出错时使用常规控制。",
+      "cdescr": "0 常规巡航\n1 Parallax 加减速与停车，保持原有转向\n2 在模式 1 基础上，允许转向时采用 Parallax 曲率\n3 开启 Carrot Ready 后仅在信号灯停车、转弯和分岔时自动应用\n1～3 为实验功能，请停车后设置。需要启用 Jetson Parallax 和巡航。响应无效时使用常规控制。",
       "min": 0,
       "max": 3,
       "default": 0,
-      "unit": 3,
+      "unit": 1,
       "risk": "high",
       "control": "segmented",
       "options": {
-        "ko": ["0 기존", "1 미사용", "2 미사용", "3 자동"],
-        "en": ["0 Standard", "1 Unused", "2 Unused", "3 Auto"],
-        "zh": ["0 常规", "1 未使用", "2 未使用", "3 自动"]
+        "ko": ["0 기존", "1 가감속", "2 가감속+조향", "3 자동"],
+        "en": ["0 Standard", "1 Longitudinal", "2 Both", "3 Auto"],
+        "zh": ["0 常规", "1 加减速", "2 加减速+转向", "3 自动"]
       }
     },
     {

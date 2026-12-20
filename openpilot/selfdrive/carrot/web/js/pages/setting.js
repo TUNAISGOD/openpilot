@@ -860,7 +860,7 @@ function getDeclaredSettingOptionLabel(name, value) {
 function normalizeSettingNumericValue(raw, p, previous = null) {
   const text = String(raw).trim();
   if (!text || !Number.isFinite(Number(text))) return null;
-  if (p.name === "CarrotCruiseMode" && text !== "0" && text !== "3") return null;
+  if (p.name === "CarrotCruiseMode" && (!["number", "string"].includes(typeof raw) || !/^[0-3]$/.test(text))) return null;
   const min = Number(p.min);
   const max = Number(p.max);
   let next = Math.max(min, Math.min(max, Number(text)));
@@ -1131,8 +1131,6 @@ async function playSoundLanguageSample(value) {
 }
 
 function getSettingOptionValues(name, config) {
-  // Only the opt-in automatic policy is supported alongside standard cruise.
-  if (name === "CarrotCruiseMode") return [0, 3];
   if (String(name || "") === "SoundLanguageSetting") {
     return getSoundLanguageSettingOptions().map((option) => String(option.code || "").trim()).filter(Boolean);
   }
