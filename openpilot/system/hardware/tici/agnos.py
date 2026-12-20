@@ -262,7 +262,9 @@ def noop(f: StreamingDecompressor) -> Generator[bytes, None, None]:
 
 
 def get_target_slot_number() -> int:
-  current_slot = subprocess.check_output(["abctl", "--boot_slot"], encoding='utf-8').strip()
+  current_slot = subprocess.check_output(["abctl", "--boot_slot"], stderr=subprocess.STDOUT, encoding='utf-8').strip()
+  if current_slot not in ("_a", "_b"):
+    raise RuntimeError(f"Invalid abctl --boot_slot output: {current_slot!r}")
   return 1 if current_slot == "_a" else 0
 
 
@@ -453,8 +455,12 @@ def swap(manifest_path: str, target_slot_number: int, cloudlog) -> None:
       )
     except subprocess.CalledProcessError as e:
       last_output = e.output or str(e)
+      success = False
+    else:
+      success = True
 
-    if ("No such file or directory" not in last_output) and ("lun as boot lun" in last_output):
+    errors = ("no such file or directory", "failed", "error")
+    if success and "lun as boot lun" in last_output and not any(error in last_output.lower() for error in errors):
       cloudlog.info(f"Swap successful {last_output}")
       return
 
@@ -476,13 +482,38 @@ def transient_download_error(error: requests.exceptions.RequestException) -> boo
                             requests.exceptions.ChunkedEncodingError))
 
 
+def verify_unbootable(slot: int, sys_block: Path = Path("/sys/class/block")) -> None:
+  # AGNOS 19.8 abctl may return 0 without a diagnostic after a failed GPT write.
+  label = "boot" + slot_number_to_suffix(slot)
+  device = Path(get_partition_path(slot, {"name": "boot"})).resolve(strict=True)
+  entry = (sys_block / device.name).resolve(strict=True)
+  number = int((entry / "partition").read_text().strip())
+  if number <= 0:
+    raise RuntimeError(f"Invalid partition number for {label}")
+  disk = device.with_name(entry.parent.name)
+  fields = subprocess.check_output(
+    ["/usr/bin/partx", "--raw", "--noheadings", "--output", "NR,NAME,FLAGS,SCHEME", "--nr", str(number), "--", str(disk)],
+    encoding="utf-8",
+  ).split()
+  if (len(fields) != 4 or fields[:2] != [str(number), label] or fields[3] != "gpt" or not fields[2].startswith("0x")
+      or (int(fields[2], 16) >> 48) & 0xff != 0x80):
+    raise RuntimeError(f"Cannot confirm {label} is unbootable on {disk}: {fields}")
+
+
 def flash_agnos_update(manifest_path: str, target_slot_number: int, cloudlog, standalone=False, retry_network=False) -> None:
   update = json.load(open(manifest_path))
 
   cloudlog.info(f"Target slot {target_slot_number}")
 
   # set target slot as unbootable
-  os.system(f"abctl --set_unbootable {target_slot_number}")
+  if target_slot_number not in (0, 1):
+    raise RuntimeError(f"Invalid target slot: {target_slot_number}")
+  # AGNOS 19.8 also exits 0 on errors. Successful calls are silent.
+  output = subprocess.check_output(["abctl", "--set_unbootable", str(target_slot_number)], stderr=subprocess.STDOUT, encoding="utf-8")
+  if output.strip():
+    raise RuntimeError(f"abctl --set_unbootable failed: {output.strip()}")
+  if Path("/AGNOS").is_file():
+    verify_unbootable(target_slot_number)
 
   for partition in update:
     for attempt in itertools.count(1):

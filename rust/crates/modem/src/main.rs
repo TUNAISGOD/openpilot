@@ -3,6 +3,8 @@ use std::{
     process::ExitCode,
     sync::{atomic::AtomicBool, Arc},
 };
+mod ownership;
+
 fn run() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
     let config = match args.next().as_deref() {
@@ -21,6 +23,12 @@ fn run() -> Result<(), Error> {
     };
     if args.next().is_some() {
         return Err(Error::Contract("unexpected argument"));
+    }
+    // A direct launch must not run PPP or its shutdown cleanup on an OS-owned modem.
+    if std::path::Path::new("/TICI").is_file()
+        && !ownership::app_owns_modem(std::path::Path::new("/"))
+    {
+        return Ok(());
     }
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;

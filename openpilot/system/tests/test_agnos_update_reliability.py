@@ -130,7 +130,7 @@ def test_download_waits_for_wifi_and_can_restart_after_exhaustion(monkeypatch, t
     if elapsed < online_after:
       raise requests.ConnectionError("Wi-Fi not connected")
 
-  monkeypatch.setattr(agnos.os, "system", lambda _cmd: 0)
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: "")
   monkeypatch.setattr(agnos.time, "sleep", sleep)
   monkeypatch.setattr(agnos, "flash_partition", flash)
 
@@ -161,7 +161,7 @@ def test_automatic_download_waits_until_connectivity_returns(monkeypatch, tmp_pa
     if elapsed < online_after:
       raise requests.ConnectionError("offline")
 
-  monkeypatch.setattr(agnos.os, "system", lambda _cmd: 0)
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: "")
   monkeypatch.setattr(agnos.time, "sleep", sleep)
   monkeypatch.setattr(agnos, "flash_partition", flash)
   agnos.flash_agnos_update(str(manifest), 1, FakeLog(), standalone=True, retry_network=True)
@@ -196,7 +196,7 @@ def test_automatic_download_does_not_loop_forever_on_permanent_http_failure(monk
     response.status_code = 404
     raise requests.exceptions.HTTPError(response=response)
 
-  monkeypatch.setattr(agnos.os, "system", lambda _cmd: 0)
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: "")
   monkeypatch.setattr(agnos.time, "sleep", lambda _seconds: None)
   monkeypatch.setattr(agnos, "flash_partition", flash)
   with pytest.raises(RuntimeError, match="Download failed after 5 attempts"):
@@ -215,7 +215,7 @@ def test_non_network_failure_is_not_retried(monkeypatch, tmp_path: Path, retry_n
   def unexpected_sleep(_seconds):
     pytest.fail("A partition write failure must not be retried as a network failure")
 
-  monkeypatch.setattr(agnos.os, "system", lambda _cmd: 0)
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: "")
   monkeypatch.setattr(agnos.time, "sleep", unexpected_sleep)
   monkeypatch.setattr(agnos, "flash_partition", flash)
   with pytest.raises(OSError, match="partition write failed"):
@@ -255,3 +255,77 @@ def test_automatic_cli_never_swaps_after_verification_failure(monkeypatch, mocke
     exec(compile(ast.Module(body=entrypoint.body, type_ignores=[]), str(path), "exec"), namespace)
   assert namespace["flash_agnos_update"].call_count == agnos.VERIFY_FLASH_MAX_ATTEMPTS
   namespace["swap"].assert_not_called()
+
+
+@pytest.mark.parametrize(("output", "target"), [("_a\n", 1), ("_b\n", 0)])
+def test_selects_only_the_other_slot(monkeypatch, output, target):
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: output)
+  assert agnos.get_target_slot_number() == target
+
+
+@pytest.mark.parametrize("output", ["", "a", "_c", "_a\n_b", "error\n_a"])
+def test_rejects_unknown_boot_slot(monkeypatch, output):
+  monkeypatch.setattr(agnos.subprocess, "check_output", lambda *_args, **_kwargs: output)
+  with pytest.raises(RuntimeError, match="boot_slot"):
+    agnos.get_target_slot_number()
+
+
+@pytest.mark.parametrize("zero_exit", [True, False])
+def test_unbootable_failure_prevents_writes(monkeypatch, tmp_path, zero_exit):
+  manifest = tmp_path / "agnos.json"
+  write_manifest(manifest, ("https://downloads.example/image.xz",))
+
+  def fail(cmd, **kwargs):
+    assert cmd == ["abctl", "--set_unbootable", "1"]
+    assert kwargs["stderr"] == agnos.subprocess.STDOUT
+    if not zero_exit:
+      raise agnos.subprocess.CalledProcessError(1, cmd)
+    return "libabctl_setUnbootable: No such file or directory"
+
+  monkeypatch.setattr(agnos.subprocess, "check_output", fail)
+  monkeypatch.setattr(agnos, "flash_partition", lambda *_args: pytest.fail("unexpected partition write"))
+  with pytest.raises((RuntimeError, agnos.subprocess.CalledProcessError)):
+    agnos.flash_agnos_update(str(manifest), 1, FakeLog())
+
+
+@pytest.mark.parametrize("zero_exit", [True, False])
+def test_swap_rejects_error_even_with_marker(monkeypatch, tmp_path, zero_exit):
+  manifest = tmp_path / "agnos.json"
+  write_manifest(manifest)
+
+  def fail(cmd, **_kwargs):
+    marker = "setting /dev/disk/by-partlabel/xbl_b lun as boot lun"
+    if not zero_exit:
+      raise agnos.subprocess.CalledProcessError(1, cmd, output=marker)
+    return marker + "\nlibabctl_setActive: failed to update GPT"
+
+  monkeypatch.setattr(agnos.subprocess, "check_output", fail)
+  monkeypatch.setattr(agnos.time, "sleep", lambda _seconds: None)
+  with pytest.raises(RuntimeError, match="Failed to switch boot slot"):
+    agnos.swap(str(manifest), 1, FakeLog())
+
+
+@pytest.mark.parametrize(("output", "valid"), [
+  ("2 boot_b 0x80000000000000 gpt\n", True), ("2 boot_b 0x7f000000000000 gpt", False),
+  ("2 boot_a 0x80000000000000 gpt", False), ("1 boot_b 0x80000000000000 gpt", False), ("", False),
+])
+def test_unbootable_readback_checks_disk_and_partition(monkeypatch, tmp_path, output, valid):
+  entry = tmp_path / "sys" / "sdf" / "sdf2"
+  entry.mkdir(parents=True)
+  (entry / "partition").write_text("2\n")
+  (tmp_path / "sys" / "sdf2").symlink_to(entry)
+  (tmp_path / "sdf2").touch()
+  (tmp_path / "boot_b").symlink_to("sdf2")
+  monkeypatch.setattr(agnos, "get_partition_path", lambda *_args: str(tmp_path / "boot_b"))
+
+  def read(cmd, **_kwargs):
+    assert cmd[:2] == ["/usr/bin/partx", "--raw"]
+    assert cmd[-4:] == ["--nr", "2", "--", str(tmp_path / "sdf")]
+    return output
+
+  monkeypatch.setattr(agnos.subprocess, "check_output", read)
+  if valid:
+    agnos.verify_unbootable(1, tmp_path / "sys")
+  else:
+    with pytest.raises(RuntimeError, match="Cannot confirm boot_b"):
+      agnos.verify_unbootable(1, tmp_path / "sys")

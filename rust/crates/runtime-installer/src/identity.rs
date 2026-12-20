@@ -75,7 +75,7 @@ impl Descriptor {
             || self.source_commit != sha
             || !hex(sha, 40)
             || self.architecture != "aarch64"
-            || self.agnos_version != "19.8-carrot-bt1"
+            || !openpilot_runtime_core::agnos::supported(&self.agnos_version)
             || !hex(&self.manifest_sha256, 64)
             || !hex(&self.archive.sha256, 64)
             || self.archive.name != format!("openpilot-rust-{sha}-aarch64.tar.gz")
@@ -111,7 +111,7 @@ impl Manifest {
         if self.schema != 1
             || self.source_commit != sha
             || !hex(sha, 40)
-            || self.agnos_version != "19.8-carrot-bt1"
+            || !openpilot_runtime_core::agnos::supported(&self.agnos_version)
             || self.files.len() > 10000
         {
             return Err(invalid("invalid runtime manifest identity or size"));
@@ -210,6 +210,9 @@ pub(crate) fn verify_generation(root: &Path, descriptor: &Descriptor) -> Result<
     }
     let manifest: Manifest = read_json(&path)?;
     manifest.validate(&descriptor.source_commit)?;
+    if manifest.agnos_version != descriptor.agnos_version {
+        return Err(invalid("manifest and descriptor AGNOS versions differ"));
+    }
     verify_files(root, &manifest)?;
     let mut source_bytes = 0_u64;
     for artifact in manifest.files.iter().filter(|f| source_asset(&f.path)) {

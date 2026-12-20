@@ -13,6 +13,8 @@ from ipaddress import IPv4Address, AddressValueError
 
 from enum import Enum
 
+from openpilot.system.manager.modem_config import app_owns_modem
+
 logging.basicConfig(
   level=logging.INFO,
   format="%(asctime)s.%(msecs)03d %(levelname)-7s modem: %(message)s",
@@ -174,6 +176,7 @@ class PPPSession:
 
 class Modem:
   def __init__(self):
+    self._owns_modem = app_owns_modem()
     self._ppp = PPPSession()
     self._sim_change = False
     self._apn = ""  # blank = network-provided via PCO
@@ -543,6 +546,8 @@ class Modem:
       self._publish_state(**s)
 
   def run(self):
+    if not self._owns_modem:
+      return
     logging.info("starting")
     self._publish_state(state=State.INITIALIZING.value)
     if self._has_modem_manager():
@@ -574,6 +579,8 @@ class Modem:
       time.sleep(STATE_WAIT)
 
   def stop(self):
+    if not self._owns_modem:
+      return
     self.running = False
     self._ppp.kill()
     self._ppp.cleanup_routes()

@@ -118,6 +118,9 @@ pub fn run(options: &Options, download: &impl Download) -> Result<()> {
     }
     let descriptor: Descriptor = identity::read_json(&descriptor_path)?;
     descriptor.validate(&sha)?;
+    if !openpilot_runtime_core::agnos::package_matches(Path::new("/"), &descriptor.agnos_version) {
+        return Err(invalid("runtime release does not match the AGNOS device"));
+    }
     let source_growth = descriptor.archive.unpacked_bytes.min(128 * 1024 * 1024);
     let growth = descriptor
         .archive
@@ -202,6 +205,9 @@ pub(crate) fn checkout_sha(root: &Path) -> Result<String> {
 fn check_installed(root: &Path, sha: &str) -> Result<()> {
     let manifest: Manifest = identity::read_json(&root.join("rust/runtime-manifest.json"))?;
     manifest.validate(sha)?;
+    if !openpilot_runtime_core::agnos::package_matches(Path::new("/"), &manifest.agnos_version) {
+        return Err(invalid("installed runtime does not match the AGNOS device"));
+    }
     identity::verify_files(root, &manifest)?;
     if fs::symlink_metadata(root.join("rust/.runtime-active")).is_ok() {
         let generation = activation::active_generation(root)?;

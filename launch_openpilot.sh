@@ -10,13 +10,13 @@ if [[ $(uname -m) == aarch64 ]]; then
       echo 'Jetlink early USB power setup failed; the native launcher will retry after installation.' >&2
     fi
   fi
-  AGNOS_MODEL=
+  AGNOS_MODEL=host
   if [[ -f /AGNOS ]]; then
-    AGNOS_MODEL=$(tr -d '\000\r\n' </sys/firmware/devicetree/base/model)
-    [[ -n "$AGNOS_MODEL" ]] || { echo 'Cannot identify the AGNOS device.' >&2; exit 1; }
+    AGNOS_MODEL=$(tr -d '\000\r\n' </sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')
+    AGNOS_MODEL="${AGNOS_MODEL#comma }"
   fi
   case "${AGNOS_MODEL:-}" in
-    mici|'comma mici')
+    mici|c4)
       c4_bin="$RUST_LAUNCH_ROOT/rust/bin"
       c4_log=/tmp/tuna-c4-install.log
       c4_ui= c4_feeder= c4_pipe=
@@ -77,7 +77,15 @@ if [[ $(uname -m) == aarch64 ]]; then
         exit "$install_status"
       fi
       ;;
-    *) bash "$RUST_LAUNCH_ROOT/rust/tools/device_build.sh" || exit $? ;;
+    tici|c3|tizi|c3x) bash "$RUST_LAUNCH_ROOT/rust/tools/device_build.sh" || exit $? ;;
+    *)
+      if [[ -f /AGNOS ]]; then
+        echo 'Unknown AGNOS model. Startup paused. Recovery: port 6999.' >&2
+        exec python3 -I -B "$RUST_LAUNCH_ROOT/openpilot/selfdrive/carrot/recovery/server.py" \
+          --port 6999 >> /tmp/carrot_recovery.log 2>&1
+      fi
+      bash "$RUST_LAUNCH_ROOT/rust/tools/device_build.sh" || exit $?
+      ;;
   esac
 fi
 export LD_LIBRARY_PATH="$RUST_LAUNCH_ROOT/rust/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

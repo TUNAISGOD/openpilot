@@ -14,8 +14,9 @@ import tarfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agnos_runtime import CODEC, codec_ok, install_codec  # noqa: E402
 from tuna_c4_package import (  # noqa: E402
-    ARCHIVE, HELPER, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
+    AGNOS_VERSION, ARCHIVE, HELPER, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
     blob, check_manifest, describe, digest, git, unpack_package,
 )
 
@@ -184,9 +185,17 @@ def download_release(archive, size, url):
     ], check=True, timeout=680)
 
 
+def check_os_transition(manifest, system=Path("/")):
+    # A legacy checkout would start the 19.8 flasher on next boot.
+    if (system / "AGNOS").is_file() and (system / "VERSION").read_text().strip() == AGNOS_VERSION:
+        if manifest.get("agnos_version") != AGNOS_VERSION:
+            raise PackageError("legacy runtime requires a separate AGNOS rollback")
+
+
 def prepare(root, store, commit, data):
     advance_clock(root, commit)
     manifest = check_manifest(root, commit, data, fetch_source=True)
+    check_os_transition(manifest)
     pending = store / "pending"
     wanted = install_record(commit, data, manifest)
     if same_generation(pending, wanted, verify_hashes=True):
@@ -251,7 +260,9 @@ def unpack_assets(root, inputs, name, destination):
     payload = destination.parent / f"assets-{name}"
     payload.mkdir()
     with subprocess.Popen(["cat", "--", *files], stdout=subprocess.PIPE) as source:
-        with subprocess.Popen(["zstd", "-dc"], stdin=source.stdout, stdout=subprocess.PIPE) as decoded:
+        decoder = (["zstd", "-dc"] if shutil.which("zstd") else
+                   [sys.executable, "-I", "-B", str(Path(__file__).with_name("agnos_runtime.py")), "unzstd"])
+        with subprocess.Popen(decoder, stdin=source.stdout, stdout=subprocess.PIPE) as decoded:
             source.stdout.close()
             with tarfile.open(fileobj=decoded.stdout, mode="r|") as tar:
                 extract_assets(tar, payload, prefix, name == "assets")
@@ -365,7 +376,7 @@ def install(root, store, transaction, commit, data):
     live = root / BIN
     wanted = install_record(commit, data, json.loads(data))
     if (
-        built_commit(root) == commit and same_generation(live, wanted)
+        built_commit(root) == commit and same_generation(live, wanted) and codec_ok(live)
         and os.access(live / "openpilot-runtime-install", os.X_OK)
     ):
         return
@@ -429,11 +440,12 @@ def install(root, store, transaction, commit, data):
     tools = staged / ".tuna-tools"
     remove(tools)
     tools.mkdir()
-    for name in ("tuna_c4_package.py", "tuna_c4_install.py"):
+    for name in ("tuna_c4_package.py", "tuna_c4_install.py", "agnos_runtime.py"):
         write_file(tools / name, blob(root, commit, f"rust/tools/{name}"))
     write_json(staged / RECEIPT, wanted)
     if not same_generation(staged, wanted):
         raise PackageError("staged runtime does not match its release manifest")
+    install_codec(staged, blob(root, commit, CODEC))
     check_launcher(staged)
     # The native launcher reads this marker to identify the active runtime.
     write_file(new / STAMP, (commit + "\n").encode())

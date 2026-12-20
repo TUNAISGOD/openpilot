@@ -21,6 +21,7 @@ MANIFEST = "rust/tuna-c4-manifest.json"
 ARCHIVE = "tuna-c4.tar.gz"
 TARGET = "aarch64-unknown-linux-gnu"
 DEVICE = "comma4-agnos"
+AGNOS_VERSION = "20.8-carrot-bt1"
 SOURCE_REPOSITORY = "https://github.com/TUNAISGOD/openpilot.git"
 BUILD_ARGS = "rust/ci/runtime/build-args.json"
 INPUTS = "device-inputs/MANIFEST"
@@ -122,10 +123,17 @@ def check_elf(path):
 
 def metadata(root, commit):
     args = blob(root, commit, BUILD_ARGS)
-    return {
+    inputs = {
         "build_args_sha256": digest(args),
         "device_inputs_sha256": digest(blob(root, commit, INPUTS)),
-    }, binary_names(args)
+    }
+    # The installed helper may also stage a rollback to a pre-20.8 release.
+    env = blob(root, commit, "launch_env.sh")
+    if AGNOS_VERSION.encode() in env:
+        inputs["agnos_version"] = AGNOS_VERSION
+    elif b'export AGNOS_VERSION="19.8-carrot-bt1"' not in env:
+        raise PackageError("unknown comma 4 AGNOS target")
+    return inputs, binary_names(args)
 
 
 def check_manifest(root, commit, data, fetch_source=False):
@@ -159,7 +167,7 @@ def check_manifest(root, commit, data, fetch_source=False):
     if diff != MANIFEST.encode() + b"\0":
         raise PackageError("the release commit must change only the package manifest")
     source_metadata, names = metadata(root, source)
-    if any(manifest[key] != value for key, value in source_metadata.items()):
+    if any(manifest.get(key) != value for key, value in source_metadata.items()):
         raise PackageError("the manifest build inputs differ from the source commit")
     if sorted(manifest["binaries"]) != names:
         raise PackageError("manifest must name every device binary exactly")

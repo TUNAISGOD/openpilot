@@ -210,27 +210,33 @@ def handle_agnos_update() -> None:
                           echo -n $AGNOS_VERSION"], OVERLAY_MERGED).strip()
 
   cloudlog.info(f"AGNOS version check: {cur_version} vs {updated_version}")
-  if cur_version == updated_version:
-    return
-
-  # prevent an openpilot getting swapped in with a mismatched or partially downloaded agnos
-  set_consistent_flag(False)
-
-  cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
-  set_offroad_alert("Offroad_NeosUpdate", True)
-
+  if not cur_version or not updated_version:
+    raise RuntimeError("Cannot determine AGNOS version")
   manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos.json")
   try:
     with open("/sys/firmware/devicetree/base/model") as f:
-      model = f.read().replace("\x00", "").strip().lower().removeprefix("comma ")
+      model = f.read().rstrip("\x00\r\n").lower().removeprefix("comma ")
     print(f"[agnos] device model: {model}", flush=True)
 
     if model in ("c3", "tici"):
       manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos-tici.json")
       print(f"[agnos] manifest_path: {manifest_path}", flush=True)
+    elif model in ("c3x", "tizi"):
+      manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/tici/agnos-tizi.json")
+    elif model not in ("mici", "c4"):
+      raise RuntimeError(f"Unknown AGNOS device model {model!r}")
   except OSError as e:
-    print(f"[agnos] model read failed: {e}", flush=True)
-    pass
+    raise RuntimeError("Unable to select AGNOS device image") from e
+  expected = "20.8-carrot-bt1" if model in ("c4", "mici") else "19.8-carrot-bt1"
+  if updated_version != expected:
+    raise RuntimeError("Staged AGNOS version does not match the device")
+  if cur_version == updated_version:
+    return
+
+  # Prevent swapping in a mismatched or partially downloaded AGNOS.
+  set_consistent_flag(False)
+  cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
+  set_offroad_alert("Offroad_NeosUpdate", True)
   target_slot_number = get_target_slot_number()
   flash_agnos_update(manifest_path, target_slot_number, cloudlog)
   set_offroad_alert("Offroad_NeosUpdate", False)

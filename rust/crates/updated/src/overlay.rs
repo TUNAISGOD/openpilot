@@ -252,6 +252,15 @@ impl Updater<'_> {
                 current.as_deref().unwrap_or("None")
             ),
         )?;
+        if current.as_deref().is_none_or(|v| v.trim().is_empty()) || updated.is_empty() {
+            return Err(Error::Contract("cannot determine AGNOS version"));
+        }
+        let target = openpilot_runtime_core::agnos::target(&paths.system_root)?;
+        if updated != target.version {
+            return Err(Error::Contract(
+                "staged AGNOS version does not match the device",
+            ));
+        }
         if current.as_deref() == Some(&updated) {
             return Ok(());
         }
@@ -261,26 +270,10 @@ impl Updater<'_> {
             &format!("Beginning background installation for AGNOS {updated}"),
         )?;
         self.params.alert("Offroad_NeosUpdate", true, None)?;
-        let mut manifest = paths
+        let manifest = paths
             .merged()
-            .join("openpilot/system/hardware/tici/agnos.json");
-        match fs::read_to_string(paths.system("/sys/firmware/devicetree/base/model")) {
-            Ok(model) => {
-                let model = model.replace('\0', "").trim().to_lowercase();
-                let model = model.strip_prefix("comma ").unwrap_or(&model);
-                println!("[agnos] device model: {model}");
-                if matches!(model, "c3" | "tici") {
-                    manifest = paths
-                        .merged()
-                        .join("openpilot/system/hardware/tici/agnos-tici.json");
-                    println!("[agnos] manifest_path: {}", manifest.display());
-                }
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
-                println!("[agnos] model read failed: {error}")
-            }
-            Err(error) => return Err(error.into()),
-        }
+            .join("openpilot/system/hardware/tici")
+            .join(target.manifest);
         let slot = self.context.agnos.get_target_slot_number()?;
         self.context.agnos.flash_agnos_update(&manifest, slot)?;
         self.params.alert("Offroad_NeosUpdate", false, None)?;

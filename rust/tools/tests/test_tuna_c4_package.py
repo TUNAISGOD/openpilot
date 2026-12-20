@@ -63,8 +63,10 @@ class TUNAReleaseTest(unittest.TestCase):
         self.commit("legacy")
         self.legacy = self.head()
         self.put("launch_openpilot.sh", b"packaged launcher\n")
+        self.put("launch_env.sh", (TOOLS.parents[1] / "launch_env.sh").read_bytes())
         self.put(package.HELPER, (TOOLS / "device_stage_update.sh").read_bytes())
-        for name in ("tuna_c4_package.py", "tuna_c4_install.py"):
+        self.put(installer.CODEC, (TOOLS.parents[1] / installer.CODEC).read_bytes())
+        for name in ("tuna_c4_package.py", "tuna_c4_install.py", "agnos_runtime.py"):
             self.put(f"rust/tools/{name}", (TOOLS / name).read_bytes())
         self.put("panda/board/obj/panda.bin.signed", b"checkout firmware")
         self.put(package.BUILD_ARGS, json.dumps([
@@ -132,6 +134,22 @@ class TUNAReleaseTest(unittest.TestCase):
         cache.mkdir()
         package.unpack_package(self.output / package.ARCHIVE, self.manifest, cache)
         installer.write_json(cache / installer.RECEIPT, installer.install_record(self.release, self.data, self.manifest))
+
+    def test_legacy_pull_after_os_upgrade(self):
+        self.put("AGNOS", b"")
+        self.put("VERSION", b"19.8-carrot-bt1")
+        installer.check_os_transition({}, self.root)
+        installer.check_os_transition(self.manifest, self.root)
+        self.put("VERSION", b"20.8-carrot-bt1\n")
+        installer.check_os_transition(self.manifest, self.root)
+        with self.assertRaises(package.PackageError):
+            installer.check_os_transition({}, self.root)
+
+    def test_release_must_target_the_c4_agnos_version(self):
+        self.assertEqual(self.manifest["agnos_version"], "20.8-carrot-bt1")
+        stale = dict(self.manifest, agnos_version="19.8-carrot-bt1")
+        with self.assertRaises(package.PackageError):
+            package.check_manifest(self.root, self.release, json.dumps(stale))
 
     def test_depth_one_release_when_origin_is_not_tuna(self):
         checkout = self.workspace / "shallow"
@@ -245,6 +263,7 @@ class TUNAReleaseTest(unittest.TestCase):
                          (TOOLS / "tuna_c4_install.py").read_bytes())
         self.assertEqual((self.root / installer.RECOG / "carrot_lane_v2.onnx").read_bytes(), b"recognizer lane model")
         self.assertTrue(os.access(self.live / "openpilot-runtime-install", os.X_OK))
+        self.assertTrue(installer.codec_ok(self.live))
         self.assertEqual(installer.built_commit(self.root), self.release)
         with mock.patch.object(installer, "prepare", side_effect=AssertionError("unexpected download")):
             installer.install(self.root, self.store, self.transaction, self.release, self.data)

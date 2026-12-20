@@ -3733,6 +3733,7 @@ name = "openpilot-runtime-installer"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "openpilot-runtime-core",
  "rustix",
  "serde",
  "serde_json",
@@ -3766,6 +3767,7 @@ dependencies = [
 name = "openpilot-runtime-package"
 version = "0.1.0"
 dependencies = [
+ "openpilot-runtime-core",
  "openpilot-runtime-version",
  "serde",
  "serde_json",

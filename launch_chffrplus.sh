@@ -199,6 +199,23 @@ function show_agnos_update_failure {
 }
 
 function agnos_init {
+  local MODEL MANIFEST current
+  MODEL="$(tr -d '\000\r\n' 2>/dev/null < /sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')"
+  MODEL="${MODEL#comma }"
+  if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then
+    MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tici.json"
+  elif [[ "$MODEL" =~ ^(tizi|c3x)$ ]]; then
+    MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tizi.json"
+  elif [[ "$MODEL" =~ ^(mici|c4)$ ]]; then
+    MANIFEST="$DIR/openpilot/system/hardware/tici/agnos.json"
+  else
+    show_agnos_update_failure "Unknown device model. Cannot select an AGNOS image."
+    return 1
+  fi
+  if ! current="$(< /VERSION)" || [[ -z "$current" || -z "$AGNOS_VERSION" ]]; then
+    show_agnos_update_failure "Cannot determine the AGNOS version."
+    return 1
+  fi
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
   rm -f /data/scons_cache/config.lock
@@ -213,14 +230,8 @@ function agnos_init {
   export AGNOS_UPDATE_CONFIRMATION_FILE="${AGNOS_UPDATE_CONFIRMATION_FILE:-/data/agnos-update-confirmed}"
 
   # Check if AGNOS update is required
-  if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
+  if [ "$current" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/system/hardware/tici/agnos.py"
-    MANIFEST="$DIR/openpilot/system/hardware/tici/agnos.json"
-    MODEL="$(tr -d '\000\r\n' 2>/dev/null < /sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')"
-    MODEL="${MODEL#comma }"
-    if [ "$MODEL" = "c3" ] || [ "$MODEL" = "tici" ]; then
-      MANIFEST="$DIR/openpilot/system/hardware/tici/agnos-tici.json"
-    fi
     echo "AGNOS_PY=${AGNOS_PY}"
     echo "MANIFEST=${MANIFEST}"
     echo "MODEL=${MODEL}"

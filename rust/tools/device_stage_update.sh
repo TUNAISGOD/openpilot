@@ -21,8 +21,12 @@ root=$(pwd -P)
 prepare_comma4() {
   [[ -f /AGNOS && $(uname -m) == aarch64 ]] || return 0
   local model manifest=rust/tuna-c4-manifest.json
-  model=$(tr -d '\000\r\n' </sys/firmware/devicetree/base/model)
-  [[ $model == 'comma mici' || $model == mici ]] || return 0
+  model=$(tr -d '\000\r\n' </sys/firmware/devicetree/base/model | tr '[:upper:]' '[:lower:]')
+  case "${model#comma }" in
+    mici|c4) ;;
+    tici|c3|tizi|c3x) return 0 ;;
+    *) echo 'Unknown AGNOS model; source was left unchanged.' >&2; return 1 ;;
+  esac
   if git --no-replace-objects cat-file -e "$commit:$manifest" 2>/dev/null; then
     [[ $(git rev-parse HEAD) != "$commit" ]] || return 0
     local installer=$helper_dir/.tuna-tools/tuna_c4_install.py

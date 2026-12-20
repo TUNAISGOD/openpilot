@@ -61,6 +61,11 @@ pub(super) fn agnos(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
     if !paths.system.join("AGNOS").is_file() {
         return Ok(());
     }
+    let target = openpilot_runtime_core::agnos::target(&paths.system)?;
+    let version = fs::read_to_string(paths.system.join("VERSION"))?;
+    if version.trim().is_empty() {
+        return Err(Error::Configuration("missing AGNOS version".into()));
+    }
     if let Ok(entries) = fs::read_dir(paths.data.join("etc/NetworkManager/system-connections")) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().ends_with(".nmmeta") {
@@ -87,29 +92,14 @@ pub(super) fn agnos(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
         .status();
     let confirmation = env::var_os("AGNOS_UPDATE_CONFIRMATION_FILE")
         .map_or_else(|| paths.data.join("agnos-update-confirmed"), Into::into);
-    if fs::read_to_string(paths.system.join("VERSION"))
-        .unwrap_or_default()
-        .trim_end_matches('\n')
-        == "19.8-carrot-bt1"
-    {
+    if version.trim() == target.version {
         let _ = fs::remove_file(confirmation);
         return Ok(());
     }
-    let model =
-        fs::read(paths.system.join("sys/firmware/devicetree/base/model")).unwrap_or_default();
-    let model = String::from_utf8_lossy(&model)
-        .replace(['\0', '\r', '\n'], "")
-        .to_lowercase();
-    let model = model.strip_prefix("comma ").unwrap_or(&model);
-    let filename = if matches!(model, "c3" | "tici") {
-        "agnos-tici.json"
-    } else {
-        "agnos.json"
-    };
     let manifest = paths
         .repository
         .join("openpilot/system/hardware/tici")
-        .join(filename);
+        .join(target.manifest);
     let updater = paths.binary("openpilot-agnos");
     let verify = Command::new(&updater)
         .arg("--verify")

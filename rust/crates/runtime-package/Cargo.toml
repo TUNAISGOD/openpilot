@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+openpilot-runtime-core = { path = "../runtime-core" }
 openpilot-runtime-version = { path = "../runtime-version" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

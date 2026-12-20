@@ -9,6 +9,9 @@ cd "$root" || exit 1
 head=$(git rev-parse HEAD) || exit 1
 stamp=rust/.device-built
 if [[ -x rust/bin/openpilot-launch && -f $stamp && $(<"$stamp") == "$head" ]]; then
+  if [[ $(cat /VERSION 2>/dev/null) == 20.8-carrot-bt1 ]]; then
+    python3 -I -B rust/tools/agnos_runtime.py install-codec || exit 1
+  fi
   exit 0
 fi
 
@@ -145,7 +148,9 @@ clock_floor
 unpack() {  # bundle destination
   local name=$1 destination=$2
   mkdir -p "$destination" || return 1
-  cat device-inputs/"$name".tar.zst.* | zstd -dc -T0 | tar -x -C "$destination"
+  local -a decoder=(zstd -dc -T0)
+  command -v zstd >/dev/null || decoder=(python3 -I -B rust/tools/agnos_runtime.py unzstd)
+  cat device-inputs/"$name".tar.zst.* | "${decoder[@]}" | tar -x -C "$destination"
 }
 bundle_id() { grep " $1\.tar\.zst\." device-inputs/MANIFEST | sha256sum | cut -d' ' -f1; }
 # The path stays the same across SDK updates so cargo reuses what did not change.
@@ -171,6 +176,9 @@ if [[ -L rust/bin || ! -f $assets_stamp || $(<"$assets_stamp") != "$assets_id" ]
   git update-index -q --refresh || true
   install_update_helper
   start_ui
+fi
+if [[ $(cat /VERSION 2>/dev/null) == 20.8-carrot-bt1 ]]; then
+  python3 -I -B rust/tools/agnos_runtime.py install-codec || fail 'Could not prepare x264'
 fi
 # Downloaded eGPU weights share the installed camera kernels and firmware.
 cp -R device-inputs/usbgpu-models/. rust/bin/usbgpu-assets/models/ \

@@ -1,9 +1,13 @@
 use crate::Predicate;
 
+#[path = "../../modem/src/ownership.rs"]
+mod ownership;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ImportConfig {
     pub pc: bool,
     pub tici: bool,
+    pub app_modem: bool,
     pub webcam: bool,
     pub carrot_web_external: bool,
     pub darwin: bool,
@@ -13,10 +17,14 @@ impl ImportConfig {
     /// Capture once, as the original module does at import. Bodyteleop module
     /// availability is supplied by the embedding installation, without Python.
     pub fn from_environment(bodyteleop_available: bool) -> Self {
-        let tici = std::path::Path::new("/TICI").is_file();
+        Self::from_root(std::path::Path::new("/"), bodyteleop_available)
+    }
+    fn from_root(root: &std::path::Path, bodyteleop_available: bool) -> Self {
+        let tici = root.join("TICI").is_file();
         Self {
             pc: !tici,
             tici,
+            app_modem: tici && ownership::app_owns_modem(root),
             webcam: std::env::var_os("USE_WEBCAM").is_some(),
             carrot_web_external: std::env::var_os("CARROT_WEB_EXTERNAL")
                 .is_some_and(|value| value == "1"),
@@ -564,7 +572,7 @@ pub fn catalog(config: ImportConfig) -> Vec<Descriptor> {
                 module: "openpilot.system.hardware.tici.modem",
             },
             Always,
-            config.tici,
+            config.app_modem,
             false,
         ),
         Descriptor::new(
@@ -739,10 +747,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modem_and_gps_ownership() {
+        use crate::{GpsPaths, State};
+        use std::fs;
+
+        struct Receiver {
+            uart: bool,
+            force_quectel: bool,
+        }
+        impl GpsPaths for Receiver {
+            fn exists(&mut self, path: &str) -> bool {
+                match path {
+                    "/dev/ttyHS0" => self.uart,
+                    "/persist/comma/use-quectel-gps" => self.force_quectel,
+                    _ => panic!("unexpected GPS path {path}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let model = root.join("sys/firmware/devicetree/base/model");
+        let service = root.join("usr/lib/systemd/system/modem.service");
+        fs::create_dir_all(model.parent().unwrap()).unwrap();
+        fs::create_dir_all(service.parent().unwrap()).unwrap();
+        let config = || ImportConfig::from_root(root, false);
+        fs::write(&model, "comma mici\0").unwrap();
+        assert!(!config().app_modem); // no /TICI on PC
+        fs::write(root.join("TICI"), "").unwrap();
+        fs::remove_file(&model).unwrap();
+        assert!(!config().app_modem);
+        let mut params = openpilot_params::Params::open(root, "test").unwrap();
+        for os_modem in [false, true] {
+            if os_modem {
+                fs::write(&service, "").unwrap();
+            }
+            for (name, ppp) in [
+                ("comma tici", true),
+                ("C3", true),
+                ("unknown", false),
+                ("comma tizi", true),
+                ("C3X", true),
+                ("comma mici", true),
+                ("C4", true),
+            ] {
+                fs::write(&model, format!("{name}\0\n")).unwrap();
+                let entries = catalog(config());
+                let get = |name: &str| *entries.iter().find(|d| d.name == name).unwrap();
+                assert_eq!(get("modem").enabled, ppp && !os_modem, "{name}");
+                for (uart, force_quectel) in [(false, false), (true, false), (true, true)] {
+                    let mut paths = Receiver {
+                        uart,
+                        force_quectel,
+                    };
+                    for started in [false, true] {
+                        let state = State {
+                            started,
+                            not_car: false,
+                        };
+                        let mut runs = |name| {
+                            let d = get(name);
+                            d.enabled
+                                && d.predicate
+                                    .evaluate(state, &mut params, &mut paths)
+                                    .unwrap()
+                        };
+                        let ublox = uart && !force_quectel;
+                        assert_eq!(runs("qcomgpsd"), started && !ublox);
+                        assert_eq!(runs("pigeond"), started && ublox);
+                        assert_eq!(runs("ubloxd"), started && ublox);
+                        assert_eq!(params.get_bool("UbloxAvailable").unwrap(), ublox);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn carrot_man_candidate_keeps_source_registration() {
         let descriptor = catalog(ImportConfig {
             pc: true,
             tici: false,
+            app_modem: false,
             webcam: false,
             carrot_web_external: false,
             darwin: false,
@@ -800,6 +886,7 @@ mod tests {
         let descriptor = catalog(ImportConfig {
             pc: false,
             tici: true,
+            app_modem: true,
             webcam: false,
             carrot_web_external: false,
             darwin: false,
