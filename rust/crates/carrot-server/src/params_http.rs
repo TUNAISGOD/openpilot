@@ -107,6 +107,16 @@ fn set_value(app: &Application, body: &Value) -> Result<(StatusCode, Value), Err
     let default = definition.map_or(&Value::Null, |definition| definition.get("default"));
     let previous = read_setting_value(&params, &name, default);
     let mut value = body.get("value").clone();
+    // Reject invalid input before generic rounding or clamping could enable control.
+    if name == "TunaRadarGroup1" && !crate::params::group1_choice(&value) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Value::object([
+                ("ok", Value::Bool(false)),
+                ("error", Value::text("TunaRadarGroup1 requires 0 or 1")),
+            ]),
+        ));
+    }
     if let Some(definition) = definition {
         let bounds = [definition.get("min"), definition.get("max")];
         if bounds

@@ -557,6 +557,7 @@
           "zh": "雷达",
           "params": [
             "EnableRadarTracks",
+            "TunaRadarGroup1",
             "RadarTrackFlip",
             "EnableCornerRadar"
           ]
@@ -4042,6 +4043,24 @@
       "max": 3,
       "default": 0,
       "unit": 1
+    },
+    {
+      "group": "레이더설정",
+      "name": "TunaRadarGroup1",
+      "title": "투싼 NX4 앞차 인식 보완",
+      "descr": "끔은 기존 방식, 켬은 신규 방식입니다. 주차 후 변경하고 재시작하세요.\n투싼 NX4 Group 1 전방 레이더 모드 1·3에서 앞차 인식이 잠시 비면 계속 측정 중인 이동차로 한 프레임 보완합니다. 실제 가감속에 영향을 줄 수 있습니다.",
+      "egroup": "RADAR",
+      "etitle": "Tucson NX4 lead continuity",
+      "edescr": "Off uses the original logic. On fills one missing lead frame with a continuously tracked moving vehicle on Tucson NX4 Group 1 in radar mode 1 or 3. May affect acceleration and braking. Change while parked and restart.",
+      "cgroup": "雷达设置",
+      "ctitle": "途胜 NX4 前车识别补偿",
+      "cdescr": "关闭使用原有方式，开启时仅在途胜 NX4 Group 1 前雷达模式 1 或 3 下，用持续测得的移动车辆补偿一帧丢失的前车。可能影响加减速。停车后更改并重启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     },
     {
       "group": "레이더설정",

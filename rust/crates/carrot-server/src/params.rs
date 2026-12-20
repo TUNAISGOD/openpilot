@@ -15,6 +15,12 @@ pub fn internal_session(name: &str) -> bool {
     )
 }
 
+pub(crate) fn group1_choice(value: &Value) -> bool {
+    value.number_eq(0)
+        || value.number_eq(1)
+        || matches!(value, Value::Text(_) if value.string().is_ok_and(|v| matches!(v.as_str(), "0" | "1")))
+}
+
 pub fn backup_excluded(name: &str) -> bool {
     internal_session(name) || name == "DriverMonitoringEnabled"
 }
@@ -313,6 +319,17 @@ impl Backend {
                 _ => value.string()?,
             },
         };
+        if name == "TunaRadarGroup1" {
+            if kind != Some(2) || !group1_choice(value) {
+                return Err(Error::Source("Invalid Group 1 setting".into()));
+            }
+            // A failed rollback must not be acknowledged as a successful write.
+            params.put(name, raw.as_bytes())?;
+            if params.get(name)?.as_deref() != Some(raw.as_bytes()) {
+                return Err(Error::Source("Group 1 setting verification failed".into()));
+            }
+            return Ok(());
+        }
         if kind.is_some() {
             // Original Cython registered puts discard the C++ filesystem status.
             match params.put(name, raw.as_bytes()) {
@@ -347,5 +364,32 @@ impl Backend {
             let _ = directory.sync_all();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod group1_tests {
+    use super::*;
+
+    #[test]
+    fn group1_choice_persists_and_reverts() {
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(root.path(), "params").unwrap();
+        let mut backend = Backend::native(params, root.path().to_owned());
+        let name = "TunaRadarGroup1";
+        for v in ["1", "0"] {
+            backend.put(name, &Value::parse(v).unwrap(), None).unwrap();
+            assert_eq!(
+                backend.native_params().unwrap().get(name).unwrap().unwrap(),
+                v.as_bytes()
+            );
+        }
+        for v in ["2", "-1", "0.8", "null"] {
+            assert!(backend.put(name, &Value::parse(v).unwrap(), None).is_err());
+        }
+        assert_eq!(
+            backend.native_params().unwrap().get(name).unwrap().unwrap(),
+            b"0"
+        );
     }
 }

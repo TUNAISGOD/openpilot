@@ -120,6 +120,9 @@ impl Matcher {
         self._fresh_stationary
             .update_shield(&points, frame.path, &self._observed_since_s);
         let moving = self.match_moving(frame.vision, &points, frame.path);
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        self._fresh_stationary
+            .group1_selection(moving.as_ref(), &points);
         let mut outputs = stationary_points;
         if let Some(allowed) = frame.allowed_output_sources {
             outputs.retain(|point| allowed.contains(&point.source));

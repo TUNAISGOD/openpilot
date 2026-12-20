@@ -3,6 +3,8 @@ use crate::{math::maximum, model::VisionLead, point::Point};
 
 impl Matcher {
     pub fn reset(&mut self) {
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        self.reset_group1_replay();
         self._closing_range_history.clear();
         self.closing_range_match = None;
         self._corner_motion_history.clear();

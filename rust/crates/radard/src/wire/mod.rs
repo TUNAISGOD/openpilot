@@ -6,6 +6,18 @@ pub use decode::{display_points, model, points, yaw};
 use openpilot_cereal::car_capnp::car_params;
 pub use publication::publication;
 
+pub fn group1_enabled(bytes: &[u8], radar_mode: i32) -> Result<bool, Error> {
+    let message = serialize::read_message(bytes, ReaderOptions::new())?;
+    let cp = message.get_root::<car_params::Reader<'_>>()?;
+    Ok(crate::controller::group1::eligible(
+        cp.get_brand()?.to_str()?,
+        cp.get_car_fingerprint()?.to_str()?,
+        cp.get_flags(),
+        cp.get_ext_flags(),
+        radar_mode,
+    ))
+}
+
 pub fn configuration(bytes: &[u8], radar_mode: i32, corner_mode: i32) -> Result<Options, Error> {
     let message = serialize::read_message(bytes, ReaderOptions::new())?;
     let cp = message.get_root::<car_params::Reader<'_>>()?;

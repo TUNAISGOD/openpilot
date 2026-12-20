@@ -18,11 +18,13 @@ pub fn options() -> state::Options {
 
 pub struct Radar {
     pub controller: Controller,
+    pub group1: Option<crate::controller::group1::Group1>,
 }
 impl Radar {
     pub fn new(options: Options) -> Self {
         Self {
             controller: Controller::new(options),
+            group1: None,
         }
     }
     pub fn process(&mut self, state: &State, now: u64) -> Result<Option<Vec<u8>>, Error> {
@@ -33,14 +35,18 @@ impl Radar {
         let tracks = views.tracks()?;
         let model_ns = state.topic("modelV2")?.log_mono_time;
         let car_ns = state.topic("carState")?.log_mono_time;
-        let output = self.controller.update(&input(state)?)?;
+        let input = input(state)?;
+        let valid = state.all_checks(&SERVICES)?;
+        let errors = tracks.get_errors()?;
+        let output = if let Some(gate) = &mut self.group1 {
+            // Optional checks cannot turn a usable stock tick into a daemon error.
+            let sample = views.group1_sample(valid, now, model_ns, car_ns, errors);
+            gate.update(&mut self.controller, &input, sample)?
+        } else {
+            self.controller.update(&input)?
+        };
         Ok(Some(wire::publication(
-            &output,
-            tracks.get_errors()?,
-            model_ns,
-            car_ns,
-            state.all_checks(&SERVICES)?,
-            now,
+            &output, errors, model_ns, car_ns, valid, now,
         )?))
     }
 }
@@ -93,6 +99,44 @@ macro_rules! view {
     };
 }
 impl<'a> Views<'a> {
+    fn group1_sample(
+        &self,
+        valid: bool,
+        now: u64,
+        model_ns: u64,
+        car_ns: u64,
+        errors: car_capnp::radar_data::error::Reader<'_>,
+    ) -> Option<u64> {
+        let car = self.car().ok()?;
+        let pose = self.pose().ok()?;
+        let angular = pose.get_angular_velocity_device().ok()?;
+        let radar_ns = self.0.topic("liveTracks").ok()?.log_mono_time;
+        let pose_topic = self.0.topic("livePose").ok()?;
+        (valid
+            && car.get_can_valid()
+            && !car.get_can_timeout()
+            && !car.get_stock_fcw()
+            && !car.get_stock_aeb()
+            && !self
+                .model()
+                .ok()?
+                .get_meta()
+                .ok()?
+                .get_hard_brake_predicted()
+            && !errors.get_can_error()
+            && !errors.get_radar_fault()
+            && !errors.get_wrong_config()
+            && !errors.get_radar_unavailable_temporary()
+            && pose_topic.valid
+            && pose.get_inputs_o_k()
+            && pose.get_sensors_o_k()
+            && angular.get_valid()
+            && angular.get_z().is_finite()
+            && [model_ns, car_ns, radar_ns, pose_topic.log_mono_time]
+                .iter()
+                .all(|&ns| ns > 0 && ns <= now && now - ns <= 100_000_000))
+        .then_some(radar_ns)
+    }
     view!(
         model,
         "modelV2",

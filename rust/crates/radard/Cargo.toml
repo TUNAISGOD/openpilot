@@ -48,3 +48,7 @@ serde_json = "1"
 name = "openpilot-radard"
 path = "src/main.rs"
 required-features = ["native-skip-miri"]
+
+[[example]]
+name = "nx4_group1_replay"
+test = true

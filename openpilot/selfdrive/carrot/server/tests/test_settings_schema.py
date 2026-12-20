@@ -481,9 +481,15 @@ def test_carrot_radar_is_fixed_without_mode_or_sensitivity(settings, params):
   radar = next(group for group in vehicle["groups"] if group["id"] == "VEH_RADAR")
   assert radar["params"] == [
     "EnableRadarTracks",
+    "TunaRadarGroup1",
     "RadarTrackFlip",
     "EnableCornerRadar",
   ]
+  control = by_name["TunaRadarGroup1"]
+  assert control["control"] == "toggle" and control["risk"] == "high"
+  assert (control["min"], control["default"], control["max"], control["unit"]) == (0, 0, 1, 1)
+  assert "끔은 기존 방식, 켬은 신규 방식" in control["descr"]
+  assert "재시작" in control["descr"]
 
 
 def test_parameter_names_are_unique(params):

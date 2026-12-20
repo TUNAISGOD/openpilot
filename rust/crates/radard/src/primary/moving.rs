@@ -122,12 +122,17 @@ impl Matcher {
                     .is_some_and(|id| candidate.point.has_identity(id))
                     || !self._fresh_stationary.blocked(&candidate.point)
             };
-            if candidates.iter().any(allowed) {
+            let count = candidates.len();
+            let defer = if candidates.iter().any(allowed) {
                 candidates.retain(allowed);
                 false
             } else {
                 true
+            };
+            if defer || candidates.len() < count {
+                self._fresh_stationary.group1_blocked();
             }
+            defer
         };
         if candidates
             .iter()

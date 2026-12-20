@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 
 import {
   SETTING_CONTROL_KINDS,
@@ -145,4 +146,17 @@ test("elements that do not apply to a kind come back as null", () => {
   assert.equal(refs.unitButton, null);
   assert.equal(refs.segmentGroup, null);
   assert.deepEqual(refs.segmentButtons, []);
+});
+
+test("Tucson Group 1 renders a single opt-in switch in Vehicle > Radar", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../carrot_settings.json", import.meta.url), "utf8"));
+  const radar = catalog.menu.find((m) => m.id === "VEHICLE").groups.find((g) => g.id === "VEH_RADAR");
+  const key = "TunaRadarGroup1";
+  assert.equal(radar.params.filter((name) => name === key).length, 1);
+  const setting = catalog.params.find((p) => p.name === key);
+  const row = build(setting.control, { label: setting.title });
+  assert.equal(row.toggleInput.type, "checkbox");
+  assert.equal(row.toggleInput.getAttribute("aria-label"), setting.title);
+  assert.equal(setting.default, 0);
+  assert.deepEqual(classesOf(row.ctrl), ["c-switch", "value-surface val"]);
 });

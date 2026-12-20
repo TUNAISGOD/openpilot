@@ -80,12 +80,14 @@ pub fn run(frames: Option<u64>) -> Result<(), Error> {
     let mut subscriber =
         SubMaster::for_runtime(&SERVICES, wire::subscriptions(&bytes, poll_mode)?)?;
     let mut publisher = PubMaster::for_runtime(&["radarState"])?;
-    let config = wire::configuration(
-        &bytes,
-        integer(&params, "EnableRadarTracks")?,
-        integer(&params, "EnableCornerRadar")?,
-    )?;
+    let config = wire::configuration(&bytes, poll_mode, integer(&params, "EnableCornerRadar")?)?;
     let mut radar = Radar::new(config);
+    // A malformed or unreadable optional parameter must never stop stock radard.
+    if crate::controller::group1::requested(&raw(&params, "TunaRadarGroup1").unwrap_or_default()) {
+        radar.group1 = wire::group1_enabled(&bytes, poll_mode)
+            .unwrap_or(false)
+            .then(Default::default);
+    }
     let mut diagnostics = RuntimeDiagnostics::new("radard", 1.);
     let mut count = 0u64;
     while !stop.load(Ordering::SeqCst) {

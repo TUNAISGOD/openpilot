@@ -10,6 +10,8 @@
 //! track is left to `match_stationary` for a few frames; a track continuous
 //! with last frame's lead is not fresh.
 
+mod group1;
+
 use super::constants::{
     STATIONARY_CLOSER_THAN_MOVING_MIN_DREL_GAIN_M, STATIONARY_MAX_ABS_VLEAD_MPS,
     STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE, VISION_CORROBORATED_MIN_OBSERVED_S,
@@ -17,7 +19,7 @@ use super::constants::{
 use crate::{
     model::VisionLead,
     path::Path,
-    point::{Identity, Point},
+    point::{Identity, Point, TrackId},
 };
 use indexmap::IndexMap;
 
@@ -48,6 +50,7 @@ pub struct FreshStationaryGate {
     /// Fresh stationary-class tracks 3..40 m short of this are left to
     /// `match_stationary` this frame (`None` is Python's -inf).
     shield_d_rel: Option<f64>,
+    group1: group1::Replay,
 }
 
 impl FreshStationaryGate {
@@ -154,7 +157,8 @@ impl FreshStationaryGate {
                 self.window = None;
             }
         }
-        self.shield_d_rel = match self.time {
+        let trusted = self.group1_shield(points, path);
+        let shield = match self.time {
             Some(now)
                 if self.vision_continuous_frames < FRESH_STATIONARY_VISION_CONTINUITY_FRAMES
                     && self.window.is_some_and(|(start, count)| {
@@ -162,10 +166,12 @@ impl FreshStationaryGate {
                             && now - start < VISION_LEAD_MAX_GAP_S
                     }) =>
             {
-                moving_lead_shield(points, path, now, observed_since)
+                moving_lead_shield(points, path, now, observed_since, trusted)
             }
             _ => None,
         };
+        self.shield_d_rel = shield.map(|point| point.d_rel);
+        self.group1.selected = shield.is_some_and(|point| point.radar_track_state == 0);
     }
 
     /// A stationary track 3..40 m short of the shield that is not the lead
@@ -206,17 +212,19 @@ impl FreshStationaryGate {
 
 /// Nearest frontRadar track that is measured, moving, central, confirmed and
 /// observed for `VISION_CORROBORATED_MIN_OBSERVED_S`.
-fn moving_lead_shield(
-    points: &[Point],
+fn moving_lead_shield<'a>(
+    points: &'a [Point],
     path: &Path,
     now: f64,
     observed_since: &IndexMap<Identity, f64>,
-) -> Option<f64> {
-    let mut shield: Option<f64> = None;
+    group1: Option<TrackId>,
+) -> Option<&'a Point> {
+    let mut shield: Option<&Point> = None;
     for point in points {
         if point.source != "frontRadar"
             || !point.measured
-            || point.radar_track_state < STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+            || (point.radar_track_state < STATIONARY_RADAR_ONLY_FRONT_MIN_TRACK_STATE
+                && !(point.radar_track_state == 0 && group1 == Some(point.track_id)))
             || !(0.5 < point.d_rel && point.d_rel < 180.)
             || point.v_lead <= STATIONARY_MAX_ABS_VLEAD_MPS
             || now
@@ -229,7 +237,12 @@ fn moving_lead_shield(
         {
             continue;
         }
-        shield = Some(shield.map_or(point.d_rel, |shield| shield.min(point.d_rel)));
+        // A confirmed shield wins a distance tie, including for attribution.
+        if shield.is_none_or(|old| {
+            point.d_rel < old.d_rel || (point.d_rel == old.d_rel && old.radar_track_state == 0)
+        }) {
+            shield = Some(point);
+        }
     }
     shield
 }
