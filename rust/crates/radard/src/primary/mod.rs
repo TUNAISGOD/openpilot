@@ -4,6 +4,9 @@ mod corner_motion;
 mod corroboration;
 mod dispatch;
 mod evidence;
+// PR #648 is an offline experiment. Exclude it entirely from production ARM64.
+#[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+mod fresh_stationary;
 mod handoff;
 mod moving;
 mod radar_moving;
@@ -112,6 +115,10 @@ pub struct Matcher {
     pub _rejected_radar_only_moving_identity: Option<Identity>,
     pub _rejected_radar_only_moving_last_point: Option<Point>,
     pub _rejected_radar_only_moving_last_time_s: Option<f64>,
+    /// Tunnel FCW gate (`fresh_stationary`, carrot-wip `_fresh_stationary_blocked`).
+    #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+    #[serde(skip)]
+    pub _fresh_stationary: fresh_stationary::FreshStationaryGate,
 }
 
 pub fn entries<S: serde::Serializer, K: Serialize, V: Serialize>(

@@ -479,14 +479,18 @@ impl CruiseCarrot {
                 }
                 Button::GapAdjustCruise => {
                     let maximum = self.gap_maximum()?;
-                    let mut levels = self.gap_levels()?;
-                    if !self.openpilot_longitudinal {
-                        levels = maximum;
-                    }
-                    let personality = if remote.as_deref() == Some("gapAdjustCruise")
+                    // With openpilot long, the camera can still report the previous
+                    // gap on release. Cycle our own setting once; CameraGapSync
+                    // handles later feedback. Stock ACC follows the reported gap.
+                    let personality = if self.openpilot_longitudinal
+                        || remote.as_deref() == Some("gapAdjustCruise")
                         || cs.get_pcm_cruise_gap() == 0
-                        || levels < maximum
                     {
+                        let levels = if self.openpilot_longitudinal {
+                            self.gap_levels()?
+                        } else {
+                            maximum
+                        };
                         let current = self.int("LongitudinalPersonality")?;
                         if 0 < current && current < levels {
                             current - 1
@@ -660,6 +664,168 @@ impl CruiseCarrot {
 #[cfg(test)]
 mod tests {
     use super::{Button, Number, SpeedInputs};
+
+    fn with_gap_control(
+        longitudinal: bool,
+        levels: i32,
+        bars: i32,
+        test: impl FnOnce(&mut super::CruiseCarrot),
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = super::super::pedals::tests::cruise();
+        c.params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        c.openpilot_longitudinal = longitudinal;
+        c.pcm_cruise = !longitudinal;
+        for (key, value) in [
+            ("LongitudinalPersonalityMax", 4),
+            ("CruiseGapLevels", levels),
+            ("LongitudinalPersonality", bars - 1),
+            ("MyDrivingMode", 1),
+        ] {
+            c.params.put(key, value.to_string().as_bytes()).unwrap();
+        }
+        test(&mut c);
+    }
+
+    // One physical CAN button edge, or a frame with only a camera gap update.
+    fn gap_frame(c: &mut super::CruiseCarrot, pcm: i16, pressed: Option<bool>) -> Option<i32> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut cs = msg.init_root::<super::car_state::Builder<'_>>();
+        cs.set_can_valid(true);
+        cs.set_gear_shifter(super::car_state::GearShifter::Drive);
+        cs.reborrow().init_cruise_state().set_available(true);
+        cs.set_pcm_cruise_gap(pcm);
+        if let Some(pressed) = pressed {
+            let mut edge = cs.reborrow().init_button_events(1).get(0);
+            edge.set_type(Button::GapAdjustCruise);
+            edge.set_pressed(pressed);
+        }
+        c.update_buttons(
+            cs.into_reader(),
+            true,
+            Number::int(80.),
+            1.,
+            SpeedInputs::default(),
+            None,
+        )
+        .unwrap();
+        let mut result = None;
+        for (key, value) in c.writes.drain(..) {
+            c.params.put(&key, &value).unwrap();
+            if key == "LongitudinalPersonality" {
+                assert!(result.is_none(), "more than one gap write in a frame");
+                result = Some(std::str::from_utf8(&value).unwrap().parse::<i32>().unwrap() + 1);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn remote_gap_cycles_independently_of_camera_feedback() {
+        for (long, expected) in [(false, 4), (true, 2)] {
+            with_gap_control(long, 2, 1, |c| {
+                let commands = tempfile::tempdir().unwrap();
+                c.commands =
+                    openpilot_desire::command::CommandReader::new(commands.path(), "cruise", 0.);
+                std::fs::write(
+                    commands.path().join("cruise.json"),
+                    br#"{"id":"remote","time":1,"action":"gapAdjustCruise"}"#,
+                )
+                .unwrap();
+                assert_eq!(gap_frame(c, 3, None), Some(expected));
+                assert_eq!(gap_frame(c, 3, None), None);
+            });
+        }
+    }
+
+    #[test]
+    fn gap_camera_sync_does_not_undo_the_driver_after_delayed_feedback() {
+        use crate::brands::hyundai::camera_sync::{CameraSync, SyncInput};
+        with_gap_control(true, 4, 1, |c| {
+            let mut sync = CameraSync::default();
+            let mut input = SyncInput {
+                camera_set: 80.,
+                camera_gap: 1.,
+                acc_mode: 1.,
+                set_kph: 80.,
+                v_ego: 15.,
+                v_ego_cluster: 15.,
+                metric: true,
+                bars: 1.,
+            };
+            // Four short presses. Feedback lags by 7, 4, 4 and 3 ticks at 100 Hz.
+            for (frame, old, delay, new) in [
+                (1000, 1, 7, 4),
+                (1023, 4, 4, 3),
+                (1122, 3, 4, 2),
+                (1236, 2, 3, 1),
+            ] {
+                sync.note_driver(frame, true);
+                assert_eq!(gap_frame(c, old, Some(true)), None);
+                let bars = gap_frame(c, old, Some(false)).unwrap();
+                assert_eq!(bars, new);
+                input.bars = f64::from(bars);
+                for tick in 0..=delay {
+                    if tick == delay {
+                        input.camera_gap = f64::from(new);
+                    }
+                    assert_eq!(sync.button(&input, frame + tick), 0);
+                }
+            }
+            for frame in 1240..1600 {
+                assert_eq!(sync.button(&input, frame), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn gap_release_cycles_once_before_delayed_nx4_camera_feedback() {
+        with_gap_control(true, 4, 1, |c| {
+            // NX4 2026-12-15: camera still reports the old gap on all four releases.
+            for (old, new) in [(1, 4), (4, 3), (3, 2), (2, 1)] {
+                assert_eq!(gap_frame(c, old, Some(true)), None);
+                assert_eq!(gap_frame(c, old, Some(false)), Some(new));
+                assert_eq!(gap_frame(c, new as i16, None), None);
+            }
+        });
+    }
+
+    #[test]
+    fn gap_release_handles_early_camera_and_rapid_presses_without_double_steps() {
+        with_gap_control(true, 4, 4, |c| {
+            for expected in [3, 2, 1, 4] {
+                assert_eq!(gap_frame(c, 3, Some(true)), None);
+                assert_eq!(gap_frame(c, 3, Some(false)), Some(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn gap_release_preserves_stock_acc_and_reduced_levels() {
+        for (long, levels, pcm, expected) in [
+            (false, 2, 3, 3),
+            (false, 4, 0, 4),
+            (true, 2, 4, 2),
+            (true, 3, 0, 3),
+        ] {
+            with_gap_control(long, levels, 1, |c| {
+                assert_eq!(gap_frame(c, pcm, Some(true)), None);
+                assert_eq!(gap_frame(c, pcm, Some(false)), Some(expected));
+            });
+        }
+    }
+
+    #[test]
+    fn gap_long_press_only_changes_driving_mode() {
+        with_gap_control(true, 4, 2, |c| {
+            assert_eq!(gap_frame(c, 2, Some(true)), None);
+            for _ in 0..=c.s.button_long_time {
+                assert_eq!(gap_frame(c, 2, None), None);
+            }
+            assert_eq!(gap_frame(c, 2, Some(false)), None);
+            assert_eq!(c.int("MyDrivingMode").unwrap(), 2);
+        });
+    }
 
     #[test]
     fn a_malformed_speed_command_is_ignored_instead_of_failing_the_frame() {

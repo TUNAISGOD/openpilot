@@ -20,6 +20,10 @@ impl Matcher {
         self._moving_vision_evidence.clear();
     }
     pub fn reset_moving(&mut self) {
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        {
+            self._fresh_stationary.deferred = None;
+        }
         self.last_identity = None;
         self.low_probability_hold_frames = 0;
     }

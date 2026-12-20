@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [features]
+# Offline replay only. Never enable the experimental filter on a comma.
+radar-648-replay = []
 default = ["native-skip-miri"]
 native-skip-miri = ["dep:libc", "dep:rustix", "dep:signal-hook", "dep:openpilot-params", "dep:openpilot-logging", "dep:openpilot-beepd"]
 

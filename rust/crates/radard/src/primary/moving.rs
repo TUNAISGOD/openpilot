@@ -23,6 +23,13 @@ impl Matcher {
             return None;
         };
         let high = vision.probability >= VISION_LEAD_MIN_PROB;
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        {
+            let deferred = self._fresh_stationary.take_deferred(points);
+            if !high && self.last_identity.is_none() {
+                self.last_identity = deferred;
+            }
+        }
         let holding = !high
             && vision.probability > VISION_LEAD_HOLD_MIN_PROB
             && self.last_identity.is_some()
@@ -104,6 +111,24 @@ impl Matcher {
             self.reset_moving();
             return None;
         }
+        // Rank an entirely gated set as usual, but save its winner only for
+        // the next frame's low-probability hold. Never mark it held here:
+        // that would bypass the remaining high-confidence gate frames.
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        let defer = {
+            let allowed = |candidate: &VisionMatch| {
+                self.last_identity
+                    .as_ref()
+                    .is_some_and(|id| candidate.point.has_identity(id))
+                    || !self._fresh_stationary.blocked(&candidate.point)
+            };
+            if candidates.iter().any(allowed) {
+                candidates.retain(allowed);
+                false
+            } else {
+                true
+            }
+        };
         if candidates
             .iter()
             .any(|candidate| candidate.point.source == "frontRadar")
@@ -121,12 +146,20 @@ impl Matcher {
                 selected = candidate;
             }
         }
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        if defer {
+            self.reset_moving();
+            self._fresh_stationary.defer(selected.point);
+            return None;
+        }
         self.last_identity = Some(selected.point.identity());
         self.low_probability_hold_frames = if holding {
             self.low_probability_hold_frames + 1
         } else {
             0
         };
+        #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
+        self._fresh_stationary.record_selection(&selected.point);
         Some(selected)
     }
 }
