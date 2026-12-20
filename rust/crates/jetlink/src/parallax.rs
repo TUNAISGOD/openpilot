@@ -33,8 +33,8 @@ pub(crate) fn spec() -> Result<ModelSpec, Error> {
     Ok(spec)
 }
 
-/// A separate next-boot preference leaves the LS2 selection, rollback chain
-/// and failed-warmup markers untouched. All processes agree for a whole boot.
+/// Official releases change at boot. The NX4 extension negotiates a parked
+/// choice independently of the LS2 selection, rollback chain and fault markers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub current: bool,
@@ -60,15 +60,48 @@ fn boot_id() -> std::io::Result<String> {
     Ok(id.into())
 }
 
-fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
-    let bytes = match fs::read(cache.join(FILE)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Profile::default()),
+/// The web atomically replaces the file even when explicitly retrying the
+/// same model. Bind the budget and HELLO to that particular saved choice.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalRequest {
+    pub(crate) to_px: bool,
+    saved: Option<(u64, std::time::SystemTime)>,
+}
+
+fn read_choice(cache: &Path) -> std::io::Result<(Option<Choice>, LocalRequest)> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let mut file = match fs::File::open(cache.join(FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e),
     };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let choice: Choice = serde_json::from_slice(&bytes)?;
+    let request = if choice.local {
+        let meta = file.metadata()?;
+        LocalRequest {
+            to_px: choice.requested,
+            saved: Some((meta.ino(), meta.modified()?)),
+        }
+    } else {
+        LocalRequest::default()
+    };
+    Ok((Some(choice), request))
+}
+
+pub(crate) fn local_request(cache: &Path) -> std::io::Result<LocalRequest> {
+    read_choice(cache).map(|(_, request)| request)
+}
+
+fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
+    let Some(choice) = read_choice(cache)?.0 else {
+        return Ok(Profile::default());
+    };
     Ok(Profile {
-        current: if boot == choice.boot {
+        current: if choice.local && choice.requested {
+            true
+        } else if boot == choice.boot {
             choice.current
         } else {
             choice.requested
@@ -78,7 +111,7 @@ fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
     })
 }
 
-/// The saved boot target is independent of the runtime that actually warmed up.
+/// Effective target, independent of the runtime that actually warmed up.
 pub(crate) fn boot_profile(cache: &Path) -> Profile {
     boot_id()
         .and_then(|boot| read_at(cache, &boot))
@@ -89,15 +122,18 @@ pub fn profile(cache: &Path) -> Profile {
     let mut profile = boot_profile(cache);
     if profile.current && profile.local {
         profile.current = LocalBoot::read(cache).is_ok_and(|state| state.active);
+        profile.local = profile.current || profile.requested;
     }
     profile
 }
 
 /// A rejected switch can end the USB session. Bound retries across new Clients
-/// and daemon restarts without overwriting a concurrent next-boot web choice.
+/// and daemon restarts without overwriting a concurrent web choice.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LocalBoot {
     boot: String,
+    #[serde(default)]
+    request: LocalRequest,
     to_px: u8,
     to_base: u8,
     active: bool,
@@ -124,9 +160,14 @@ impl LocalBoot {
         })
     }
 
-    pub(crate) fn claim(cache: &Path, to_px: bool) -> std::io::Result<bool> {
+    pub(crate) fn claim(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
         let mut state = Self::read(cache)?;
-        let attempts = if to_px {
+        if state.request != request {
+            state.request = request;
+            state.to_px = 0;
+            state.to_base = 0;
+        }
+        let attempts = if request.to_px {
             &mut state.to_px
         } else {
             &mut state.to_base
@@ -155,7 +196,15 @@ pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
         return Err(Error::Contract("orin_park_required"));
     }
     let boot = boot_id()?;
-    let current = read_at(cache, &boot)?;
+    let mut current = read_at(cache, &boot)?;
+    if requested && current.local {
+        // A previous local cancellation retains its old boot target while
+        // the base comes back. Never turn a later official pick into live PX.
+        if current.requested || LocalBoot::read(cache)?.active {
+            return Err(Error::Contract("nx4_link_required"));
+        }
+        current = Profile::default();
+    }
     store(
         cache,
         boot,

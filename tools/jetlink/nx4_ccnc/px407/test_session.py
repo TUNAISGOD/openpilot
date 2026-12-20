@@ -105,7 +105,7 @@ def exercise(root, cache_root):
     assert isinstance(session.t, server.ReadAheadTransport)
     info = hello()
     assert info[px.CAPABILITY] == px.SPEC_SHA and info['carrot_aux_v1'] and info['carrot_host'] == 'jetson'
-    assert info['carrot_source_commit'] == ('53fbf107c185b9c6d898f863f3f5f5a09ea9aa3f' if px.V8 else '2ad8b8436431b37c0295d35056ae74cb5845dbc9')
+    assert info['carrot_source_commit'] == ('70aafcf42002c02c6d75364876b08ebaa63cc92a' if px.V8 else '4118bbfde0cc1e13729d9d25672e9e75acd39d21')
     for extension in (output_projection, deferred_map, request_chunks):
       assert info[extension.CAPABILITY] == extension.descriptor()
     worker = session._ccnc

@@ -187,6 +187,8 @@ struct AppSelection {
     pick_at: Option<f64>,
     /// The saved preference, even if this connection had to use a fallback.
     orin_key: Option<String>,
+    /// The NX4 choice examined at HELLO, including a declined request.
+    nx4_request: Option<crate::parallax::LocalRequest>,
     /// An LS2 install gets one attempt per boot, so a new pick waits for it.
     ls2_installing: bool,
     /// The first eligible USB HELLO arrived before the car was parked.
@@ -214,7 +216,10 @@ impl AppSelection {
     }
 
     fn orin_selection_changed(&self) -> bool {
-        self.orin_key
+        self.nx4_request.is_some_and(|saved| {
+            crate::parallax::local_request(&self.cache).is_ok_and(|current| current != saved)
+        }) || self
+            .orin_key
             .as_ref()
             .is_some_and(|saved| self.orin_choice().is_ok_and(|current| &current != saved))
             || (self.ls2_retry
@@ -327,6 +332,7 @@ impl<T: Transport> Client<T> {
             released: false,
             pick_at: None,
             orin_key: None,
+            nx4_request: None,
             ls2_installing: false,
             orin_pending: false,
             ls2_retry: false,
@@ -1217,12 +1223,15 @@ impl<T: Transport> Client<T> {
         }
         // No peripheral, engine or driving messages may precede the local switch.
         let app = self.app.as_mut().ok_or(Error::Closed)?;
+        if self.jetson_peer && self.transport.gadget() && hello["carrot_boot_update_v1"] != true {
+            app.nx4_request = Some(crate::parallax::local_request(&app.cache)?);
+        }
         let profile = crate::parallax::boot_profile(&app.cache);
         let mut parallax = self.jetson_peer && profile.current && !profile.local;
         let mut local_base = false;
         if self.jetson_peer
             && hello["carrot_boot_update_v1"] != true
-            && (profile.local && profile.current || hello.get(NX4_LINK).is_some())
+            && (profile.local && profile.requested || hello.get(NX4_LINK).is_some())
         {
             if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
                 // Auto framing must actually retry USB v2 after a v3 greeting.
@@ -1230,11 +1239,17 @@ impl<T: Transport> Client<T> {
                     .store(false, std::sync::atomic::Ordering::Release);
                 return Err(Error::Contract("nx4_link_required"));
             }
+            if let Ok(mut status) = self.status.lock() {
+                status["orin_boot_cached"] = nx4_boot_inventory(&app.cache, &hello);
+            }
             match nx4_transition(&hello, profile, app)? {
                 Nx4Action::Switch(target) => {
                     let switch = json!({"client":{"name":"jetlinkd-rs","nonce":nonce},
                         "tuna_nx4_select_v1":target, "tuna_nx4_parked":true});
                     // The retry record is durable now. Check park again before sending.
+                    if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request {
+                        return Err(Error::Closed);
+                    }
                     if !app.parked() || !(app.connected)() {
                         return Err(Error::Contract("orin_park_required"));
                     }
@@ -1243,7 +1258,7 @@ impl<T: Transport> Client<T> {
                 }
                 Nx4Action::Base => {
                     parallax = false;
-                    local_base = profile.current && profile.local;
+                    local_base = profile.requested && profile.local;
                 }
                 Nx4Action::Parallax => parallax = true,
                 Nx4Action::WaitForBase { until_park } => return self.wait_for_nx4_base(until_park),
@@ -1313,6 +1328,11 @@ impl<T: Transport> Client<T> {
                 .app
                 .as_mut()
                 .ok_or(Error::Contract("missing Orin selection"))?;
+            // A returning base can omit its optional selector. It still
+            // supersedes the previous local PX session after cancellation.
+            if profile.local && !profile.requested && hello.get(NX4_LINK).is_none() {
+                crate::parallax::LocalBoot::set_active(&app.cache, false)?;
+            }
             let parked = app.parked();
             app.orin_key = Some(crate::jetson_pick::base_choice(&app.cache)?);
             // A cancelled load can finish on the host after the driver leaves
@@ -2172,6 +2192,37 @@ fn nx4_available(hello: &Value) -> bool {
         && !crate::jetson_pick::health_error(hello)
 }
 
+/// Display only. PX has a separate cache, so retain the most recent validated
+/// base inventory across USB sessions. Engine requests still use a fresh HELLO.
+fn nx4_boot_inventory(cache: &std::path::Path, hello: &Value) -> Value {
+    use crate::jetson_pick as pick;
+    use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+    static SEEN: Mutex<BTreeMap<PathBuf, Vec<&'static str>>> = Mutex::new(BTreeMap::new());
+    let Ok(mut seen) = SEEN.lock() else {
+        return json!([]);
+    };
+    match nx4_mode(hello) {
+        Some("base") => {
+            let mut ids = vec![];
+            if nx4_available(hello) {
+                if pick::ls2_cached_on_peer(hello) {
+                    ids.push(pick::LS2_ID);
+                }
+                if pick::t6w5_cached_on_peer(hello) {
+                    ids.push(pick::T6W5_ID);
+                }
+                if pick::springbok_cached_on_peer(hello) {
+                    ids.push(pick::SPRINGBOK_ID);
+                }
+            }
+            seen.insert(cache.to_owned(), ids);
+        }
+        Some("parallax") if nx4_ccnc(hello) => {}
+        _ => return json!([]),
+    }
+    json!(seen.get(cache).map(Vec::as_slice).unwrap_or_default())
+}
+
 enum Nx4Action {
     Base,
     Parallax,
@@ -2185,18 +2236,22 @@ fn nx4_transition(
     app: &mut AppSelection,
 ) -> Result<Nx4Action, Error> {
     use crate::parallax::LocalBoot;
-    let want_px = profile.current && profile.local;
+    let request = app
+        .nx4_request
+        .ok_or(Error::Contract("nx4_link_required"))?;
+    let want_px = profile.requested && profile.local;
+    if request.to_px != want_px {
+        return Err(Error::Closed);
+    }
     if hello["carrot_source_commit"] == NX4_BASE && crate::physical::legacy_usb_peer(hello) {
         // V8 can be healthy even if the optional selector failed its checks
         // and omitted its capability. Never fall through to the PX updater.
-        if want_px {
+        if profile.local {
             LocalBoot::set_active(&app.cache, false)?;
-            // A parked owner may have cancelled PX while V8 was the fallback.
-            // Never enter PX on a later rejoin after that cancellation.
-            if profile.requested && nx4_available(hello) {
+            if want_px && nx4_available(hello) {
                 if !app.parked() {
                     app.orin_pending = true;
-                } else if LocalBoot::claim(&app.cache, true)? {
+                } else if LocalBoot::claim(&app.cache, request)? {
                     return Ok(Nx4Action::Switch("parallax"));
                 }
             }
@@ -2215,7 +2270,7 @@ fn nx4_transition(
         return Ok(Nx4Action::Parallax);
     }
     let until_park = !app.parked();
-    if !until_park && LocalBoot::claim(&app.cache, false)? {
+    if !until_park && LocalBoot::claim(&app.cache, request)? {
         return Ok(Nx4Action::Switch("base"));
     }
     Ok(Nx4Action::WaitForBase { until_park })

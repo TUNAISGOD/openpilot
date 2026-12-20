@@ -251,6 +251,7 @@ fn scene(now: f64, red: i32, x: i32, session: bool) -> State {
             "modelV2",
             "carrotMan",
             "livePose",
+            "radarState",
         ],
         Default::default(),
     )
@@ -274,6 +275,136 @@ fn scene(now: f64, red: i32, x: i32, session: bool) -> State {
     ];
     sm.update(now, &packets).unwrap();
     sm
+}
+
+const SPEC: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
+
+fn receipt(now: f64, frame_id: u32) -> adapter::Receipt<'static> {
+    adapter::Receipt {
+        verified_profile: Some("springbock"),
+        connection: 7,
+        protocol: 2,
+        stateful_v2: true,
+        model_sha: "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9",
+        spec_sha: SPEC,
+        capabilities: &[("carrot_parallax_v407_grid8", SPEC)],
+        frame_id,
+        model_ns: (now * 1e9).round() as u64,
+        turn_speed_mode: 1,
+    }
+}
+
+#[test]
+fn px407_requires_a_unique_policy_and_current_matching_frame() {
+    let mut s = Selection::default();
+    let sm = scene(10., 0, 1, true);
+    for mode in 0..=2 {
+        s.configure_407(mode, &sm, 10., None);
+        assert_eq!(s.manual(), mode != 0);
+        assert_eq!(s.state(), 0);
+    }
+    for i in 0..14 {
+        let mut r = receipt(10., 0);
+        match i {
+            0 => r.protocol = 1,
+            1 => r.model_sha = "",
+            2 => r.spec_sha = "",
+            3 => r.capabilities = &[("carrot_parallax_v3104", "")],
+            4 => r.model_ns += 1,
+            5 => r.frame_id += 1,
+            6 => r.connection = 0,
+            7 => r.stateful_v2 = false,
+            8 => r.capabilities = &[("carrot_parallax_v407", SPEC)],
+            9 => r.capabilities = &[("carrot_springbock_noo_v8_px407_grid8", SPEC)],
+            10 => r.verified_profile = None,
+            11 => r.verified_profile = Some("springbock-noo-v8"),
+            12 => {
+                r.capabilities = &[
+                    ("carrot_parallax_v407_grid8", SPEC),
+                    ("carrot_parallax_v407", SPEC),
+                ]
+            }
+            _ => r.turn_speed_mode = 4,
+        }
+        s.configure_407(3, &sm, 10., Some(r));
+        assert!(!s.automatic());
+    }
+    let mut noo = receipt(10., 0);
+    noo.verified_profile = Some("springbock-noo-v8");
+    noo.capabilities = &[("carrot_springbock_noo_v8_px407_grid8", SPEC)];
+    s.configure_407(3, &sm, 10., Some(noo));
+    assert_eq!(s.state(), 2);
+    s.configure_407(3, &sm, 10., None);
+    s.configure_407(3, &sm, 10., Some(receipt(10., 0)));
+    assert_eq!(s.state(), 2);
+    s.configure_407(3, &sm, 10.16, Some(receipt(10., 0)));
+    assert!(!s.automatic());
+    s.configure(3, &sm, 10.);
+    assert!(s.automatic());
+    assert_eq!(s.state(), 0);
+}
+
+#[test]
+fn px407_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect() {
+    let mut msg = Builder::new_default();
+    let mut car = msg.init_root::<car_state::Builder>();
+    car.set_can_valid(true);
+    car.set_gear_shifter(GearShifter::Drive);
+    car.set_v_ego(15.);
+    let mut cruise = CruiseState::new(0, 0, false, false);
+    cruise._lfa_button_mode = 2;
+    let mut s = Selection::default();
+    for i in 0..=18 {
+        let now = 10. + f64::from(i) * 0.05;
+        let mut sm = scene(now - 0.01, i32::from(i >= 11), 3, true);
+        sm.update(
+            now,
+            &[
+                packet(now, |e| {
+                    let mut m = e.init_model_v2();
+                    m.set_frame_id(i);
+                    m.reborrow().init_action().set_parallax_session(true);
+                    m.reborrow()
+                        .init_meta()
+                        .set_lane_change_state(LaneChangeState::Off);
+                    let mut v = m.init_velocity();
+                    let mut t = v.reborrow().init_t(4);
+                    for j in 0..4 {
+                        t.set(j, 2. * j as f32);
+                    }
+                    let mut x = v.init_x(4);
+                    for (j, value) in [15., 14., 13., 11.].into_iter().enumerate() {
+                        x.set(j as u32, value);
+                    }
+                }),
+                packet(now, |e| {
+                    e.init_radar_state().init_lead_one().set_status(false);
+                }),
+                packet(now, |e| e.init_carrot_man().set_v_turn_speed(-50)),
+            ],
+        )
+        .unwrap();
+        let mut r = receipt(now, i);
+        if i >= 17 {
+            r.connection += 1;
+        }
+        s.configure_407(3, &sm, now, Some(r));
+        if i == 0 {
+            s.toggle_pause();
+        }
+        car.set_can_timeout(i == 16);
+        s.update(&cruise, car.reborrow_as_reader(), &sm, now);
+        assert_eq!(
+            s.state(),
+            match i {
+                10 => 4,
+                15 => 1,
+                17.. => 2,
+                _ => 6,
+            },
+            "tick {i}"
+        );
+    }
 }
 
 fn press(c: &mut super::super::CruiseCarrot, kind: Type, enabled: bool) -> f64 {

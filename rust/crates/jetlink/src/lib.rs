@@ -13,6 +13,7 @@ pub mod mobile;
 pub mod model_spec;
 pub mod owner;
 pub mod parallax;
+pub mod px407_wire;
 pub mod park;
 pub mod peer;
 pub mod phase;

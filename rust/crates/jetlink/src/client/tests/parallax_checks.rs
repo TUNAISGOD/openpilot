@@ -379,7 +379,7 @@ fn nx4_declined_switch_is_bounded_across_clients_and_falls_back_to_v8() {
         assert_eq!(select["tuna_nx4_select_v1"], "parallax");
         assert!(!px::profile(cache).current);
     }
-    let mut client = v8_ls2(cache, peer, true);
+    let mut client = v8_ls2(cache, peer.clone(), true);
     assert_eq!(
         client.connect().unwrap()["artifact_sha256"],
         jetson_pick::LS2_SHA
@@ -387,6 +387,108 @@ fn nx4_declined_switch_is_bounded_across_clients_and_falls_back_to_v8() {
     assert!(!client.app.as_ref().unwrap().orin_changed());
     assert!(!px::profile(cache).current);
     assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+    px::save_local(cache, true).unwrap();
+    assert!(client.app.as_ref().unwrap().orin_changed());
+    let mut retry = v8_ls2(cache, peer, true);
+    assert!(matches!(retry.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&retry.transport.sent[1]).1["tuna_nx4_select_v1"],
+        "parallax"
+    );
+}
+
+#[test]
+fn nx4_live_ls2_to_px_and_back_preserves_only_display_inventory_across_sessions() {
+    use jetson_pick::{LS2_ID, LS2_SHA, SPRINGBOK_ID, SPRINGBOK_SHA, T6W5_ID, T6W5_SHA};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    std::fs::write(cache.join("orin-model"), LS2_ID).unwrap();
+    let mut base = nx4_peer("base");
+    base["stateful_v2"] = json!(true);
+    base["carrot_nav_u8_v1"] = json!(true);
+    base["cached_models"] = json!([LS2_SHA]);
+    let mut ls2 = v8_ls2(cache, base.clone(), true);
+    assert_eq!(ls2.connect().unwrap()["artifact_sha256"], LS2_SHA);
+    assert!(!ls2.app.as_ref().unwrap().orin_changed());
+    assert!(px::save_local(cache, false).is_err());
+    px::save_local(cache, true).unwrap();
+    assert!(!px::profile(cache).current);
+    ls2.idle_at = 0;
+    assert!(matches!(
+        ls2.idle(),
+        Err(Error::Contract("parked Orin model preparation requested"))
+    ));
+    assert!(ls2.transport.closed);
+
+    // The very first HELLO may be the only chance to inspect the base cache.
+    base["cached_models"] = json!([LS2_SHA, T6W5_SHA, SPRINGBOK_SHA]);
+    let mut switch = v8_ls2(cache, base.clone(), true);
+    assert!(matches!(switch.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&switch.transport.sent[1]).1["tuna_nx4_select_v1"],
+        "parallax"
+    );
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    let mut px_client = usb(cache, nx4_peer("parallax"), spec, px::REPLY, true);
+    assert_eq!(
+        px_client.connect().unwrap()["artifact_sha256"],
+        PARALLAX_SHA
+    );
+    assert!(px::profile(cache).current);
+    assert!(!px_client.app.as_ref().unwrap().orin_changed());
+    {
+        let status = px_client.status.lock().unwrap();
+        assert_eq!(status["orin_nx4_local"], true);
+        assert_eq!(status["sha256"], PARALLAX_SHA);
+        assert_eq!(
+            status["orin_boot_cached"],
+            json!([LS2_ID, T6W5_ID, SPRINGBOK_ID])
+        );
+        assert_eq!(status["orin_ls2_cached"], false);
+        assert_eq!(status["orin_t6w5_cached"], false);
+        assert_eq!(status["orin_springbok_cached"], false);
+    }
+    px::save(cache, false, true).unwrap();
+    assert!(px::profile(cache).current);
+    assert!(px_client.app.as_ref().unwrap().orin_changed());
+    let mut restore = usb(cache, nx4_peer("parallax"), Value::Null, 0, true);
+    assert!(matches!(restore.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&restore.transport.sent[1]).1["tuna_nx4_select_v1"],
+        "base"
+    );
+    base["cached_models"] = json!([LS2_SHA]);
+    let mut restored = v8_ls2(cache, base, true);
+    assert_eq!(restored.connect().unwrap()["artifact_sha256"], LS2_SHA);
+    assert_eq!(
+        restored.status.lock().unwrap()["orin_boot_cached"],
+        json!([LS2_ID])
+    );
+    assert_eq!(px::profile(cache), px::Profile::default());
+    assert!(!restored.app.as_ref().unwrap().orin_changed());
+}
+
+#[test]
+fn nx4_shift_out_of_park_or_cancel_before_second_hello_never_sends_switch() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().to_owned();
+        px::save_local(&cache, true).unwrap();
+        let mut client = v8_ls2(&cache, nx4_peer("base"), true);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        client.app.as_mut().unwrap().parked = Arc::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if cancel {
+                    px::save(&cache, false, true).unwrap();
+                }
+                true
+            } else {
+                cancel
+            }
+        });
+        assert!(client.connect().is_err());
+        assert_eq!(client.transport.sent.len(), 1);
+    }
 }
 
 #[test]
@@ -476,6 +578,33 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
             Some("nx4_link_required")
         );
     }
+}
+
+#[test]
+fn nx4_cancel_clears_active_px_even_when_base_omits_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    local_choice(cache);
+    px::LocalBoot::set_active(cache, true).unwrap();
+    px::save(cache, false, true).unwrap();
+    assert!(px::profile(cache).current);
+    std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+    let mut peer = nx4_peer("base");
+    peer.as_object_mut().unwrap().remove(NX4_LINK);
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    let mut client = v8_ls2(cache, peer, true);
+    assert_eq!(
+        client.connect().unwrap()["artifact_sha256"],
+        jetson_pick::LS2_SHA
+    );
+    assert_eq!(px::profile(cache), px::Profile::default());
+    assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+    assert!(!client.app.as_ref().unwrap().orin_changed());
+    // A subsequent official pick remains a next-boot preference.
+    px::save(cache, true, true).unwrap();
+    let profile = px::boot_profile(cache);
+    assert!(profile.requested && !profile.current && !profile.local);
 }
 
 #[test]

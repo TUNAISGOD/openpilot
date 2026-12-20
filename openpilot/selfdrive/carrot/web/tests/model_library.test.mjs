@@ -797,3 +797,71 @@ test('NX4 keeps CCNC, blocks missing links and restores V8 after a local Paralla
   await choose('n16');
   assert.deepEqual(calls, [{ action: 'orin_nx4', model: id }, { action: 'restore_orin', model: id }, { action: 'orin', model: 'n16' }]);
 });
+
+test('park switch waits for the actual Jetson model, retries a mismatch and respects park and freshness', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const px = { id: 'parallax-personal-v3104', name: 'Parallax Personal 3.10.4', sha256: '7'.repeat(64), available: true };
+  const base = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav', sha256: '2'.repeat(64), available: true };
+  const host = { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256: base.sha256 };
+  const library = (requested, current, parked = true) => ({
+    ...data, orin_model: requested ? px.id : base.id, orin_models: [base, px],
+    parallax: { park_switch: true, local: true, base: base.id, parked, requested, current },
+  });
+  const pick = () => cardSelect(editor, 'jetson');
+  const retry = () => rows(editor).find(e => e.textContent === 'Retry model switch');
+  const content = () => editor.children[0].children.map(e => e.textContent).join(' ');
+  const calls = [];
+  globalThis.postJson = async (_url, body) => {
+    calls.push(body);
+    return { library: library(body.action === 'orin_nx4', false) };
+  };
+  globalThis.confirm = prompt => {
+    assert.match(prompt, /Switch to Parallax Personal 3.10.4 now/);
+    assert.doesNotMatch(prompt, /restart|next boot/i);
+    return true;
+  };
+  globalThis.showAppToast = message => assert.doesNotMatch(message, /restart|next boot/i);
+  renderLibrary(library(false, false, false), true, host);
+  assert.ok(pick().children.every(option => option.disabled));
+  pick().value = px.id;
+  await pick().events.change();
+  assert.equal(calls.length, 0);
+  renderLibrary(library(false, false), false, host);
+  pick().value = px.id;
+  await pick().events.change();
+  assert.match(content(), /Waiting for model switch/);
+  assert.match(content(), /running: LS2 Nav/);
+  assert.doesNotMatch(content(), /restart|next boot|· Running model matches/i);
+  await retry().events.click();
+  assert.deepEqual(calls, Array(2).fill({ action: 'orin_nx4', model: px.id }));
+  renderLibrary(library(true, true), false, host);
+  assert.match(content(), /Waiting for model switch/);
+  const ready = { ...host, sha256: px.sha256 };
+  renderLibrary(library(true, true), false, ready);
+  assert.match(content(), /Running model matches/);
+  assert.equal(retry(), undefined);
+  renderLibrary(library(true, true), false, { ...ready, fresh: false });
+  assert.doesNotMatch(content(), /Running model matches|running: Parallax/);
+  assert.equal(retry(), undefined);
+  base.via_base = true;
+  renderLibrary(library(true, true), false, ready);
+  assert.match(pick().children[0].textContent, /base server, then verify/);
+  base.boot_cached = true;
+  renderLibrary(library(true, true), false, ready);
+  assert.match(pick().children[0].textContent, /verify again on switch/);
+  pick().value = base.id;
+  await pick().events.change();
+  assert.deepEqual(calls.at(-1), { action: 'orin', model: base.id });
+  const pending = library(false, false);
+  pending.parallax.pending_base = base.id;
+  renderLibrary(pending, false, host);
+  assert.match(content(), /Checking the selected engine/);
+  assert.doesNotMatch(content(), /· Running model matches/);
+  assert.equal(retry(), undefined);
+  pending.parallax.pending_base = null;
+  pending.parallax.switch_error = 'orin_engine_unavailable';
+  renderLibrary(pending, false, ready);
+  assert.match(content(), /Prepared engine unavailable/);
+});

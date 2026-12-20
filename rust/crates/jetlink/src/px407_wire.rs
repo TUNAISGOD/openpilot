@@ -1,5 +1,5 @@
-//! Staged Jetlink v2 codec, deliberately outside lib.rs and the 3.10.4 adapter.
-//! Reference: db28363f, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
+//! Staged Jetlink v2 codec, separate from the 3.10.4 adapter.
+//! Reference: 04c3bc80, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
 //! Run independently with rustc --edition=2021 --test px407_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
@@ -25,8 +25,8 @@ pub enum Profile {
 impl Profile {
     pub fn capability(self) -> &'static str {
         match self {
-            Self::Px407 => "carrot_parallax_v407",
-            Self::NooV8 => "carrot_springbock_noo_v8_px407_3",
+            Self::Px407 => "carrot_parallax_v407_grid8",
+            Self::NooV8 => "carrot_springbock_noo_v8_px407_grid8",
         }
     }
 
@@ -359,6 +359,8 @@ mod tests {
             for other in [
                 (b.capability(), SPEC_SHA),
                 ("carrot_parallax_v3104", SPEC_SHA),
+                ("carrot_parallax_v407", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px407_3", SPEC_SHA),
                 (a.capability(), "wrong"),
             ] {
                 assert!(a

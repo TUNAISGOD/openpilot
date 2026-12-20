@@ -16,7 +16,7 @@ ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / 'tools/tuna_parallax'))
 from verify import DATA, SPEC_SHA, PUBLIC_KEY, canonical, verify_asset
 
-SOURCES = {'parallax': '2ad8b8436431b37c0295d35056ae74cb5845dbc9', 'noo': '53fbf107c185b9c6d898f863f3f5f5a09ea9aa3f'}
+SOURCES = {'parallax': '4118bbfde0cc1e13729d9d25672e9e75acd39d21', 'noo': '70aafcf42002c02c6d75364876b08ebaa63cc92a'}
 
 
 SERVER = 'third_party/jetlink/jetlink/server'
@@ -69,7 +69,7 @@ def extend(tree):
 
 def build(profile, bundle, model, output):
   source = SOURCES[profile]
-  variant = 'nx4-ccnc-' + profile + '-4.0.7'
+  variant = 'nx4-ccnc-' + profile + '-4.0.7-grid8'
   if output.exists() or output.is_symlink():
     raise FileExistsError(output)
   release = json.loads((HERE / (profile + '-release.json')).read_bytes())

@@ -170,6 +170,116 @@ fn orin_parked() -> bool {
     openpilot_jetlink::park::offroad() || openpilot_jetlink::park::in_park()
 }
 
+// Only the base host can validate its engine inventory. The startup snapshot is a
+// hint for the picker, never authority to load an engine. Forget pending requests
+// on restart and serialize cancellation with the final preference write.
+#[derive(Default)]
+struct Switch {
+    pending: Option<(String, std::time::Instant)>,
+    error: Option<String>,
+}
+static SWITCH: std::sync::Mutex<Switch> = std::sync::Mutex::new(Switch {
+    pending: None,
+    error: None,
+});
+
+fn via_base(link: &serde_json::Value, key: &str) -> bool {
+    matches!(
+        key,
+        jetson_pick::LS2_ID | jetson_pick::SPRINGBOK_ID | jetson_pick::T6W5_ID
+    ) && link["orin_nx4_local"] == true
+        && link["state"] == "ready"
+        && link["transport"] == "usb"
+        && link["sha256"] == jetson_pick::PARALLAX_SHA
+        && link["orin_hello_error"] != true
+        && link["severity"] != "error"
+        && link["telemetry"]["carrot_health"]["severity"] != "error"
+}
+
+fn finish_base(
+    cache: &Path,
+    key: &str,
+    link: &serde_json::Value,
+    parked: bool,
+) -> Result<bool, String> {
+    if !parked {
+        return Err("orin_park_required".into());
+    }
+    if link["state"] != "ready"
+        || link["transport"] != "usb"
+        || link["orin_nx4_local"] != true
+        || link["orin_hello_error"] == true
+        || link["severity"] == "error"
+        || link["telemetry"]["carrot_health"]["severity"] == "error"
+        || !link["sha256"]
+            .as_str()
+            .is_some_and(|sha| !sha.is_empty() && sha != jetson_pick::PARALLAX_SHA)
+    {
+        return Ok(false);
+    }
+    if parallax::profile(cache).requested {
+        return Err("orin_pending".into());
+    }
+    save_orin(cache, key, link, parked)?;
+    Ok(true)
+}
+
+fn request_orin(cache: &Path, action: &str, key: &str) -> Result<(), String> {
+    let mut state = SWITCH.lock().map_err(|_| "orin_pending")?;
+    let link = &fresh_jetlink_status();
+    if !orin_parked() {
+        return Err("orin_park_required".into());
+    }
+    if action == "restore_orin" && key == jetson_pick::PARALLAX_ID {
+        parallax::save(cache, false, true).map_err(|e| e.to_string())?;
+    } else if action == "verify_ls2" && key == jetson_pick::LS2_ID {
+        // Older clients use this action to save LS2. It must also supersede
+        // any pending choice, under the same lock as the maintenance worker.
+        let profile = parallax::profile(cache);
+        if profile.current || profile.requested {
+            return Err("parallax_reboot".into());
+        }
+        jetson_pick::request_ls2_verification(cache, link, orin_parked()).map_err(|e| match e {
+            openpilot_jetlink::Error::Contract(reason) => reason.to_owned(),
+            _ => e.to_string(),
+        })?;
+    } else if action == "orin_nx4" {
+        select_local(cache, key, link, true)?;
+    } else if action == "orin" && via_base(link, key) {
+        parallax::save(cache, false, orin_parked()).map_err(|e| e.to_string())?;
+        state.pending = Some((key.to_owned(), std::time::Instant::now()));
+        state.error = None;
+        return Ok(());
+    } else if action == "orin" {
+        save_orin(cache, key, link, true)?;
+    } else {
+        return Err("invalid model action".into());
+    }
+    *state = Switch::default();
+    Ok(())
+}
+
+fn advance_switch() {
+    let Ok(mut state) = SWITCH.lock() else { return };
+    let Some((target, started)) = &state.pending else {
+        return;
+    };
+    let result = if started.elapsed().as_secs() >= 60 {
+        Err("orin_engine_timeout".into())
+    } else {
+        finish_base(
+            &jetlink_cache(),
+            target,
+            &fresh_jetlink_status(),
+            orin_parked(),
+        )
+    };
+    if result == Ok(false) {
+        return;
+    }
+    state.error = result.err();
+    state.pending = None;
+}
 fn add_model_choices(value: &mut serde_json::Value, repository: &Path, cache: &Path) {
     let params = Params::for_runtime().ok();
     value["internal_model"] = internal_status(repository, params.as_ref());
@@ -182,8 +292,15 @@ fn add_model_choices(value: &mut serde_json::Value, repository: &Path, cache: &P
         serde_json::json!(base)
     };
     let link = fresh_jetlink_status();
+    let (pending, error) = SWITCH
+        .lock()
+        .map(|s| (s.pending.as_ref().map(|(k, _)| k.clone()), s.error.clone()))
+        .unwrap_or_default();
+    if let Some(key) = &pending {
+        value["orin_model"] = serde_json::json!(key);
+    }
     value["parallax"] = serde_json::json!({
-        "local":profile.local || link["orin_nx4_local"]==true,
+        "park_switch":true, "pending_base":pending,"switch_error":error, "local":pending.is_some() || profile.local || link["orin_nx4_local"]==true,
         "current": profile.current, "requested": profile.requested, "base": base,
         "parked": parked,
     });
@@ -195,7 +312,7 @@ fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
     let pending = jetson_pick::springbok_blocked_reason(link, parked);
     let ls2 = jetson_pick::ls2_blocked_reason(link, parked);
     let parallax = jetson_pick::parallax_blocked_reason(link, parked);
-    serde_json::json!([
+    let mut models = serde_json::json!([
         {"id": "default", "available": true},
         {"id": "n16", "name": "N16 Nav", "sha256": jetson_pick::N16_SHA, "available": true, "noo": true},
         {"id": "n16-kr-v8", "name": "N16 KR v8", "sha256": jetson_pick::KR_V8_SHA, "available": true, "noo": true},
@@ -213,7 +330,23 @@ fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
          "can_verify": false,
          "preparation_error": link["orin_ls2_error"].as_str().filter(|reason|
              matches!(*reason, "orin_cache_full" | "orin_download_failed" | "orin_warmup_failed"))},
-    ])
+    ]);
+    for entry in models.as_array_mut().unwrap() {
+        let key = entry["id"].as_str().unwrap_or_default();
+        if !parked {
+            entry["available"] = false.into();
+            entry["blocked_reason"] = "orin_park_required".into();
+        } else if via_base(link, key) {
+            let cached = link["orin_boot_cached"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == key));
+            entry["via_base"] = true.into();
+            entry["boot_cached"] = cached.into();
+            entry["available"] = true.into();
+            entry["blocked_reason"] = serde_json::Value::Null;
+        }
+    }
+    models
 }
 
 fn select_local(
@@ -237,6 +370,9 @@ fn save_orin(
     link: &serde_json::Value,
     parked: bool,
 ) -> Result<(), String> {
+    if !parked {
+        return Err("orin_park_required".into());
+    }
     let error = |error: openpilot_jetlink::Error| match error {
         openpilot_jetlink::Error::Contract(reason) => reason.to_owned(),
         _ => error.to_string(),
@@ -251,9 +387,6 @@ fn save_orin(
         return parallax::save(cache, true, parked).map_err(error);
     }
     let profile = parallax::profile(cache);
-    if (profile.current || profile.requested) && !parked {
-        return Err("orin_park_required".into());
-    }
     match key {
         jetson_pick::LS2_ID => jetson_pick::save_ls2(cache, link, parked),
         jetson_pick::SPRINGBOK_ID => jetson_pick::save_springbok(cache, link, parked),
@@ -316,48 +449,11 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
         }
         let library = Library::for_runtime(&repository);
         let key = body["model"].as_str().unwrap_or_default();
-        if body["action"] == "restore_orin" && key == jetson_pick::PARALLAX_ID {
-            // A parked owner can exit even if the new host failed to boot.
-            // The previous choice still goes through the usual engine gates.
-            if !orin_parked() {
-                return Err("orin_park_required".into());
-            }
-            parallax::save(&jetlink_cache(), false, true).map_err(|e| e.to_string())?;
-            return Ok(serde_json::json!({"ok": true, "library": status(&repository)}));
-        }
-        if body["action"] == "verify_ls2" && key == jetson_pick::LS2_ID {
-            let profile = parallax::profile(&jetlink_cache());
-            if profile.current || profile.requested {
-                return Err("parallax_reboot".into());
-            }
-            jetson_pick::request_ls2_verification(
-                &jetlink_cache(),
-                &fresh_jetlink_status(),
-                orin_parked(),
-            )
-            .map_err(|e| match e {
-                openpilot_jetlink::Error::Contract(reason) => reason.to_owned(),
-                _ => e.to_string(),
-            })?;
-            return Ok(serde_json::json!({"ok": true, "library": status(&repository)}));
-        }
-        if body["action"] == "orin_nx4" {
-            select_local(
-                &jetlink_cache(),
-                key,
-                &fresh_jetlink_status(),
-                orin_parked(),
-            )?;
+        if let Some(action @ ("orin" | "orin_nx4" | "restore_orin" | "verify_ls2")) =
+            body["action"].as_str()
+        {
+            request_orin(&jetlink_cache(), action, key)?;
             return Ok(serde_json::json!({"ok":true,"library":status(&repository)}));
-        }
-        if body["action"] == "orin" {
-            save_orin(
-                &jetlink_cache(),
-                key,
-                &fresh_jetlink_status(),
-                orin_parked(),
-            )?;
-            return Ok(serde_json::json!({"ok": true, "library": status(&repository)}));
         }
         if body["action"] == "internal" {
             select_internal(&repository, key)?;
@@ -413,13 +509,18 @@ pub fn start_maintenance(repository: &Path, params: Option<openpilot_params::Par
     let library = Library::for_runtime(repository);
     let _ = std::thread::Builder::new()
         .name("model-library".into())
-        .spawn(move || loop {
-            let offroad = || {
-                params.get_bool("IsOffroad").unwrap_or(false)
-                    && !params.get_bool("IsOnroad").unwrap_or(false)
-            };
-            library.reconcile_retired(&offroad);
-            std::thread::sleep(std::time::Duration::from_secs(30));
+        .spawn(move || {
+            loop {
+                let offroad = || {
+                    params.get_bool("IsOffroad").unwrap_or(false)
+                        && !params.get_bool("IsOnroad").unwrap_or(false)
+                };
+                library.reconcile_retired(&offroad);
+                for _ in 0..120 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    advance_switch();
+                }
+            }
         });
 }
 
@@ -427,6 +528,58 @@ pub fn start_maintenance(repository: &Path, params: Option<openpilot_params::Par
 mod tests {
     use super::*;
 
+    #[test]
+    fn parked_px_picker_rechecks_inventory_after_base_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let ls2 = jetson_pick::LS2_ID;
+        let mut link = serde_json::json!({"state":"ready","transport":"usb","orin_nx4_local":true,
+            "sha256":jetson_pick::PARALLAX_SHA,"orin_boot_cached":[ls2]});
+        let menu = orin_models(&link, true);
+        for id in [ls2, jetson_pick::SPRINGBOK_ID, jetson_pick::T6W5_ID] {
+            let row = menu
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_eq!(row["via_base"], true);
+            assert_eq!(row["available"], true);
+            assert_eq!(row["boot_cached"], id == ls2);
+        }
+        assert!(
+            orin_models(&link, false)
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["available"] == false)
+        );
+        save_orin(cache, "n16-kr-v8", &link, true).unwrap();
+        assert!(!finish_base(cache, ls2, &link, true).unwrap());
+        link["sha256"] = jetson_pick::KR_V8_SHA.into();
+        assert!(finish_base(cache, ls2, &link, true).is_err());
+        link["orin_ls2_cached"] = true.into();
+        link["orin_ls2_stage"] = "ready".into();
+        assert_eq!(
+            finish_base(cache, ls2, &link, false).unwrap_err(),
+            "orin_park_required"
+        );
+        assert_eq!(jetson_pick::base_choice(cache).unwrap(), "n16-kr-v8");
+        assert!(finish_base(cache, ls2, &link, true).unwrap());
+        assert_eq!(jetson_pick::base_choice(cache).unwrap(), ls2);
+    }
+
+    #[test]
+    fn no_park_no_jetson_preference_change() {
+        let dir = tempfile::tempdir().unwrap();
+        for key in ["default", "n16", "n16-kr-v8", jetson_pick::T6W5_ID] {
+            assert_eq!(
+                save_orin(dir.path(), key, &serde_json::Value::Null, false).unwrap_err(),
+                "orin_park_required"
+            );
+        }
+        assert!(!dir.path().join("orin-model").exists());
+    }
     #[test]
     fn retired_internal_t6w5_selection_reports_cd210() {
         let repository = tempfile::tempdir().unwrap();

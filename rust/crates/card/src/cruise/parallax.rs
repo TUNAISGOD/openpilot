@@ -8,6 +8,9 @@ use openpilot_cereal::{
 use openpilot_messaging::state::State;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+pub(super) mod adapter;
+mod px407;
+
 fn fresh<'a>(sm: &'a State, name: &str, now: f64, age: f64) -> Option<event::Reader<'a>> {
     let topic = sm.topic(name).ok()?;
     let now_ns = (now * 1e9).round() as u64;
@@ -30,6 +33,7 @@ pub(super) struct Selection {
     mode: u8,
     paused: bool,
     section: Section,
+    px: Option<adapter::Adapter>,
 }
 
 impl Selection {
@@ -43,12 +47,16 @@ impl Selection {
 
     pub(super) fn configure(&mut self, configured: u8, sm: &State, now: f64) -> bool {
         let previous = self.mode;
+        let switched = self.px.is_some();
+        if switched {
+            *self = Self::default();
+        }
         if !(1..=3).contains(&configured) {
             *self = Self::default();
         } else {
             // A saved setting must not change LS2 or the native model's buttons.
             // On a missing frame keep only an already verified, unchanged selection.
-            let verified = model(sm, now).map_or(previous == configured, |m| {
+            let verified = model(sm, now).map_or(self.mode == configured, |m| {
                 m.get_action().is_ok_and(|a| a.get_parallax_session())
             });
             self.mode = if verified { configured } else { 0 };
@@ -56,17 +64,23 @@ impl Selection {
                 self.paused = false;
             }
         }
-        previous != self.mode
+        switched || previous != self.mode
     }
 
     pub(super) fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
+        if let Some(px) = &mut self.px {
+            px.short_lfa = !px.short_lfa;
+        } else {
+            self.paused = !self.paused;
+        }
         self.section = Section::default();
     }
 
     pub(super) fn state(&self) -> u8 {
         if !self.automatic() {
             0
+        } else if let Some(px) = &self.px {
+            px.state as u8
         } else if self.paused {
             2
         } else {
@@ -81,6 +95,10 @@ impl Selection {
         sm: &State,
         now: f64,
     ) {
+        if let Some(px) = &mut self.px {
+            px.update(self.mode, &mut self.section, cruise, cs, sm, now);
+            return;
+        }
         if !self.automatic() || self.paused {
             self.section = Section::default();
             return;

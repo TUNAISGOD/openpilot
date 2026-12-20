@@ -1,5 +1,5 @@
-//! Standalone port of db28363 car/parallax_auto.py. Deliberately absent from
-//! the production module tree. No cruise, actuator, DM or bus writes.
+//! Port of db28363 car/parallax_auto.py. The card adapter owns session checks.
+//! No cruise, actuator, DM or bus writes.
 //! Run with rustc --edition=2021 --test px407.rs.
 
 const MS: u64 = 1_000_000;
