@@ -70,6 +70,10 @@ struct CarrotMan @0x81c2f05a394cf4af {
 	vehicleNaviJunctionDistance @52 : Int32;
 	externalRouteActive @53 : Bool; # connected Carrot TBT/route owner; excludes Waze speed-only input
 	stockJunctionTargetSpeed @54 : Float32; # unrounded cruise cap, km/h; 0 for other sources
+	stockAtcStatus @55 :Text; # diagnostic only, empty on older senders
+	stockAtcTurn @56 :Bool; # city turn only, no lane-change instruction
+	stockAtcPass @57 :Bool; # measured passage of a previously requested turn
+	stockAtcIdle @58 :Bool; # same mode, no new turn candidate
 }
 
 struct CarrotNaviState @0xaedffd8f31e7b55d {

@@ -1,3 +1,4 @@
+import { stockAtcLabel } from "./stock_atc.js";
 import { createSegmentedControl } from "../../../../ui/components/segmented_control/segmented_control.js";
 import {
   STATE as STATE_SURFACE_STATE,
@@ -91,8 +92,11 @@ function createRuntimeDom(documentRoot, target) {
   }
 
   append(views, graph, forward, state);
-  append(root, tabs, views);
-  return Object.freeze({ root, tabs, views, graph, forward, state, buttons });
+  const stockAtc = documentRoot.createElement("div");
+  stockAtc.className = "drive-insights__stock-atc";
+  stockAtc.hidden = true;
+  append(root, tabs, views, stockAtc);
+  return Object.freeze({ root, tabs, views, graph, forward, state, buttons, stockAtc });
 }
 
 function viewFreshness(snapshot, view) {
@@ -179,6 +183,13 @@ export function createDriveInsightsRuntime(options = {}) {
   }
 
   function syncSurface() {
+    const provider = options.provider || target.CarrotDriveLiveStateProvider;
+    const live = active && sourceKind === DRIVE_INSIGHTS_HISTORY_SOURCE.LIVE
+      ? provider?.snapshot?.() : null;
+    const label = stockAtcLabel(live, provider?.nowMs?.() ?? live?.timestampMs,
+      (key, fallback) => text(target, key, fallback));
+    if (dom.stockAtc.textContent !== label) dom.stockAtc.textContent = label;
+    dom.stockAtc.hidden = !label;
     const historyStatus = history.status({
       nowMonotonicMs: Math.max(0, Number(target.CarrotDriveLiveStateProvider?.nowMs?.() ?? 0)),
     });
@@ -278,6 +289,8 @@ export function createDriveInsightsRuntime(options = {}) {
   }
 
   function stopSource() {
+    dom.stockAtc.hidden = true;
+    dom.stockAtc.textContent = "";
     renderScheduler.cancel();
     queuedLiveSnapshot = null;
     sourceUnsubscribe?.();

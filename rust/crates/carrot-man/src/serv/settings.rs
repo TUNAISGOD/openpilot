@@ -12,6 +12,12 @@ const fn default_three() -> f64 {
 const fn default_camera_end() -> f64 {
     7.0
 }
+const fn default_stock_turn_speed() -> f64 {
+    20.
+}
+const fn default_stock_turn_end() -> f64 {
+    6.
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
@@ -29,6 +35,13 @@ pub struct Settings {
     pub vehicle_curve_control: bool,
     #[serde(default)]
     pub vehicle_route_drive: bool,
+    /// 0 keeps the existing Mapbox speed profile, 1 turn, 2 both, 3 speed.
+    #[serde(default)]
+    pub stock_atc_mode: u8,
+    #[serde(default = "default_stock_turn_speed")]
+    pub stock_atc_turn_speed: f64,
+    #[serde(default = "default_stock_turn_end")]
+    pub stock_atc_turn_end: f64,
     #[serde(default = "default_true")]
     pub vehicle_curve_mpp_control: bool,
     #[serde(default = "default_true")]
@@ -106,6 +119,11 @@ impl Settings {
                 .filter(|v| (3..=20).contains(v))
                 .map_or_else(default_camera_end, f64::from))
         };
+        let stock_setting = |key: &str| {
+            params.get_scalar_or_default(key, |raw| {
+                std::str::from_utf8(raw).ok()?.trim().parse::<u8>().ok()
+            })
+        };
         let map_turn = params.get("MapTurnSpeedFactor")?.unwrap_or_default();
         let map_turn = openpilot_calibrationd::parameters::parse_float(&map_turn)
             .map_err(|_| crate::Error::Contract("invalid float Params"))?;
@@ -140,6 +158,16 @@ impl Settings {
             school_control: params.get_bool("VehicleNaviSchoolZoneControl")?,
             vehicle_curve_control: params.get_bool("VehicleNaviCurveControl")?,
             vehicle_route_drive: params.get_bool("VehicleNaviRouteDrive").unwrap_or(false),
+            // A WIP VehicleNaviAtcMode file must never opt this vehicle in.
+            stock_atc_mode: stock_setting("TunaStockAtcMode")?
+                .filter(|v| *v <= 3)
+                .unwrap_or(0),
+            stock_atc_turn_speed: stock_setting("VehicleNaviAtcTurnSpeed")?
+                .filter(|v| (10..=60).contains(v))
+                .map_or_else(default_stock_turn_speed, f64::from),
+            stock_atc_turn_end: stock_setting("VehicleNaviAtcTurnEnd")?
+                .filter(|v| *v <= 10)
+                .map_or_else(default_stock_turn_end, f64::from),
             vehicle_curve_mpp_control: params
                 .get("VehicleNaviCurveMppControl")?
                 .is_none_or(|v| v.is_empty() || v.as_slice() != b"0"),
@@ -199,6 +227,37 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn stock_atc_requires_opt_in_and_validates_speed_and_seconds_separately() {
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        params.put("AutoCurveSpeedLowerLimit", b"30").unwrap();
+        params.put("AutoTurnControl", b"2").unwrap();
+        let read = || {
+            let s = Settings::read(&params).unwrap();
+            (
+                s.stock_atc_mode,
+                s.stock_atc_turn_speed,
+                s.stock_atc_turn_end,
+            )
+        };
+        assert_eq!(read(), (0, 20., 6.));
+        for (mode, speed, end, expected) in [
+            ("1", "10", "0", (1, 10., 0.)),
+            ("2", "60", "10", (2, 60., 10.)),
+            ("3", "9", "11", (3, 20., 6.)),
+            ("4", "61", "4", (0, 20., 4.)),
+            ("-1", "30", "bad", (0, 30., 6.)),
+        ] {
+            params.put("TunaStockAtcMode", mode.as_bytes()).unwrap();
+            params
+                .put("VehicleNaviAtcTurnSpeed", speed.as_bytes())
+                .unwrap();
+            params.put("VehicleNaviAtcTurnEnd", end.as_bytes()).unwrap();
+            assert_eq!(read(), expected);
+        }
+    }
 
     #[test]
     fn camera_times_default_independently_for_missing_or_invalid_values() {

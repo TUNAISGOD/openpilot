@@ -1,7 +1,10 @@
 use crate::{
     curve::ModelPath,
     navigation::v2,
-    serv::{CarState, GpsInput, InstructionInput},
+    serv::{
+        stock_turn::{Block, Junction, Matched, Observation},
+        CarState, GpsInput, InstructionInput,
+    },
     Error,
 };
 use openpilot_cereal::{
@@ -113,52 +116,137 @@ pub fn fallback(state: &State) -> Result<Option<nav_instruction::Reader<'_>>, Er
     Ok(Some(topic!(state, "navInstruction", NavInstruction)))
 }
 
-pub fn stock_junction(state: &State, now: f64) -> Option<crate::serv::stock_turn::Junction> {
+pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
+    use Block::*;
     // Do not reuse the last 800 ms match while mapsd withdraws it.
     if fallback(state)
-        .ok()?
+        .map_err(|_| Invalid)?
         .is_some_and(|nav| !openpilot_navd::external::speed_limit_only(nav))
     {
-        return None;
+        return Err(External);
     }
     let fresh = |name: &str, age| {
-        state.topic(name).ok().filter(|topic| {
-            topic.seen && topic.valid && (0. ..=age).contains(&(now - topic.receive_time))
-        })
+        let topic = state.topic(name).map_err(|_| Invalid)?;
+        if !topic.seen || !(0. ..=age).contains(&(now - topic.receive_time)) {
+            return Err(Stale);
+        }
+        if !topic.valid {
+            return Err(if name == "mapRenderState" {
+                NoMatch
+            } else {
+                Invalid
+            });
+        }
+        Ok(topic)
     };
-    if let Some(topic) = fresh("carrotNavi", 1.) {
-        let event::CarrotNavi(Ok(nav)) = topic.event().ok()?.which().ok()? else {
-            return None;
+    if let Ok(topic) = fresh("carrotNavi", 1.) {
+        let event = topic.event().map_err(|_| Invalid)?;
+        let event::CarrotNavi(Ok(nav)) = event.which().map_err(|_| Invalid)? else {
+            return Err(Invalid);
         };
-        if openpilot_navd::external::v2_route_claim(nav, now).ok()? {
-            return None;
+        if openpilot_navd::external::v2_route_claim(nav, now).map_err(|_| Invalid)? {
+            return Err(External);
         }
     }
-    let event::CarState(Ok(car)) = fresh("carState", 0.25)?.event().ok()?.which().ok()? else {
-        return None;
+    let car_state = fresh("carState", 0.25)?.event().map_err(|_| Invalid)?;
+    let control = fresh("carControl", 0.25)?.event().map_err(|_| Invalid)?;
+    let event::CarState(Ok(car)) = car_state.which().map_err(|_| Invalid)? else {
+        return Err(Invalid);
     };
-    let event::CarControl(Ok(control)) = fresh("carControl", 0.25)?.event().ok()?.which().ok()?
-    else {
-        return None;
+    let event::CarControl(Ok(control)) = control.which().map_err(|_| Invalid)? else {
+        return Err(Invalid);
     };
-    if !control.get_long_active() || car.get_gas_pressed() || car.get_brake_pressed() {
-        return None;
+    if car.get_gas_pressed() || car.get_brake_pressed() {
+        return Err(Driver);
     }
-    let candidate = Candidate::read(car, (now * 1e9) as u64)?;
+    if !control.get_long_active() {
+        return Err(Inactive);
+    }
+    let now_ns = (now * 1e9) as u64;
+    let route = car.get_vehicle_navi_display_route();
+    let city = route.get_city_turn() || route.get_turn_mono_time() == 0;
+    if mode != 0 && city {
+        use car_state::button_event::Type;
+        if car.get_navi_motorway() || car.get_vehicle_navi_curve_road_allowed() {
+            return Err(NonCity);
+        }
+        if car.get_vehicle_sensors_invalid() {
+            return Err(Invalid);
+        }
+        if car.get_cruise_cancel_state()
+            || car
+                .get_button_events()
+                .map_err(|_| Invalid)?
+                .iter()
+                .any(|button| {
+                    matches!(
+                        button.get_type(),
+                        Ok(Type::AccelCruise
+                            | Type::DecelCruise
+                            | Type::SetCruise
+                            | Type::ResumeCruise
+                            | Type::Cancel
+                            | Type::MainCruise
+                            | Type::PaddleLeft
+                            | Type::PaddleRight)
+                    )
+                })
+        {
+            return Err(Driver);
+        }
+    }
+    // Lateral health only gates the turn. Keep the verified speed profile
+    // through a steering override or latActive transition.
+    let turn_block = if city && matches!(mode, 1 | 2) {
+        if car.get_steer_fault_permanent() || car.get_steer_fault_temporary() {
+            Some(Invalid)
+        } else if car.get_steering_pressed()
+            || (car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
+        {
+            Some(Driver)
+        } else if !control.get_lat_active() {
+            Some(Inactive)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let candidate = Candidate::read(car, now_ns).ok_or_else(|| {
+        if !car.get_can_valid()
+            || car.get_can_timeout()
+            || car.get_gear_shifter() != Ok(car_state::GearShifter::Drive)
+        {
+            Invalid
+        } else if route.get_status() != 2 || route.get_start_mono_time() == 0 {
+            NoRoute
+        } else if route.get_turn_mono_time() == 0
+            && route.get_turn_side() == 0
+            && route.get_turn_distance() == 0.
+        {
+            turn_block.unwrap_or(NoTurn(route.get_start_mono_time()))
+        } else if now_ns
+            .checked_sub(route.get_turn_mono_time())
+            .is_none_or(|age| age > 45_000_000_000)
+        {
+            Stale
+        } else {
+            Invalid
+        }
+    })?;
     if !candidate.driver_allows(
         [car.get_left_blinker(), car.get_right_blinker()],
         [control.get_left_blinker(), control.get_right_blinker()],
     ) {
-        return None;
+        return Err(Driver);
     }
-    let event = fresh("mapRenderState", 0.8)?.event().ok()?;
+    let event = fresh("mapRenderState", 0.8)?.event().map_err(|_| Invalid)?;
     let observed = event.get_log_mono_time();
-    let now_ns = (now * 1e9) as u64;
-    if observed < candidate.turn.stamp || now_ns.checked_sub(observed)? > 800_000_000 {
-        return None;
+    if observed < candidate.turn.stamp || now_ns.checked_sub(observed).ok_or(Stale)? > 800_000_000 {
+        return Err(Stale);
     }
-    let event::MapRenderState(Ok(map)) = event.which().ok()? else {
-        return None;
+    let event::MapRenderState(Ok(map)) = event.which().map_err(|_| Invalid)? else {
+        return Err(Invalid);
     };
     let matched = map.get_stock_junction();
     let turn = Turn {
@@ -167,12 +255,17 @@ pub fn stock_junction(state: &State, now: f64) -> Option<crate::serv::stock_turn
         side: matched.get_side(),
         city: matched.get_city_turn(),
     };
-    let distance = candidate.remaining(
-        turn,
-        f64::from(matched.get_distance()),
-        f64::from(matched.get_stock_distance()),
-    )?;
-    Some(crate::serv::stock_turn::Junction { turn, distance })
+    let distance = candidate
+        .remaining(
+            turn,
+            f64::from(matched.get_distance()),
+            f64::from(matched.get_stock_distance()),
+        )
+        .ok_or(NoMatch)?;
+    Ok(Matched {
+        junction: Junction { turn, distance },
+        turn_block,
+    })
 }
 
 pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
@@ -297,4 +390,170 @@ pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
             != openpilot_cereal::log_capnp::device_state::NetworkType::None,
         lane_change_wait,
     })
+}
+
+#[cfg(test)]
+mod stock_tests {
+    use super::*;
+    use openpilot_messaging::state::Options;
+    use Block::*;
+
+    fn frame(fill: impl FnOnce(event::Builder<'_>)) -> Vec<u8> {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut e = msg.init_root::<event::Builder>();
+        e.set_valid(true);
+        e.set_log_mono_time(10_000_000_000);
+        fill(e);
+        capnp::serialize::write_message_to_words(&msg)
+    }
+
+    #[test]
+    fn stock_atc_requires_the_same_fresh_city_candidate_and_map_branch() {
+        let mut state = State::new(
+            &[
+                "carState",
+                "carControl",
+                "mapRenderState",
+                "carrotNavi",
+                "navInstruction",
+            ],
+            Options::default(),
+        )
+        .unwrap();
+        let car = |change: fn(car_state::Builder<'_>)| {
+            frame(|e| {
+                let mut car = e.init_car_state();
+                car.set_can_valid(true);
+                car.set_gear_shifter(car_state::GearShifter::Drive);
+                car.set_vehicle_navi_map_turn_side(1);
+                let mut route = car.reborrow().init_vehicle_navi_display_route();
+                route.set_status(2);
+                route.set_start_mono_time(100);
+                route.set_turn_mono_time(200);
+                route.set_turn_side(1);
+                route.set_city_turn(true);
+                route.set_turn_distance(26.);
+                change(car);
+            })
+        };
+        let map = |stamp, side, distance| {
+            frame(|mut e| {
+                e.set_log_mono_time(stamp);
+                let mut j = e.init_map_render_state().init_stock_junction();
+                j.set_route_start_mono_time(100);
+                j.set_turn_mono_time(200);
+                j.set_side(side);
+                j.set_city_turn(true);
+                j.set_stock_distance(30.);
+                j.set_distance(distance);
+            })
+        };
+        let control = frame(|e| {
+            let mut cc = e.init_car_control();
+            cc.set_long_active(true);
+            cc.set_lat_active(true);
+        });
+        let good = map(10_000_000_000, 1, 32.);
+        state
+            .update(10., &[car(|_| {}), control, good.clone()])
+            .unwrap();
+        assert_eq!(
+            stock_junction(&state, 10., 2).unwrap().junction.distance,
+            28.
+        );
+        assert_eq!(stock_junction(&state, 10.26, 2).unwrap_err(), Stale);
+        let mut now = 10.;
+        for (message, reason) in [
+            (map(10_000_000_000, 2, 32.), NoMatch),
+            (map(10_000_000_000, 1, 61.), NoMatch),
+            (map(9_000_000_000, 1, 32.), Stale),
+            (
+                frame(|mut e| {
+                    e.set_valid(false);
+                    e.init_map_render_state();
+                }),
+                NoMatch,
+            ),
+        ] {
+            now += 0.01;
+            state.update(now, &[message]).unwrap();
+            assert_eq!(stock_junction(&state, now, 2).unwrap_err(), reason);
+        }
+        now += 0.01;
+        state.update(now, &[good]).unwrap();
+        for (messages, reason) in [
+            (vec![car(|mut c| c.set_steering_pressed(true))], Driver),
+            (
+                vec![car(|mut c| c.set_steer_fault_temporary(true))],
+                Invalid,
+            ),
+            (
+                vec![
+                    car(|_| {}),
+                    frame(|e| e.init_car_control().set_long_active(true)),
+                ],
+                Inactive,
+            ),
+        ] {
+            now += 0.01;
+            state.update(now, &messages).unwrap();
+            assert_eq!(
+                stock_junction(&state, now, 2).unwrap().turn_block,
+                Some(reason)
+            );
+            assert_eq!(stock_junction(&state, now, 3).unwrap().turn_block, None);
+        }
+        now += 0.01;
+        state
+            .update(
+                now,
+                &[frame(|e| {
+                    let mut cc = e.init_car_control();
+                    cc.set_long_active(true);
+                    cc.set_lat_active(true);
+                })],
+            )
+            .unwrap();
+        for (message, reason) in [
+            (car(|mut c| c.set_right_blinker(true)), Driver),
+            (
+                car(|c| {
+                    c.init_button_events(1)
+                        .get(0)
+                        .set_type(car_state::button_event::Type::AccelCruise)
+                }),
+                Driver,
+            ),
+            (car(|mut c| c.set_navi_motorway(true)), NonCity),
+            (car(|mut c| c.set_can_timeout(true)), Invalid),
+            (
+                car(|c| c.get_vehicle_navi_display_route().set_status(3)),
+                NoRoute,
+            ),
+            (
+                car(|c| {
+                    let mut route = c.get_vehicle_navi_display_route();
+                    route.set_turn_mono_time(0);
+                    route.set_turn_side(0);
+                    route.set_turn_distance(0.);
+                }),
+                NoTurn(100),
+            ),
+        ] {
+            now += 0.01;
+            state.update(now, &[message]).unwrap();
+            assert_eq!(stock_junction(&state, now, 2).unwrap_err(), reason);
+        }
+        now += 0.01;
+        state
+            .update(
+                now,
+                &[
+                    car(|_| {}),
+                    frame(|e| e.init_nav_instruction().set_maneuver_type("turn")),
+                ],
+            )
+            .unwrap();
+        assert_eq!(stock_junction(&state, now, 2).unwrap_err(), External);
+    }
 }

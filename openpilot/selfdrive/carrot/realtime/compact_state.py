@@ -275,6 +275,7 @@ SERVICE_SCHEMAS: dict[str, tuple[int, tuple[tuple[Any, ...], ...]]] = {
     ("naviSafetyRejection", "text"),
     ("decelProvider", "text"),
     ("decelReason", "text"),
+    ("stockAtcStatus", "text"),
   )),
   "selfdriveState": (6, (
     ("enabled", "bool"),

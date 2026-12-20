@@ -9,7 +9,7 @@ use crate::{
     geos::Geos,
     owner::Owner,
     route::{RouteInput, RouteRef},
-    serv::{merge::Place, TickInput},
+    serv::{merge::Place, stock_turn::Block, TickInput},
     Error,
 };
 use openpilot_messaging::runtime::{PubMaster, SubMaster};
@@ -194,18 +194,16 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     } else if refresh {
         owner.serv.nav.merge_ahead = merge_ahead(owner);
     }
-    let junction = if onroad
-        && inputs.selfdrive_active
-        && owner.serv.settings.vehicle_route_drive
-        && !owner.route.active
-        && !owner.route.owned
-        && !owner.route.navd_active
-    {
-        bus::stock_junction(&sub.state, mono)
+    let junction = if !owner.serv.settings.vehicle_route_drive {
+        Err(Block::RouteOff)
+    } else if owner.route.active || owner.route.owned || owner.route.navd_active {
+        Err(Block::External)
+    } else if !onroad || !inputs.selfdrive_active {
+        Err(Block::Inactive)
     } else {
-        None
+        bus::stock_junction(&sub.state, mono, owner.serv.settings.stock_atc_mode)
     };
-    let decision = owner.serv.tick_with_stock_junction(
+    let decision = owner.serv.tick_with_stock_observation(
         TickInput {
             now: mono,
             car: inputs.car.clone(),

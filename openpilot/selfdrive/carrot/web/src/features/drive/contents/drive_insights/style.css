@@ -91,3 +91,11 @@
   --state-surface-description-size: 12px;
   --state-surface-max-width: 36ch;
 }
+
+.drive-insights__stock-atc {
+  font-size: 0.85rem;
+  line-height: 1.35;
+  text-align: center;
+  color: var(--md-on-surface);
+  overflow-wrap: anywhere;
+}

@@ -215,6 +215,11 @@ impl Lead {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Navigation {
+    /// A local city junction does not identify an adjacent lane.
+    pub stock_atc_turn: bool,
+    pub stock_atc_pass: bool,
+    pub stock_atc_idle: bool,
+    pub stock_route_epoch: u64,
     pub atc_type: String,
     pub command_index: i64,
     pub command: String,

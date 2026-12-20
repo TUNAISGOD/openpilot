@@ -23,6 +23,49 @@ fn lead(value: radar_state::lead_data::Reader<'_>) -> Lead {
     }
 }
 
+/// A newer carState may already have cancelled the last 20 Hz stock turn.
+/// Reject the whole stale instruction, including its ordinary ATC text.
+pub fn stock_atc_current(
+    car: car_state::Reader<'_>,
+    nav: carrot_man::Reader<'_>,
+    long_active: bool,
+    sent: u64,
+    now: u64,
+) -> bool {
+    if !(nav.get_stock_atc_turn() || nav.get_stock_atc_pass() || nav.get_stock_atc_idle()) {
+        return true;
+    }
+    let route = car.get_vehicle_navi_display_route();
+    let epoch = route.get_start_mono_time();
+    let side = route.get_turn_side();
+    long_active
+        && now.checked_sub(sent).is_some_and(|age| age <= 250_000_000)
+        && route.get_status() == 2
+        && epoch != 0
+        && epoch <= sent
+        && route.get_turn_mono_time() <= sent
+        && (side == 0
+            || (route.get_city_turn()
+                && (!nav.get_stock_atc_turn() || i32::from(side) == nav.get_x_turn_info())))
+        && !nav.get_external_route_active()
+        && car.get_can_valid()
+        && !car.get_can_timeout()
+        && !car.get_vehicle_sensors_invalid()
+        && car.get_gear_shifter() == Ok(car_state::GearShifter::Drive)
+        && !car.get_navi_motorway()
+        && !car.get_vehicle_navi_curve_road_allowed()
+        && !car.get_steer_fault_permanent()
+        && !car.get_steer_fault_temporary()
+        && !car.get_gas_pressed()
+        && !car.get_brake_pressed()
+        && !car.get_steering_pressed()
+        && !car.get_cruise_cancel_state()
+        && !(car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
+        && car
+            .get_button_events()
+            .is_ok_and(|events| events.is_empty())
+}
+
 pub fn desire_input(
     car: car_state::Reader<'_>,
     model: model_data_v2::Reader<'_>,
@@ -49,6 +92,8 @@ pub fn desire_input(
     }
     let road_edges = [floats(edges.get(0).get_y()?), floats(edges.get(1).get_y()?)];
     let position = model.get_position()?;
+    let route = car.get_vehicle_navi_display_route();
+    let continuation = !car.get_standstill();
     Ok(Input {
         car: Car {
             // A cached CAN bit cannot authorize a maneuver on a stale control/model frame.
@@ -107,6 +152,10 @@ pub fn desire_input(
             desire_prediction: floats(meta.get_desire_prediction()?),
         },
         navigation: Navigation {
+            stock_atc_turn: navigation.get_stock_atc_turn(),
+            stock_atc_pass: continuation && navigation.get_stock_atc_pass(),
+            stock_atc_idle: continuation && navigation.get_stock_atc_idle(),
+            stock_route_epoch: route.get_start_mono_time(),
             atc_type: navigation.get_atc_type()?.to_str()?.to_owned(),
             command_index: navigation.get_carrot_cmd_index().into(),
             command: navigation.get_carrot_cmd()?.to_str()?.to_owned(),
@@ -190,6 +239,62 @@ pub fn apply_desire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_driver_or_route_state_rejects_cached_stock_turns_only() {
+        let mut car_msg = capnp::message::Builder::new_default();
+        let mut car = car_msg.init_root::<car_state::Builder>();
+        car.set_can_valid(true);
+        car.set_gear_shifter(car_state::GearShifter::Drive);
+        let mut route = car.reborrow().init_vehicle_navi_display_route();
+        route.set_status(2);
+        route.set_start_mono_time(1);
+        route.set_turn_mono_time(2);
+        route.set_city_turn(true);
+        route.set_turn_side(1);
+        let mut msg = capnp::message::Builder::new_default();
+        let mut nav = msg.init_root::<carrot_man::Builder>();
+        nav.set_stock_atc_turn(true);
+        nav.set_x_turn_info(1);
+        fn current(car: car_state::Reader<'_>, nav: carrot_man::Reader<'_>) -> bool {
+            stock_atc_current(car, nav, true, 3, 4)
+        }
+        let cm = nav.reborrow_as_reader();
+        assert!(current(car.reborrow_as_reader(), cm));
+        assert!(!stock_atc_current(
+            car.reborrow_as_reader(),
+            cm,
+            true,
+            3,
+            250_000_004
+        ));
+        assert!(!stock_atc_current(
+            car.reborrow_as_reader(),
+            cm,
+            false,
+            3,
+            4
+        ));
+        car.set_gas_pressed(true);
+        assert!(!current(car.reborrow_as_reader(), cm));
+        car.set_gas_pressed(false);
+        car.set_steering_pressed(true);
+        assert!(!current(car.reborrow_as_reader(), cm));
+        car.set_steering_pressed(false);
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_turn_side(2);
+        assert!(!current(car.reborrow_as_reader(), cm));
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_turn_side(1);
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_start_mono_time(4);
+        assert!(!current(car.reborrow_as_reader(), cm));
+        nav.set_stock_atc_turn(false);
+        assert!(current(car.reborrow_as_reader(), nav.reborrow_as_reader()));
+    }
 
     #[test]
     fn desire_keeps_lane_axes_and_road_edges_in_model_order() -> Result<(), Error> {

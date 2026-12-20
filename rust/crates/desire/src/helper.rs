@@ -107,6 +107,8 @@ pub struct DesireHelper {
     pub turn_hold_heading: f64,
     #[serde(skip)]
     turn_hold_time: f64,
+    #[serde(skip)]
+    stock_hold_epoch: Option<u64>,
     /// 내비 회전(ATC)의 회전 desire 를 회전 지점 가까이에서만 낸다: 기다리는 쪽(0 없음),
     /// 한 번 열리면 이 안내가 끝날 때까지 연 채로 둔다
     #[serde(skip)]
@@ -247,6 +249,7 @@ impl Default for DesireHelper {
             bsd_seen: [false; 2],
             turn_hold_heading: 0.0,
             turn_hold_time: 0.0,
+            stock_hold_epoch: None,
             turn_near_wait: 0,
             turn_near_open: false,
             turn_stop_seen: None,
@@ -1267,6 +1270,7 @@ impl DesireHelper {
         // 회전 단계(turn left/right)에서 회전 쪽에 포켓차로가 열리면 회전 desire 보다
         // 먼저 한 번 옮긴다. carrot 은 이 단계에서 직진 차로에 남은 채 회전했다.
         let pocket_request = atc_enabled
+            && !input.navigation.stock_atc_turn
             && !driver_enabled
             && !orange_lc_blocked
             && !trailer
@@ -1366,6 +1370,18 @@ impl DesireHelper {
             }
             if self.press_unmasked && new_type == Maneuver::Turn && atc != blinker {
                 new_type = Maneuver::LaneChange;
+            }
+            // Never promote a stock junction to an autonomous lane change,
+            // even if the road-edge classifier sees a pocket at the intersection.
+            if input.navigation.stock_atc_turn
+                && atc_enabled
+                && !driver_enabled
+                && self.tesla.app_direction == 0
+                && self.carrot_lane_change_count == 0
+                && (new_type != Maneuver::Turn || !self.enable_turn_desires)
+            {
+                enabled = false;
+                new_type = Maneuver::None;
             }
             lever_decided_turn = lever_type == Some(LeverChoice::Turn);
             if self.maneuver_type == Maneuver::LaneChange
@@ -1758,7 +1774,7 @@ impl DesireHelper {
         // A navigation dropout may keep a turn, but a cancellation or a
         // new lane change must never revive the previous turn direction.
         if turn_allowed && self.lane_change_state == State::Off {
-            self.hold_turn(input, driver);
+            self.update_turn_hold(input, driver);
         } else {
             self.clear_turn_hold();
         }
@@ -1914,6 +1930,43 @@ impl DesireHelper {
             || (self.turn_hold_heading >= TURN_HOLD_DONE_DEG && eased)
     }
 
+    fn update_turn_hold(&mut self, input: &Input, driver: u8) {
+        let nav = &input.navigation;
+        if nav.stock_atc_turn && driver == 0 {
+            if self.turn_direction == 0 || nav.stock_route_epoch == 0 {
+                self.clear_turn_hold();
+                return;
+            }
+            if self.stock_hold_epoch != Some(nav.stock_route_epoch) {
+                self.clear_turn_hold();
+            }
+            self.stock_hold_epoch = Some(nav.stock_route_epoch);
+        } else if let Some(epoch) = self.stock_hold_epoch {
+            // A lost map match is not a crossing. Require the explicit
+            // passage edge, same route, and steering into the existing turn.
+            let wheel = input.car.steering_angle_deg;
+            let turning = match self.turn_hold_side {
+                1 => wheel >= 15.,
+                2 => wheel <= -15.,
+                _ => false,
+            };
+            if nav.stock_route_epoch != epoch
+                || !(nav.stock_atc_pass || (self.turn_hold_time > 0. && nav.stock_atc_idle))
+                || self.turn_hold_time >= 1.
+                || !wheel.is_finite()
+                || !turning
+                || input.car.steering_pressed
+                || input.car.standstill
+                || driver != 0
+                || self.turn_direction != 0
+            {
+                self.clear_turn_hold();
+                return;
+            }
+        }
+        self.hold_turn(input, driver);
+    }
+
     fn hold_turn(&mut self, input: &Input, driver: u8) {
         let car = &input.car;
         let rate = input
@@ -1957,6 +2010,7 @@ impl DesireHelper {
     }
 
     fn clear_turn_hold(&mut self) {
+        self.stock_hold_epoch = None;
         self.turn_hold_side = 0;
         self.turn_hold_heading = 0.0;
         self.turn_hold_time = 0.0;
@@ -2520,6 +2574,60 @@ mod pocket_tests {
             input.car.right_blinker = true;
             step(&mut helper, &input);
             assert_eq!(helper.driver_blinker_state, expected, "solo {solo}");
+        }
+    }
+
+    #[test]
+    fn stock_atc_turn_does_not_authorize_a_lane_change_or_linger_after_loss() {
+        for (kind, side) in [("turn left", 1), ("turn right", 2)] {
+            let mut helper = DesireHelper::new(false, None);
+            let mut turn = input(20., kind, false);
+            turn.navigation.stock_atc_turn = true;
+            turn.navigation.stock_route_epoch = 42;
+            turn.navigation.x_turn_info = side;
+            turn.navigation.x_dist_to_turn = 12.;
+            run(&mut helper, &turn, 20);
+            assert_eq!(helper.desire, side as u8);
+            turn.model.orientation_rate_z.fill(0.3);
+            run(&mut helper, &turn, 25);
+            let mut pass = input(20., "none", false);
+            pass.car.steering_angle_deg = if side == 1 { 35. } else { -35. };
+            pass.navigation.stock_route_epoch = 42;
+            pass.navigation.stock_atc_pass = true;
+            for reason in 0..4 {
+                let mut cancelled = DesireHelper::new(false, None);
+                run(&mut cancelled, &turn, 25);
+                let mut stop = pass.clone();
+                match reason {
+                    0 => stop.navigation.stock_route_epoch += 1,
+                    1 => stop.car.steering_pressed = true,
+                    2 => stop.car.steering_angle_deg *= -1.,
+                    _ => stop.navigation.stock_atc_pass = false,
+                }
+                step(&mut cancelled, &stop);
+                assert_eq!(cancelled.desire, 0);
+            }
+            step(&mut helper, &pass);
+            assert_eq!(helper.desire, side as u8);
+            pass.navigation.stock_atc_pass = false;
+            pass.navigation.stock_atc_idle = true;
+            step(&mut helper, &pass);
+            assert_eq!(helper.desire, side as u8);
+            run(&mut helper, &pass, 22);
+            assert_eq!(helper.desire, 0);
+            for speed in [20., 55.] {
+                let mut helper = DesireHelper::new(false, None);
+                for open in [false, true] {
+                    let mut approach = input(speed, kind, open);
+                    approach.navigation.stock_atc_turn = true;
+                    approach.navigation.x_turn_info = side;
+                    for _ in 0..40 {
+                        step(&mut helper, &approach);
+                        assert_eq!(helper.lane_change_state, State::Off);
+                        assert!(!matches!(helper.desire, 3 | 4));
+                    }
+                }
+            }
         }
     }
 

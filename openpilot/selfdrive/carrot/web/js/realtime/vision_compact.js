@@ -132,7 +132,7 @@ window.CarrotVisionCompact = (() => {
       ["naviOwner", "text"], ["naviSessionId", "text"], ["naviSequence", "u64"],
       ["naviOwnerAgeMs", "i32"], ["naviSafetyAgeMs", "i32"], ["naviLifecycle", "text"],
       ["naviControlAllowed", "bool"], ["naviSafetyRejection", "text"],
-      ["decelProvider", "text"], ["decelReason", "text"],
+      ["decelProvider", "text"], ["decelReason", "text"], ["stockAtcStatus", "text"],
     ]]],
     [6, ["selfdriveState", [
       ["enabled", "bool"], ["personality", "u8"], ["alertStatus", "u8"],

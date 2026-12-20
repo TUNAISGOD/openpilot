@@ -418,13 +418,67 @@ impl Worker {
         if let (true, Some(meta), Some(cm), Some(ss)) = (auto_fresh, model_meta, carrot, selfdrive)
         {
             let atc_type = cm.get_atc_type()?.to_str()?.to_owned();
+            let stock = cm.get_stock_atc_turn();
+            let crossing = cm.get_stock_atc_pass() || cm.get_stock_atc_idle();
+            let route = cs.get_vehicle_navi_display_route();
+            let epoch = route.get_start_mono_time();
+            let stock_valid = (stock || crossing)
+                && auto_valid
+                && lat_active
+                && control.is_some_and(|cc| cc.get_long_active())
+                && route.get_status() == 2
+                && epoch != 0
+                && carrot_topic.is_some_and(|t| {
+                    fresh_topic(t, now, 0.25)
+                        && fresh(t.log_mono_time as f64 * 1e-9, now, 0.25)
+                        && epoch <= t.log_mono_time
+                        && route.get_turn_mono_time() <= t.log_mono_time
+                })
+                && !cm.get_external_route_active()
+                && !cs.get_gas_pressed()
+                && !cs.get_brake_pressed()
+                && !cs.get_steering_pressed()
+                && !cs.get_can_timeout()
+                && !cs.get_vehicle_sensors_invalid()
+                && !cs.get_steer_fault_permanent()
+                && !cs.get_steer_fault_temporary()
+                && !(cs.get_turn_signal_driver_valid()
+                    && cs.get_turn_signal_driver_direction() != 0)
+                && cs.get_button_events()?.is_empty();
+            let stock_request = navigation
+                .filter(|(side, _)| {
+                    stock_valid
+                        && stock
+                        && atc_type == side.turn()
+                        && (route.get_turn_side() == 0
+                            || (route.get_city_turn()
+                                && i32::from(route.get_turn_side()) == cm.get_x_turn_info()))
+                })
+                .map(|(side, _)| (epoch, side));
+            let finishing = if stock_valid
+                && crossing
+                && !meta.get_auto_turn_signal_lane_change()
+                && !cs.get_standstill()
+            {
+                side(meta.get_auto_turn_signal()?)
+                    .filter(|s| f64::from(cs.get_steering_angle_deg()) * s.sign() >= 15.)
+                    .map(|s| (epoch, s))
+            } else {
+                None
+            };
+            self.automatic.journey.stock_source(
+                now,
+                stock_request,
+                finishing,
+                cm.get_stock_atc_pass(),
+            );
             if meta.get_auto_turn_signal_lane_change() && lat_active {
                 lane = side(meta.get_auto_turn_signal()?);
             }
             auto = self.automatic.update(AutomaticInput {
                 now,
                 mode,
-                valid: auto_valid,
+                valid: auto_valid && (!stock || stock_request.is_some()),
                 cue: ss.get_atc_turn_start_mono_time() as f64 / 1e9,
                 direction: side(ss.get_atc_turn_direction()?),
                 atc_type: &atc_type,
@@ -537,7 +591,9 @@ impl Worker {
             crate::setting_int(settings, "AutoTurnControlRightLaneChange"),
             highway,
         );
+        // The selected-route city turn has no lane guidance.
         let tbt_enabled = !spas
+            && !carrot.is_some_and(|cm| cm.get_stock_atc_turn())
             && mode == 2
             && matches!(crate::setting_int(settings, "AutoTurnControl"), 1 | 2)
             && tbt_distance > 0;

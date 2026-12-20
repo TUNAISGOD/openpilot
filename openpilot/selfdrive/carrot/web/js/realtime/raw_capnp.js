@@ -177,6 +177,7 @@ carrotRawCapnpGlobal.CarrotRawCapnp = (() => {
         naviSafetyRejection: { kind: "text", offset: 12 },
         decelProvider: { kind: "text", offset: 13 },
         decelReason: { kind: "text", offset: 14 },
+        stockAtcStatus: { kind: "text", offset: 17 },
       },
     },
     selfdriveState: {

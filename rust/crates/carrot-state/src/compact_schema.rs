@@ -360,6 +360,10 @@ pub(super) const SERVICES: &[(&str, u8, &[Field])] = &[
                 path: &["decelReason"],
                 spec: Spec::Text,
             },
+            Field {
+                path: &["stockAtcStatus"],
+                spec: Spec::Text,
+            },
         ],
     ),
     (

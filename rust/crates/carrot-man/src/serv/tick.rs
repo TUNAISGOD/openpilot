@@ -1,6 +1,6 @@
 use super::{
     speed::{countdown, current_speed},
-    stock_turn::Junction,
+    stock_turn::{self, Block, Junction, Matched, Observation},
     turn::turn_mapping,
     CarrotServ, TickInput,
 };
@@ -11,6 +11,10 @@ pub struct Decision {
     pub desired_speed: f64,
     pub source: String,
     pub atc_type: String,
+    pub stock_atc_status: &'static str,
+    pub stock_atc_turn: Option<(u8, f64)>,
+    pub stock_atc_pass: bool,
+    pub stock_atc_idle: bool,
     pub route_speed: f64,
     pub vturn_speed: f64,
     pub published_road_limit: f64,
@@ -35,6 +39,20 @@ impl CarrotServ {
         &mut self,
         input: TickInput,
         junction: Option<Junction>,
+    ) -> Decision {
+        let observed = junction
+            .map(|junction| Matched {
+                junction,
+                turn_block: None,
+            })
+            .ok_or(Block::NoTurn(0));
+        self.tick_with_stock_observation(input, observed)
+    }
+
+    pub(crate) fn tick_with_stock_observation(
+        &mut self,
+        input: TickInput,
+        junction: Observation,
     ) -> Decision {
         let car = input.car.as_ref().filter(|_| input.selfdrive_alive);
         let (v_ego, delta) = if let Some(car) = car {
@@ -314,20 +332,40 @@ impl CarrotServ {
         } else {
             f64::INFINITY
         };
-        let junction = junction.filter(|_| {
-            !self.external_route_active()
-                && !input.nav_instruction.as_ref().is_some_and(|instruction| {
-                    instruction.distance_remaining != 0.
-                        || instruction.maneuver_distance != 0.
-                        || instruction.time_remaining != 0.
-                        || !matches!(instruction.kind.as_str(), "" | "invalid")
-                        || !instruction.modifier.is_empty()
-                        || !instruction.primary_text.is_empty()
-                })
-        });
+        let junction = if self.external_route_active()
+            || input.nav_instruction.as_ref().is_some_and(|instruction| {
+                instruction.distance_remaining != 0.
+                    || instruction.maneuver_distance != 0.
+                    || instruction.time_remaining != 0.
+                    || !matches!(instruction.kind.as_str(), "" | "invalid")
+                    || !instruction.modifier.is_empty()
+                    || !instruction.primary_text.is_empty()
+            }) {
+            Err(Block::External)
+        } else {
+            junction
+        };
+        let junction = self.stock_turn.observe(
+            &self.settings,
+            car,
+            junction,
+            input.now,
+            input.distance_traveled,
+        );
+        // Project a stock turn only on this decision. It must never become
+        // external guidance, start lane preparation, or feed auto_turn's
+        // independent speed/curve-floor path in turn-only mode.
+        let stock_atc_turn = stock_turn::turn(self.settings.stock_atc_mode, junction);
+        if let Some((side, _)) = stock_atc_turn {
+            atc.kind = if side == 1 { "turn left" } else { "turn right" }.into();
+        }
         let stock_cap = self
             .stock_turn
-            .update(&self.settings, car.zip(junction), input.now)
+            .update(
+                &self.settings,
+                car.zip(junction.ok().map(|m| m.junction)),
+                input.now,
+            )
             .unwrap_or((f64::INFINITY, "none"));
         let mut candidates = [
             (atc.desired, "atc"),
@@ -455,6 +493,17 @@ impl CarrotServ {
         };
         Decision {
             desired_speed,
+            stock_atc_status: stock_turn::status(
+                &self.settings,
+                junction,
+                car,
+                stock_cap.1 == "stock_turn",
+                &source,
+            ),
+            stock_atc_turn,
+            stock_atc_pass: self.stock_turn.passed_after_turn,
+            stock_atc_idle: self.stock_turn.pass_epoch.is_some()
+                && !self.stock_turn.passed_after_turn,
             source,
             atc_type: atc.kind,
             route_speed,
@@ -483,7 +532,7 @@ const CORNER_STRAIGHT_DEG: f64 = 15.;
 
 /// The ego speed in the speed targets' units (cluster km/h), as actor_tick
 /// gives the vision curve speed.
-fn cluster_kph(car: &super::types::CarState) -> f64 {
+pub(super) fn cluster_kph(car: &super::types::CarState) -> f64 {
     let ratio = if car.v_clu_ratio > 0.5 && car.v_clu_ratio <= 1.2 {
         car.v_clu_ratio
     } else {

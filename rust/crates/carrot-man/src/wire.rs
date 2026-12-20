@@ -70,10 +70,19 @@ pub fn carrot(
         i32::try_from(state.speed.left_speed_seconds)
             .map_err(|_| Error::Contract("speed countdown Int32"))?,
     );
-    carrot.set_x_turn_info(
-        i32::try_from(state.nav.turn_info).map_err(|_| Error::Contract("turn Int32"))?,
-    );
-    carrot.set_x_dist_to_turn(integer(state.nav.x_turn_distance)?);
+    carrot.set_stock_atc_status(decision.stock_atc_status);
+    carrot.set_stock_atc_turn(decision.stock_atc_turn.is_some());
+    carrot.set_stock_atc_pass(decision.stock_atc_pass);
+    carrot.set_stock_atc_idle(decision.stock_atc_idle);
+    if let Some((side, distance)) = decision.stock_atc_turn {
+        carrot.set_x_turn_info(i32::from(side));
+        carrot.set_x_dist_to_turn(integer(distance)?);
+    } else {
+        carrot.set_x_turn_info(
+            i32::try_from(state.nav.turn_info).map_err(|_| Error::Contract("turn Int32"))?,
+        );
+        carrot.set_x_dist_to_turn(integer(state.nav.x_turn_distance)?);
+    }
     carrot.set_x_turn_count_down(
         i32::try_from(state.speed.left_turn_seconds)
             .map_err(|_| Error::Contract("turn countdown Int32"))?,

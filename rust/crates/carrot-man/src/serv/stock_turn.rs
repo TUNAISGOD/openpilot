@@ -1,9 +1,47 @@
 use super::{settings::Settings, speed::current_speed, CarState};
-use openpilot_navd::stock_turn::Turn;
+use openpilot_navd::stock_turn::{Turn, DISTANCE_TOLERANCE, MAX_DISTANCE, MIN_DISTANCE};
 
 const COMFORT_DECEL: f64 = 1.0;
 const MIN_MARGIN: f64 = 8.;
 const MAX_TICK_GAP: f64 = 0.25;
+// Below desire's pocket-lane window. Stock guidance supplies no lane choice.
+const TURN_DISTANCE: f64 = 30.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Block {
+    RouteOff,
+    External,
+    Inactive,
+    Invalid,
+    Driver,
+    Stale,
+    NoRoute,
+    NoTurn(u64),
+    NonCity,
+    NoMatch,
+    Passed,
+}
+
+impl Block {
+    fn code(self, speed: bool) -> &'static str {
+        match self {
+            Self::Driver if speed => "driver_speed",
+            Self::Invalid if speed => "invalid_speed",
+            Self::Inactive if speed => "inactive_speed",
+            Self::Driver => "driver",
+            Self::Invalid => "invalid",
+            Self::Inactive => "inactive",
+            Self::RouteOff => "route_off",
+            Self::External => "external",
+            Self::Stale => "stale",
+            Self::NoRoute => "no_route",
+            Self::NoTurn(_) => "no_turn",
+            Self::NonCity => "non_city",
+            Self::NoMatch => "no_match",
+            Self::Passed => "passed",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Junction {
@@ -11,12 +49,197 @@ pub struct Junction {
     pub distance: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Matched {
+    pub junction: Junction,
+    pub turn_block: Option<Block>,
+}
+
+pub(crate) type Observation = Result<Matched, Block>;
+
+#[derive(Clone, Copy, Debug)]
+struct Approach {
+    junction: Junction,
+    now: f64,
+    odometer: f64,
+    requested: bool,
+}
+
+impl Approach {
+    fn remaining(self, now: f64, odometer: f64, speed: f64) -> Result<f64, Block> {
+        let elapsed = now - self.now;
+        if !(0. ..=MAX_TICK_GAP).contains(&elapsed) {
+            return Err(Block::Stale);
+        }
+        let moved = odometer - self.odometer;
+        // Allow 2 m of sampling skew between carState and selfdriveState.
+        // An odometer reset or discontinuity cannot prove passage.
+        if !(0. ..=speed * elapsed + 2.).contains(&moved) {
+            return Err(Block::Invalid);
+        }
+        Ok(self.junction.distance - moved)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     last: Option<(Turn, f64, f64)>,
+    approach: Option<Approach>,
+    retired: Option<(Turn, Block)>,
+    steering_cancelled: Option<Turn>,
+    settings: Option<(u8, f64, f64)>,
+    pub(super) passed_after_turn: bool,
+    pub(super) pass_epoch: Option<u64>,
 }
 
 impl Profile {
+    fn pass(&mut self, old: Approach, steering_allowed: bool) -> Observation {
+        self.retired = Some((old.junction.turn, Block::Passed));
+        self.passed_after_turn = old.requested && steering_allowed;
+        self.pass_epoch = self.passed_after_turn.then_some(old.junction.turn.epoch);
+        Err(Block::Passed)
+    }
+
+    /// An odometer advances a live OEM/Mapbox pair through map jitter. It
+    /// cannot supply a missing match or start a turn. Only a previously
+    /// requested turn on the same route can signal a normal crossing.
+    pub(super) fn observe(
+        &mut self,
+        settings: &Settings,
+        car: Option<&CarState>,
+        observed: Observation,
+        now: f64,
+        odometer: f64,
+    ) -> Observation {
+        use Block::*;
+        self.passed_after_turn = false;
+        let mut pass_epoch = self.pass_epoch.take();
+        let mut previous = self.approach.take();
+        let mode = settings.stock_atc_mode;
+        let steering = matches!(mode, 1 | 2);
+        let config = (mode != 0).then_some((
+            mode,
+            settings.stock_atc_turn_speed,
+            settings.stock_atc_turn_end,
+        ));
+        if self.settings != config {
+            self.settings = config;
+            pass_epoch = None;
+            previous = None;
+            if self.last.is_some_and(|(t, _, _)| t.city) {
+                self.last = None;
+            }
+        }
+        if mode == 0 || observed.is_ok_and(|m| !m.junction.turn.city) {
+            return observed;
+        }
+        if !settings.vehicle_route_drive {
+            return Err(RouteOff);
+        }
+        if let Err(reason) = observed {
+            if !matches!(reason, NoTurn(_)) {
+                if let Some(old) = previous.filter(|_| reason == Driver) {
+                    self.retired = Some((old.junction.turn, Driver));
+                }
+                return Err(reason);
+            }
+        }
+        let car = car.ok_or(Inactive)?;
+        if !matches!(mode, 1..=3)
+            || !car.can_valid
+            || car.can_timeout
+            || !car.v_ego.is_finite()
+            || car.v_ego < 0.
+            || !car.v_cruise.is_finite()
+            || !now.is_finite()
+            || !odometer.is_finite()
+            || odometer < 0.
+        {
+            return Err(Invalid);
+        }
+        if car.gas_pressed || car.brake_pressed {
+            if let Some(turn) = observed
+                .ok()
+                .map(|m| m.junction.turn)
+                .or_else(|| previous.map(|p| p.junction.turn))
+            {
+                self.retired = Some((turn, Driver));
+            }
+            return Err(Driver);
+        }
+        if let Err(NoTurn(epoch)) = observed {
+            if steering && car.steering_pressed {
+                return Err(Driver);
+            }
+            if pass_epoch.is_some_and(|e| e != epoch)
+                || previous.is_some_and(|p| p.junction.turn.epoch != epoch)
+            {
+                return Err(NoRoute);
+            }
+            if let Some(old) = previous {
+                if old.remaining(now, odometer, car.v_ego)? < MIN_DISTANCE {
+                    return self.pass(old, steering);
+                }
+            }
+            self.pass_epoch = pass_epoch;
+            return Err(NoTurn(epoch));
+        }
+        let mut matched = observed?;
+        let junction = &mut matched.junction;
+        let turn = junction.turn;
+        if turn.epoch == 0
+            || turn.stamp <= turn.epoch
+            || !matches!(turn.side, 1 | 2)
+            || !(MIN_DISTANCE..=MAX_DISTANCE + DISTANCE_TOLERANCE).contains(&junction.distance)
+        {
+            return Err(Invalid);
+        }
+        if let Some((_, reason)) = self.retired.filter(|(retired, _)| *retired == turn) {
+            // A map correction may put the crossing a few metres before the
+            // OEM point. The same already-passed candidate is not a new turn.
+            if reason == Passed
+                && pass_epoch == Some(turn.epoch)
+                && matched.turn_block.is_none()
+                && !car.steering_pressed
+            {
+                self.pass_epoch = pass_epoch;
+            }
+            return Err(reason);
+        }
+        let same = previous.filter(|p| p.junction.turn == turn);
+        // Steering intervention cancels this turn, never its independent
+        // longitudinal profile. A set speed can also change automatically.
+        // A temporary map dropout may discard the approach, but it must
+        // not re-arm an instruction that the driver has already cancelled.
+        if steering && (car.steering_pressed || matched.turn_block == Some(Driver)) {
+            self.steering_cancelled = Some(turn);
+        }
+        if steering && self.steering_cancelled == Some(turn) {
+            matched.turn_block = Some(Driver);
+        }
+        if let Some(old) = same {
+            let remaining = old.remaining(now, odometer, car.v_ego)?;
+            if (junction.distance - remaining).abs() > DISTANCE_TOLERANCE {
+                return Err(NoMatch);
+            }
+            if remaining < MIN_DISTANCE {
+                return self.pass(old, steering && matched.turn_block.is_none());
+            }
+            if old.junction.distance < TURN_DISTANCE {
+                junction.distance = junction.distance.min(remaining);
+            }
+        }
+        self.approach = Some(Approach {
+            junction: *junction,
+            now,
+            odometer,
+            requested: steering
+                && matched.turn_block.is_none()
+                && junction.distance < TURN_DISTANCE,
+        });
+        Ok(matched)
+    }
+
     pub fn update(
         &mut self,
         settings: &Settings,
@@ -33,14 +256,19 @@ impl Profile {
         })?;
         let city = junction.turn.city;
         let (target, end_seconds, source) = if city {
-            if !matches!(settings.auto_turn_control, 2 | 3) {
-                return None;
+            match settings.stock_atc_mode {
+                0 if matches!(settings.auto_turn_control, 2 | 3) => (
+                    settings.auto_turn_speed,
+                    settings.auto_turn_end,
+                    "stock_turn",
+                ),
+                2 | 3 => (
+                    settings.stock_atc_turn_speed,
+                    settings.stock_atc_turn_end,
+                    "stock_turn",
+                ),
+                _ => return None,
             }
-            (
-                settings.auto_turn_speed,
-                settings.auto_turn_end,
-                "stock_turn",
-            )
         } else {
             if !settings.vehicle_curve_control
                 || !settings.vehicle_ramp_curve_control
@@ -106,9 +334,59 @@ impl Profile {
     }
 }
 
+pub(super) fn turn(mode: u8, observed: Observation) -> Option<(u8, f64)> {
+    let matched = observed.ok()?;
+    let junction = matched.junction;
+    (matches!(mode, 1 | 2)
+        && matched.turn_block.is_none()
+        && junction.turn.city
+        && junction.distance < TURN_DISTANCE)
+        .then_some((junction.turn.side, junction.distance))
+}
+
+pub(super) fn status(
+    settings: &Settings,
+    observed: Observation,
+    car: Option<&CarState>,
+    speed_requested: bool,
+    source: &str,
+) -> &'static str {
+    if settings.stock_atc_mode == 0 {
+        return "off";
+    }
+    match observed {
+        Err(reason) => reason.code(false),
+        Ok(m) if !m.junction.turn.city => "non_city",
+        Ok(Matched {
+            turn_block: Some(reason),
+            ..
+        }) => reason.code(source == "stock_turn"),
+        Ok(_) if turn(settings.stock_atc_mode, observed).is_some() => {
+            if source == "stock_turn" {
+                "turn_speed"
+            } else {
+                "turn"
+            }
+        }
+        Ok(_) if source == "stock_turn" => "speed",
+        Ok(_) if speed_requested => "other_limit",
+        Ok(_)
+            if matches!(settings.stock_atc_mode, 2 | 3)
+                && car.is_some_and(|c| {
+                    super::tick::cluster_kph(c).min(c.v_cruise) <= settings.stock_atc_turn_speed
+                }) =>
+        {
+            "below_target"
+        }
+        Ok(_) => "approach",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serv::{CarrotServ, InstructionInput, TickInput};
+    use openpilot_cereal::log_capnp::event;
 
     fn settings() -> Settings {
         serde_json::from_value(serde_json::json!({
@@ -142,6 +420,371 @@ mod tests {
                 distance: 220.,
             },
         )
+    }
+
+    fn city(mode: u8) -> (CarrotServ, TickInput, Junction) {
+        let (mut car, mut junction) = approaching();
+        car.v_cruise = 80.;
+        junction.distance = 26.7;
+        let mut settings = settings();
+        settings.stock_atc_mode = mode;
+        let input = TickInput {
+            now: 10.,
+            car: Some(car),
+            selfdrive_alive: true,
+            distance_traveled: 100.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+        };
+        (CarrotServ::new(settings), input, junction)
+    }
+
+    #[test]
+    fn stock_modes_publish_only_the_requested_turn_and_speed() {
+        for (mode, global, turn, speed, status) in [
+            (0, 2, false, true, "off"),
+            (0, 0, false, false, "off"),
+            (1, 2, true, false, "turn"),
+            (2, 0, true, true, "turn_speed"),
+            (3, 2, false, true, "speed"),
+        ] {
+            for side in [1, 2] {
+                let (mut serv, input, mut j) = city(mode);
+                serv.settings.auto_turn_control = global;
+                j.turn.side = side;
+                let decision = serv.tick_with_stock_junction(input, Some(j));
+                let bytes = crate::wire::carrot(&serv, &decision, "", 1, "").unwrap();
+                let msg = capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
+                let event::CarrotMan(Ok(man)) =
+                    msg.get_root::<event::Reader>().unwrap().which().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(man.get_stock_atc_turn(), turn);
+                assert_eq!(
+                    man.get_stock_atc_status().unwrap().to_str().unwrap(),
+                    status
+                );
+                assert_eq!(
+                    man.get_x_turn_info(),
+                    if turn { i32::from(side) } else { -1 }
+                );
+                assert_eq!(man.get_x_dist_to_turn(), if turn { 26 } else { 0 });
+                let kind = match (turn, side) {
+                    (true, 1) => "turn left",
+                    (true, 2) => "turn right",
+                    _ => "none",
+                };
+                assert_eq!(man.get_atc_type().unwrap().to_str().unwrap(), kind);
+                assert_eq!(man.get_stock_junction_target_speed() > 0., speed);
+                assert_eq!(decision.source == "stock_turn", speed);
+                assert!(!man.get_external_route_active());
+                assert_eq!(serv.nav.turn_info, -1);
+                assert_eq!(serv.turn_floor_until, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_measured_near_turn_arms_and_a_passed_turn_cannot_rearm() {
+        let (mut serv, mut input, mut j) = city(1);
+        for distance in [55., 30.] {
+            j.distance = distance;
+            let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+            assert_eq!(d.stock_atc_status, "approach");
+            assert_eq!(d.atc_type, "none");
+        }
+        j.distance = 29.;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.stock_atc_turn, Some((2, 29.)));
+        // A fresh match on the same branch jitters back across the threshold.
+        j.distance = 32.;
+        input.now += 0.05;
+        input.distance_traveled += 1.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_turn,
+            Some((2, 28.))
+        );
+        j.distance = 1.5;
+        input.now += 0.05;
+        serv.tick_with_stock_junction(input.clone(), Some(j));
+        input.distance_traveled += 1.;
+        input.now += 0.05;
+        let d = serv.tick_with_stock_observation(input.clone(), Err(Block::NoTurn(j.turn.epoch)));
+        assert_eq!(d.stock_atc_status, "passed");
+        assert!(d.stock_atc_pass && !d.stock_atc_idle && d.stock_atc_turn.is_none());
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.stock_atc_status, "passed");
+        assert!(!d.stock_atc_pass && d.stock_atc_idle && d.stock_atc_turn.is_none());
+        let mut cancelled = serv.clone();
+        let d = cancelled.tick_with_stock_observation(
+            input.clone(),
+            Ok(Matched {
+                junction: j,
+                turn_block: Some(Block::Driver),
+            }),
+        );
+        assert!(!d.stock_atc_idle && !d.stock_atc_pass);
+        let d = cancelled.tick_with_stock_junction(input.clone(), Some(j));
+        assert!(!d.stock_atc_idle && !d.stock_atc_pass);
+        j.turn.stamp += 1;
+        j.distance = 20.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input, Some(j)).stock_atc_turn,
+            Some((2, 20.))
+        );
+    }
+
+    #[test]
+    fn map_point_before_oem_point_keeps_only_the_measured_crossing() {
+        let (mut serv, mut input, mut j) = city(2);
+        j.distance = 1.5;
+        serv.tick_with_stock_junction(input.clone(), Some(j));
+        input.distance_traveled += 1.;
+        input.now += 0.05;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert!(d.stock_atc_pass && !d.stock_atc_idle);
+        for observation in [Some(j), Some(j), None] {
+            input.now += 0.05;
+            let d = serv.tick_with_stock_observation(
+                input.clone(),
+                observation
+                    .map(|junction| Matched {
+                        junction,
+                        turn_block: None,
+                    })
+                    .ok_or(Block::NoTurn(j.turn.epoch)),
+            );
+            assert!(!d.stock_atc_pass && d.stock_atc_idle && d.stock_atc_turn.is_none());
+            assert_ne!(d.source, "stock_turn");
+        }
+        let d = serv.tick_with_stock_observation(input.clone(), Err(Block::NoMatch));
+        assert!(!d.stock_atc_pass && !d.stock_atc_idle);
+        let d = serv.tick_with_stock_junction(input, Some(j));
+        assert!(!d.stock_atc_pass && !d.stock_atc_idle);
+    }
+
+    #[test]
+    fn stock_turn_and_speed_yield_immediately_to_driver_route_and_invalid_data() {
+        let (mut serv, input, j) = city(2);
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "turn_speed"
+        );
+        for fault in [
+            "gas", "brake", "can", "time", "odometer", "map", "external", "off",
+        ] {
+            let mut s = serv.clone();
+            let mut next = input.clone();
+            let car = next.car.as_mut().unwrap();
+            match fault {
+                "gas" => car.gas_pressed = true,
+                "brake" => car.brake_pressed = true,
+                "can" => car.can_timeout = true,
+                "time" => next.now += 0.3,
+                "odometer" => next.distance_traveled -= 1.,
+                "external" => {
+                    next.nav_instruction = Some(InstructionInput {
+                        kind: "turn".into(),
+                        modifier: "left".into(),
+                        primary_text: "Mapbox".into(),
+                        maneuver_distance: 12.,
+                        distance_remaining: 300.,
+                        time_remaining: 30.,
+                        speed_limit: 0.,
+                    })
+                }
+                "off" => s.settings.vehicle_route_drive = false,
+                _ => {}
+            }
+            let d = s.tick_with_stock_junction(next, (fault != "map").then_some(j));
+            assert!(d.stock_atc_turn.is_none(), "{fault}");
+            assert_ne!(d.source, "stock_turn", "{fault}");
+            if fault == "external" {
+                assert_eq!(d.atc_type, "turn left");
+                assert_eq!(d.stock_atc_status, "external");
+            } else {
+                assert_eq!(d.atc_type, "none", "{fault}");
+            }
+            if matches!(fault, "gas" | "brake") {
+                assert_eq!(d.stock_atc_status, "driver");
+                let retry = s.tick_with_stock_junction(input.clone(), Some(j));
+                assert_eq!(retry.stock_atc_status, "driver");
+            }
+        }
+    }
+
+    #[test]
+    fn steering_inhibition_and_automatic_set_speed_changes_preserve_the_cap() {
+        for mode in [1, 2, 3] {
+            let (mut serv, mut input, j) = city(mode);
+            let first = serv.tick_with_stock_junction(input.clone(), Some(j));
+            input.now += 0.05;
+            input.car.as_mut().unwrap().v_cruise += 1.;
+            let next = serv.tick_with_stock_junction(input.clone(), Some(j));
+            assert_eq!(next.stock_atc_status, first.stock_atc_status);
+            input.now += 0.05;
+            for (reason, status) in [
+                (Block::Driver, "driver_speed"),
+                (Block::Invalid, "invalid_speed"),
+                (Block::Inactive, "inactive_speed"),
+            ] {
+                let mut s = serv.clone();
+                input.car.as_mut().unwrap().steering_pressed = reason == Block::Driver;
+                let d = s.tick_with_stock_observation(
+                    input.clone(),
+                    Ok(Matched {
+                        junction: j,
+                        turn_block: (mode != 3 && reason != Block::Driver).then_some(reason),
+                    }),
+                );
+                assert!(d.stock_atc_turn.is_none() && !d.stock_atc_pass && !d.stock_atc_idle);
+                assert_eq!(
+                    d.stock_atc_status,
+                    match mode {
+                        1 => reason.code(false),
+                        2 => status,
+                        _ => "speed",
+                    }
+                );
+                assert_eq!(d.source == "stock_turn", mode != 1);
+                if mode != 1 {
+                    assert!(d.desired_speed < next.desired_speed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_turn_stays_cancelled_across_a_map_gap_but_does_not_block_the_next_one() {
+        let (mut serv, mut input, mut j) = city(2);
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert!(d.stock_atc_turn.is_some());
+        input.now += 0.05;
+        input.car.as_mut().unwrap().steering_pressed = true;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.stock_atc_status, "driver_speed");
+        input.now += 0.05;
+        input.car.as_mut().unwrap().steering_pressed = false;
+        let d = serv.tick_with_stock_observation(input.clone(), Err(Block::NoMatch));
+        assert!(!d.stock_atc_pass && d.stock_atc_turn.is_none());
+        input.now += 0.05;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.stock_atc_status, "driver_speed");
+        assert!(d.stock_atc_turn.is_none());
+        j.turn.stamp += 1;
+        input.now += 0.05;
+        assert!(serv
+            .tick_with_stock_junction(input, Some(j))
+            .stock_atc_turn
+            .is_some());
+    }
+
+    #[test]
+    fn only_confirmed_passage_of_an_active_turn_opens_the_downstream_hold() {
+        for mode in [0, 1, 2, 3] {
+            let (mut serv, mut input, mut j) = city(mode);
+            j.distance = 1.5;
+            serv.tick_with_stock_junction(input.clone(), Some(j));
+            input.distance_traveled += 0.8;
+            input.now += 0.05;
+            for reason in [
+                Block::NoMatch,
+                Block::Driver,
+                Block::Inactive,
+                Block::Stale,
+                Block::Invalid,
+                Block::External,
+                Block::NoRoute,
+                Block::NoTurn(99),
+            ] {
+                let d = serv
+                    .clone()
+                    .tick_with_stock_observation(input.clone(), Err(reason));
+                assert!(!d.stock_atc_pass && !d.stock_atc_idle, "{reason:?}");
+            }
+            for crossing in [true, false] {
+                let d = serv
+                    .tick_with_stock_observation(input.clone(), Err(Block::NoTurn(j.turn.epoch)));
+                let bytes = crate::wire::carrot(&serv, &d, "", 1, "").unwrap();
+                let msg = capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
+                let event::CarrotMan(Ok(man)) =
+                    msg.get_root::<event::Reader>().unwrap().which().unwrap()
+                else {
+                    panic!()
+                };
+                assert!(!man.get_stock_atc_turn());
+                assert_eq!(man.get_stock_atc_pass(), crossing && matches!(mode, 1 | 2));
+                assert_eq!(man.get_stock_atc_idle(), !crossing && matches!(mode, 1 | 2));
+            }
+        }
+    }
+
+    #[test]
+    fn stock_speed_uses_its_own_seconds_and_yields_to_a_lower_camera_limit() {
+        let (mut serv, mut input, mut j) = city(3);
+        let car = input.car.as_mut().unwrap();
+        car.v_ego = 10.;
+        j.distance = 60.;
+        serv.settings.stock_atc_turn_end = 0.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "approach"
+        );
+        serv.settings.stock_atc_turn_end = 6.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "speed"
+        );
+        serv.settings.camera_control_mode = 1;
+        let car = input.car.as_mut().unwrap();
+        car.speed_limit = 30.;
+        car.speed_limit_distance = 5.;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.source, "hda");
+        assert_eq!(d.stock_atc_status, "other_limit");
+        input.car.as_mut().unwrap().speed_limit_distance = 0.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "speed"
+        );
+        input.car.as_mut().unwrap().speed_limit_distance = 5.;
+        assert_eq!(serv.tick_with_stock_junction(input, Some(j)).source, "hda");
+    }
+
+    #[test]
+    fn a_city_turn_below_target_still_signals_and_a_ramp_never_does() {
+        let (mut serv, mut input, mut j) = city(2);
+        input.car.as_mut().unwrap().v_ego = 5.;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.atc_type, "turn right");
+        assert_eq!(d.stock_atc_status, "turn");
+        assert_ne!(d.source, "stock_turn");
+        serv.settings.stock_atc_mode = 3;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "below_target"
+        );
+        j.turn.city = false;
+        serv.settings.stock_atc_mode = 2;
+        serv.settings.vehicle_curve_control = true;
+        let car = input.car.as_mut().unwrap();
+        car.v_ego = 16.;
+        car.vehicle_navi_curve_is_ramp = true;
+        car.vehicle_navi_curve_target_speed = 40.;
+        let d = serv.tick_with_stock_junction(input, Some(j));
+        assert_eq!(d.stock_atc_status, "non_city");
+        assert_eq!(d.atc_type, "none");
+        assert_eq!(d.source, "stock_ramp");
     }
 
     #[test]

@@ -666,6 +666,7 @@ void encode_carrot_man(std::string &out, const DynamicReader &value) {
   append_text(out, value, "naviSafetyRejection");
   append_text(out, value, "decelProvider");
   append_text(out, value, "decelReason");
+  append_text(out, value, "stockAtcStatus");
 }
 
 void encode_selfdrive_state(std::string &out, const DynamicReader &value) {

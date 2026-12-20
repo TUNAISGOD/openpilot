@@ -722,7 +722,15 @@ pub fn run(
             };
             let now = process::timestamp()?;
             let desire_now = now as f64 * 1e-9;
-            let navigation = if subscribers.state.topic("carrotMan")?.fresh(desire_now, 1.) {
+            let carrot_topic = subscribers.state.topic("carrotMan")?;
+            let navigation = if carrot_topic.fresh(desire_now, 1.)
+                && openpilot_driving_modeld::wire::stock_atc_current(
+                    sources.car,
+                    sources.navigation,
+                    sources.control.get_long_active(),
+                    carrot_topic.log_mono_time,
+                    now,
+                ) {
                 sources.navigation
             } else {
                 idle_navigation

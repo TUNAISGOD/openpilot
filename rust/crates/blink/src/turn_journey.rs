@@ -78,6 +78,8 @@ pub struct Active {
 pub struct TurnJourney {
     cue: Option<f64>,
     mode: Option<i32>,
+    stock_turn: Option<(u64, Side)>,
+    stock_pass: Option<f64>,
     pub active: Option<Active>,
     pub pending: Option<(Side, f64, Option<Target>)>,
     // Wheel-distance epoch, point and original start of a cancelled turn.
@@ -106,6 +108,37 @@ pub struct JourneyInput<'a> {
 }
 
 impl TurnJourney {
+    /// The normal external-route lamp can finish by wheel travel even when
+    /// guidance disappears. A stock lamp requires the live matched turn, or
+    /// a measured crossing still being held by the model on the same route.
+    pub(crate) fn stock_source(
+        &mut self,
+        now: f64,
+        request: Option<(u64, Side)>,
+        finishing: Option<(u64, Side)>,
+        passed: bool,
+    ) {
+        if let Some(turn) = self.stock_turn {
+            if finishing == Some(turn) && request.is_none() {
+                if passed {
+                    self.stock_pass.get_or_insert(now);
+                }
+                if self
+                    .stock_pass
+                    .is_some_and(|at| (0. ..1.).contains(&(now - at)))
+                {
+                    return;
+                }
+            }
+        }
+        if self.stock_turn != request {
+            // Keep the consumed cue and mode so switching owners can neither
+            // replay an old turn nor swallow a fresh external instruction.
+            self.reset("route_or_distance");
+            self.stock_turn = request;
+        }
+    }
+
     pub(crate) fn cancel_current(&mut self) {
         if let Some(active) = self.active.take() {
             self.pending = self.pending.take().filter(|(side, point, _)| {
@@ -317,6 +350,8 @@ impl TurnJourney {
     }
 
     fn reset(&mut self, reason: &'static str) {
+        self.stock_turn = None;
+        self.stock_pass = None;
         self.active = None;
         self.pending = None;
         self.cancelled_anchor = None;
@@ -367,6 +402,36 @@ mod cancellation_tests {
         );
         assert_eq!(j.pending.as_ref().unwrap().0, side);
         j
+    }
+
+    #[test]
+    fn stock_lamp_drops_on_withdrawal_and_only_finishes_a_confirmed_turn() {
+        for side in [Side::Left, Side::Right] {
+            let turn = Some((7, side));
+            let start = || {
+                let mut j = TurnJourney::new();
+                j.update(observation(1., 0., side, 26., 0.));
+                j.stock_source(1.1, turn, None, false);
+                assert_eq!(j.update(observation(1.1, 1., side, 25., 1.1)), Some(side));
+                j
+            };
+            for (finishing, passed) in [(None, false), (turn, false), (Some((8, side)), true)] {
+                let mut j = start();
+                j.stock_source(1.2, None, finishing, passed);
+                assert_eq!(j.update(observation(1.2, 2., side, 24., 1.1)), None);
+                assert_eq!(j.update(observation(1.3, 3., side, 25., 1.3)), Some(side));
+            }
+            let mut initial = start();
+            initial.stock_source(1.2, None, turn, true);
+            assert_eq!(
+                initial.update(observation(1.2, 2., side, 24., 1.1)),
+                Some(side)
+            );
+            initial.stock_source(1.6, None, turn, false);
+            assert!(initial.active.is_some());
+            initial.stock_source(2.3, None, turn, false);
+            assert!(initial.active.is_none());
+        }
     }
 
     #[test]
