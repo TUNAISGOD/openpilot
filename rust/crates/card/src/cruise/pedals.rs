@@ -421,25 +421,22 @@ impl CruiseCarrot {
     pub(super) fn lead_outside_range(&self) -> bool {
         self.s.d_rel == 0. || self.s.d_rel >= 65.
     }
-    pub(super) fn model_speed_target(&self) -> Option<f64> {
-        (self.s.apply_model_speed != 0.).then(|| {
-            let model = self.s.model_v_kph * self.s.apply_model_speed.abs();
-            // carrot capped with `nRoadLimitSpeed * 1.1` unconditionally; with no
-            // road limit (0) a negative ApplyModelSpeed set the cruise speed to 0,
-            // i.e. the minimum. Without a limit only the model speed applies.
-            let apply = if self.s.n_road_limit_speed > 0. {
+    pub(super) fn model_speed_target(&self, inputs: SpeedInputs) -> Option<f64> {
+        let ratio = self.s.apply_model_speed;
+        if ratio == 0. {
+            return None;
+        }
+        let model = self.s.model_v_kph * ratio.abs();
+        if ratio < 0. {
+            // Keep the negative mode's published cap and model-only fallback.
+            return Some(if self.s.n_road_limit_speed > 0. {
                 model.min(self.s.n_road_limit_speed * 1.1)
-            } else if self.s.apply_model_speed < 0. {
+            } else {
                 model
-            } else {
-                0.
-            };
-            if self.s.apply_model_speed < 0. {
-                model.min(apply)
-            } else {
-                apply
-            }
-        })
+            });
+        }
+        // A missing source must also reset pending camera recovery requests.
+        Some(model.min(inputs.speed_up_limit? * 1.1))
     }
     pub(super) fn auto_speed_up(
         &mut self,
@@ -448,7 +445,7 @@ impl CruiseCarrot {
         command: bool,
     ) -> (Number, bool) {
         let camera_active = self.s.camera_speed_hold.active();
-        let model_target = self.model_speed_target();
+        let model_target = self.model_speed_target(inputs);
         let limit = self.s.n_road_limit_speed * self.s.auto_speed_upto_road_speed_limit;
         let lead_ceiling = self.s.v_lead_kph + 5.;
         let lead_outside_range = self.lead_outside_range();
@@ -581,6 +578,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&root).unwrap();
         CruiseCarrot {
             s: CruiseState::new(0, 0, false, false),
+            parallax: Default::default(),
             params: openpilot_params::Params::open(&root, "d").unwrap(),
             pcm_cruise: false,
             brand: "hyundai".into(),
@@ -609,6 +607,7 @@ pub(super) mod tests {
         };
         let inputs = SpeedInputs {
             model: Some(1.),
+            speed_up_limit: Some(120.),
             ..Default::default()
         };
         assert_eq!(

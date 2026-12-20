@@ -1,4 +1,9 @@
-use crate::{config::Config, inputs::Inputs, parameters::Parameters, Error};
+use crate::{
+    config::Config,
+    inputs::{Inputs, Parallax},
+    parameters::Parameters,
+    Error,
+};
 use openpilot_control_policy::{
     math::{clip, minimum},
     pid::{Gains, Pid, Step},
@@ -89,9 +94,8 @@ impl Longitudinal {
         self.pid.reset();
         self.correction = 0.;
     }
-    fn transition(&mut self, config: &Config, active: bool, input: &Inputs) {
+    fn transition(&mut self, config: &Config, active: bool, input: &Inputs, stop: bool) {
         let cs = &input.car;
-        let stop = input.longitudinal.stop;
         let starting = !stop && !cs.cruise_standstill && !cs.brake;
         self.state = if !active {
             State::Off
@@ -130,6 +134,7 @@ impl Longitudinal {
         active: bool,
         input: &Inputs,
         limits: [f64; 2],
+        parallax: Option<Parallax>,
     ) -> Result<[f64; 3], Error> {
         self.reads += 1;
         if self.reads >= 100 {
@@ -138,10 +143,30 @@ impl Longitudinal {
         } else if self.reads == 10 {
             self.refresh_tuning(config, params)?;
         }
+        self.control(config, active, input, limits, parallax)
+    }
+
+    fn control(
+        &mut self,
+        config: &Config,
+        active: bool,
+        input: &Inputs,
+        limits: [f64; 2],
+        parallax: Option<Parallax>,
+    ) -> Result<[f64; 3], Error> {
         self.pid.low = limits[0];
         self.pid.high = limits[1];
-        self.transition(config, active, input);
         let plan = &input.longitudinal;
+        let (acceleration, speed, stop) = targets(input, parallax);
+        let pid_step = |accel, velocity| {
+            let error = if config.brand == "toyota" {
+                accel - input.car.accel
+            } else {
+                velocity - input.car.speed
+            };
+            Step::new(error, input.car.speed, accel)
+        };
+        self.transition(config, active, input, stop);
         let output = match self.state {
             State::Off => {
                 self.reset();
@@ -156,6 +181,12 @@ impl Longitudinal {
                 if output > self.stopping_accel {
                     output = minimum(output, 0.) - config.stop_rate * 0.01;
                 }
+                if stop && !plan.stop {
+                    // A policy-only stop replaces PID. Preserve the plan's
+                    // braking including feedback, then reset the PID as usual.
+                    let planned = self.pid.update(pid_step(plan.acceleration, plan.speed))?;
+                    output = minimum(planned, minimum(output, plan.acceleration));
+                }
                 self.reset();
                 output
             }
@@ -164,16 +195,15 @@ impl Longitudinal {
                 config.start_accel
             }
             State::Pid => {
-                let relief = eligible_relief(config.openpilot_long, input, limits[1]);
+                let relief = if parallax.is_some() {
+                    0.
+                } else {
+                    eligible_relief(config.openpilot_long, input, limits[1])
+                };
                 if relief == 0. {
                     self.correction = 0.;
                 }
-                let error = if config.brand == "toyota" {
-                    plan.acceleration - input.car.accel
-                } else {
-                    plan.speed - input.car.speed
-                };
-                let mut step = Step::new(error, input.car.speed, plan.acceleration);
+                let mut step = pid_step(acceleration, speed);
                 let previous = self.pid.i;
                 let mut output = self.pid.update(step)?;
                 if relief > 0. && output < 0. {
@@ -189,9 +219,32 @@ impl Longitudinal {
                 output
             }
         };
+        // The policy can request a stop with slightly positive acceleration.
+        // PID may still be running while the car is already decelerating.
+        let output = if parallax.is_some() && stop {
+            minimum(output, 0.)
+        } else {
+            output
+        };
         let accel = limit_accel(output, limits, &mut self.last);
-        Ok([accel, plan.acceleration, plan.jerk])
+        Ok([accel, acceleration, plan.jerk])
     }
+}
+
+fn targets(input: &Inputs, parallax: Option<Parallax>) -> (f64, f64, bool) {
+    let plan = &input.longitudinal;
+    let Some(px) = parallax else {
+        return (plan.acceleration, plan.speed, plan.stop);
+    };
+    let stop = plan.stop || px.stop;
+    let accel = plan.acceleration.min(px.acceleration);
+    let accel = if stop { accel.min(0.) } else { accel };
+    let speed = if accel < plan.acceleration {
+        plan.speed.min((input.car.speed + 0.05 * accel).max(0.))
+    } else {
+        plan.speed
+    };
+    (accel, speed, stop)
 }
 
 fn limit_accel(output: f64, limits: [f64; 2], last: &mut f64) -> f64 {
@@ -259,6 +312,83 @@ pub fn relief(speed: f64, target: f64, percent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallax_preserves_stronger_braking_lower_speed_and_stop() {
+        let mut input = Inputs::default();
+        input.car.speed = 15.;
+        input.longitudinal.acceleration = -2.;
+        input.longitudinal.speed = 14.;
+        input.longitudinal.stop = true;
+        let px = Parallax {
+            acceleration: 1.,
+            curvature: 0.001,
+            stop: false,
+            timestamp_eof: 1,
+        };
+        assert_eq!(targets(&input, Some(px)), targets(&input, None));
+        let brake = Parallax {
+            acceleration: -3.,
+            stop: true,
+            ..px
+        };
+        assert_eq!(targets(&input, Some(brake)), (-3., 14., true));
+        input.longitudinal.speed = 16.;
+        input.longitudinal.stop = false;
+        assert_eq!(targets(&input, Some(brake)), (-3., 14.85, true));
+        input.car.speed = 0.01;
+        assert_eq!(targets(&input, Some(brake)), (-3., 0., true));
+        assert_eq!(targets(&input, None), (-2., 16., false));
+    }
+
+    #[test]
+    fn policy_stop_cannot_add_throttle_or_remove_speed_feedback_braking() -> Result<(), Error> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cp = message.init_root::<openpilot_cereal::car_capnp::car_params::Builder>();
+        cp.set_brand("hyundai");
+        cp.set_stopping_decel_rate(1.);
+        let config = Config::decode(&capnp::serialize::write_message_to_words(&message))?;
+        let limits = [-3.5, 2.];
+        let controller = || Longitudinal {
+            state: State::Pid,
+            pid: Pid::new(Gains::constants(1., 0., 1.), limits),
+            last: 0.,
+            correction: 0.,
+            stopping_accel: -0.5,
+            reads: 0,
+        };
+        let mut input = Inputs::default();
+        input.car.speed = 0.2;
+        input.car.accel = -0.7;
+        input.longitudinal.acceleration = 0.35;
+        input.longitudinal.speed = 0.3;
+        // The signed policy sets stop below 0.3 m/s for acceleration < 0.1.
+        let px = Some(Parallax {
+            acceleration: 0.09,
+            curvature: 0.,
+            stop: true,
+            timestamp_eof: 1,
+        });
+        let mut control = controller();
+        control.pid.i = 0.1;
+        let [command, target, _] = control.control(&config, true, &input, limits, px)?;
+        assert_eq!(control.state, State::Pid);
+        assert_eq!((command, target, control.last), (0., 0., 0.));
+        assert!(controller().control(&config, true, &input, limits, None)?[0] > 0.);
+
+        input.car.accel = 0.;
+        input.longitudinal.acceleration = -0.4;
+        input.longitudinal.speed = 0.05;
+        let planned = controller().control(&config, true, &input, limits, None)?[0];
+        assert!(planned < input.longitudinal.acceleration);
+        let mut control = controller();
+        let [command, _, _] = control.control(&config, true, &input, limits, px)?;
+        assert_eq!(control.state, State::Stopping);
+        assert_eq!(command, planned);
+        assert_eq!(control.pid.control, 0.);
+        assert_eq!(control.control(&config, false, &input, limits, px)?[0], 0.);
+        Ok(())
+    }
 
     #[test]
     fn stopping_history_tracks_the_sanitized_command() {

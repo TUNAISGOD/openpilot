@@ -4,6 +4,7 @@ mod buttons;
 mod camera_hold;
 mod integer;
 mod number;
+mod parallax;
 mod pedals;
 mod state;
 pub mod toyota_pcm;
@@ -16,6 +17,7 @@ use num_traits::ToPrimitive;
 use number::Number;
 use openpilot_cereal::{
     car_capnp::{car_params, car_state},
+    custom_capnp::carrot_man,
     log_capnp::event,
 };
 use openpilot_desire::command::CommandReader;
@@ -28,8 +30,23 @@ fn fresh_motion(topic: &Topic, now: f64) -> Option<f64> {
         .then_some(topic.receive_time)
 }
 
+fn model_speed_up_limit(cs: car_state::Reader<'_>, cm: carrot_man::Reader<'_>) -> Option<f64> {
+    let road = f64::from(cm.get_n_road_limit_speed());
+    if road <= 0. {
+        return None;
+    }
+    // Navigation / KISA owns the limit. Events 3–6 alone can retain an old road's limit.
+    if matches!(cm.get_active_carrot(), 1 | 2) || cm.get_external_route_active() {
+        return Some(road);
+    }
+    // Stock CAN can change between carrotMan publications in either direction.
+    let stock = f64::from(cs.get_speed_limit());
+    (cs.get_can_valid() && stock.is_finite() && stock > 0.).then_some(stock.min(road))
+}
+
 pub struct CruiseCarrot {
     s: state::CruiseState,
+    parallax: parallax::Auto,
     params: Params,
     pcm_cruise: bool,
     brand: String,
@@ -57,6 +74,7 @@ impl CruiseCarrot {
         );
         Ok(Self {
             s,
+            parallax: parallax::Auto::default(),
             params,
             pcm_cruise: cp.get_pcm_cruise(),
             brand: cp.get_brand()?.to_str()?.to_owned(),
@@ -159,6 +177,15 @@ impl CruiseCarrot {
         let prior_speed = self.s.v_cruise_kph.value;
         self.add_log("");
         self.update_params(is_metric)?;
+        let configured = self.openpilot_longitudinal
+            && self
+                .params
+                .get_scalar_or_default("CarrotCruiseMode", |b| b == b"3")
+                .unwrap_or(false);
+        if self.parallax.configure(configured, sm, now) {
+            // Do not carry a fixed-deceleration request across a policy switch.
+            self.s.carrot_cruise_active = false;
+        }
         self.s.frame += 1;
         if cs.get_gear_shifter()? != car_state::GearShifter::Drive {
             self.s.auto_cruise_control_cancel_timer = 2000;
@@ -174,7 +201,7 @@ impl CruiseCarrot {
         let control_valid = control.alive && fresh_motion(control, now).is_some();
         self.assistant_speed_valid = control_valid;
         self.long_active = cc.get_long_active();
-        let (camera, mut speed_inputs) = self.update_inputs(sm, now)?;
+        let (camera, mut speed_inputs) = self.update_inputs(cs, sm, now)?;
         self.s.v_cruise_kph_last = self.s.v_cruise_kph;
         self.s.is_metric = is_metric;
         self.s._cancel_timer = (self.s._cancel_timer - 1).max(0);
@@ -326,6 +353,7 @@ impl CruiseCarrot {
         let gap = self.int("LongitudinalPersonality").ok().map(|p| p + 1);
         self.assistant_speed
             .finish(now, self.s.v_cruise_kph.value, gap);
+        self.parallax.update(&self.s, cs, sm, now);
         Ok(())
     }
     fn camera_hold_supported(&self) -> bool {
@@ -343,7 +371,12 @@ impl CruiseCarrot {
         speed.clip(minimum, self.s._cruise_speed_max)
     }
 
-    fn update_inputs(&mut self, sm: &State, now: f64) -> Result<(CameraInput, SpeedInputs), Error> {
+    fn update_inputs(
+        &mut self,
+        cs: car_state::Reader<'_>,
+        sm: &State,
+        now: f64,
+    ) -> Result<(CameraInput, SpeedInputs), Error> {
         let topic = sm.topic("carrotMan")?;
         let age = now - topic.receive_time;
         let event::Which::CarrotMan(cm) = topic.event()?.which()? else {
@@ -360,6 +393,7 @@ impl CruiseCarrot {
             && cm.get_desired_speed() <= 250
         {
             self.s.n_road_limit_speed = f64::from(cm.get_n_road_limit_speed());
+            speeds.speed_up_limit = model_speed_up_limit(cs, cm);
             self.s.desired_speed = f64::from(cm.get_desired_speed());
             if self.camera_hold_supported() {
                 camera = CameraInput::from_message(cm);
@@ -489,6 +523,7 @@ impl CruiseCarrot {
                 .ok_or(Error::Numeric)?,
         );
         cs.set_carrot_cruise(i16::from(self.s.carrot_cruise_active));
+        cs.set_parallax_auto_state(self.parallax.state());
         Ok(())
     }
 }

@@ -67,7 +67,7 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
 def enable_updated(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return not started and params.get_bool("SoftwareMenu")
+  return not started and params.get_bool("SoftwareMenu") and not params.get_bool("DisableUpdates")
 
 def or_(*fns):
   return lambda *args: any(fn(*args) for fn in fns)

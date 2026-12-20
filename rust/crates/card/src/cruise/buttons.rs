@@ -458,6 +458,8 @@ impl CruiseCarrot {
                         );
                     } else if self.s._cruise_ready {
                         self.s._paddle_decel_active = true;
+                    } else if enabled && self.parallax.selected() {
+                        speed = button_speed;
                     } else if !enabled
                         || (self.s.v_ego_kph_set > speed.value + 2.
                             && [2, 3].contains(&self.s._cruise_button_mode))
@@ -514,6 +516,7 @@ impl CruiseCarrot {
                                 "Lateral disabled"
                             });
                         }
+                        2 if self.parallax.selected() => self.parallax.toggle_pause(),
                         2 => self.s.carrot_cruise_active = true,
                         _ => self.s._paddle_decel_active = true,
                     };
@@ -613,6 +616,10 @@ impl CruiseCarrot {
                 false,
                 false,
             );
+        }
+        if self.parallax.selected() {
+            // The Hyundai controller uses this legacy flag for fixed deceleration.
+            self.s.carrot_cruise_active = false;
         }
         let explicit = is_speed_button(button) || voice.is_some() || speed_command;
         let before_camera = before_camera.filter(|_| !explicit);

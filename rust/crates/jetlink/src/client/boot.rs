@@ -9,8 +9,17 @@ impl<T: Transport> Client<T> {
         if hello["carrot_host"] != "jetson" || hello["carrot_boot_update_v1"] != true {
             return Ok(());
         }
-        let release = include_bytes!("../../data/host_release.json");
+        let app = self.app.as_ref().ok_or(Error::Closed)?;
+        let release = crate::parallax::release(&app.cache);
+        let parallax = crate::parallax::profile(&app.cache).current;
+        let switching = parallax != (hello["usb_source_commit"] == crate::parallax::SOURCE);
+        if parallax && !self.transport.gadget() {
+            return Err(Error::Contract("Parallax requires Jetson USB"));
+        }
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
+            if switching && !self.app.as_ref().is_some_and(|app| app.parked()) {
+                return Err(Error::Contract("orin_park_required"));
+            }
             let deadline = Deadline::after(Duration::from_secs(2))?;
             self.send(0x4003, release, deadline)?;
             self.provision_wifi(false)?;

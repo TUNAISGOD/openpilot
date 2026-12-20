@@ -3,6 +3,9 @@ use openpilot_modeld::{parse::RawOutputs, prediction::DrivingPrediction};
 use std::collections::BTreeMap;
 
 pub struct Adapter {
+    parallax: bool,
+    requested_mode: u8,
+    pub(crate) policy: Option<crate::parallax::Action>,
     audit_start: Option<usize>,
     pub(crate) lane_audit: Option<[f32; 7]>,
     previous_desire: [f32; 8],
@@ -14,6 +17,8 @@ pub struct Adapter {
     previous_features: Vec<f32>,
     /// A navigation graph (N16): `navigation` follows the 12 scalars.
     navigation: bool,
+    /// The extra inputs' floats (`behavior_cond`), the last of every frame.
+    extra: Vec<f32>,
 }
 impl Adapter {
     pub fn new() -> Result<Self, Error> {
@@ -28,6 +33,16 @@ impl Adapter {
             .keys()
             .map(|name| Ok((name.clone(), spec.range(name)?)))
             .collect::<Result<_, Error>>()?;
+        let parallax = spec.sha256 == crate::jetson_pick::PARALLAX_SHA;
+        if parallax {
+            if !crate::jetson_pick::supports_v2(spec) {
+                return Err(Error::Contract("Parallax graph mismatch"));
+            }
+            // Those outputs belong to the host. Never present the four
+            // policy values to the base model parser as hidden state.
+            slices.remove("hidden_state");
+            slices.remove("pad");
+        }
         // LS2's extra logits have no verified mapping to local signal/stop or
         // lane control. Preserve the full wire shape and both navigation inputs.
         if spec.sha256 == crate::jetson_pick::LS2_SHA {
@@ -48,6 +63,9 @@ impl Adapter {
             section[1] = section[0] + 2;
         }
         Ok(Self {
+            parallax,
+            requested_mode: 0,
+            policy: None,
             audit_start,
             lane_audit: None,
             hidden: if spec.stateful() {
@@ -62,13 +80,16 @@ impl Adapter {
             },
             previous_desire: [0.0; 8],
             navigation: spec.navigation(),
+            extra: spec.extra_floats()?,
             reset_next: true,
             plan: slices["plan"],
             slices,
-            output_count: spec.output_count()?,
+            output_count: spec.reply_count()?,
         })
     }
     pub fn reset(&mut self) {
+        self.policy = None;
+        self.requested_mode = 0;
         self.lane_audit = None;
         self.previous_desire.fill(0.0);
         self.previous_features.fill(0.0);
@@ -120,13 +141,20 @@ impl Adapter {
         navigation: &[f32; crate::model_spec::NAVIGATION_FLOATS],
         packed_count: usize,
     ) -> Result<Vec<f32>, Error> {
-        let extra = if self.navigation {
+        let extended = if self.navigation {
             crate::model_spec::NAVIGATION_FLOATS
         } else {
             self.previous_features.len()
         };
+        let scalars = 12
+            + self.extra.len()
+            + if self.parallax {
+                crate::parallax::MOTION
+            } else {
+                0
+            };
         // Only a graph without navigation can send the scalars alone.
-        if packed_count != 12 + extra && (self.navigation || packed_count != 12) {
+        if packed_count != scalars + extended && (self.navigation || packed_count != scalars) {
             return Err(Error::Contract("session recurrent packed size"));
         }
         if self.navigation && !navigation.iter().all(|v| v.is_finite()) {
@@ -137,14 +165,30 @@ impl Adapter {
             .ok_or(Error::Contract("prepared controls missing"))?;
         let mut packed = Vec::with_capacity(packed_count);
         packed.extend_from_slice(&controls);
-        if packed_count > 12 {
+        if packed_count > scalars {
             if self.navigation {
                 packed.extend_from_slice(navigation);
             } else {
                 packed.extend_from_slice(&self.previous_features);
             }
         }
+        packed.extend_from_slice(&self.extra);
+        if self.parallax {
+            self.requested_mode = 0;
+            // An all-zero motion area explicitly resets the peer history.
+            packed.resize(packed_count, 0.);
+        }
         Ok(packed)
+    }
+    pub(crate) fn set_sample(
+        &mut self,
+        frame: u32,
+        packed: &mut [f32],
+        sample: Option<crate::parallax::Sample>,
+    ) {
+        self.requested_mode = sample
+            .and_then(|s| s.pack(frame, &mut packed[12..]))
+            .unwrap_or(0);
     }
     pub fn parse(
         &mut self,
@@ -152,6 +196,8 @@ impl Adapter {
         deadline: Deadline,
     ) -> Result<DrivingPrediction, Error> {
         self.lane_audit = None;
+        self.policy = None;
+        let mode = std::mem::take(&mut self.requested_mode);
         deadline.remaining()?;
         if output.len() != self.output_count || !output.iter().all(|v| v.is_finite()) {
             return Err(Error::Contract("selected model output shape/finite"));
@@ -165,12 +211,20 @@ impl Adapter {
             plan[1] = plan[0] + 990;
         }
         *self.slices.get_mut("plan").expect("validated plan") = plan;
-        let parsed = DrivingPrediction::parse(&RawOutputs::new(output, &self.slices)?)?;
+        let base = if self.parallax {
+            &output[..crate::parallax::PREFIX]
+        } else {
+            output
+        };
+        let parsed = DrivingPrediction::parse(&RawOutputs::new(base, &self.slices)?)?;
         if let Some([start, stop]) = self.hidden {
             self.previous_features.copy_from_slice(&output[start..stop]);
         }
         self.reset_next = false;
         deadline.remaining()?;
+        if self.parallax {
+            self.policy = crate::parallax::Action::decode(mode, output);
+        }
         // Keep these logits out of DrivingPrediction, even for accepted frames.
         self.lane_audit = self
             .audit_start
@@ -294,5 +348,38 @@ mod n16_tests {
         let output = vec![0.01f32; spec.output_count().unwrap()];
         let deadline = crate::Deadline(crate::now_ns() + 1_000_000_000);
         adapter.parse(&output, deadline).expect("N16 output parses");
+    }
+
+    #[test]
+    fn an_extra_input_ends_every_frame_after_navigation() {
+        let mut spec = crate::model_spec::ModelSpec::parse(include_bytes!(
+            "../data/behavior_conditioning.json"
+        ))
+        .unwrap();
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let navigation = [2.5f32; crate::model_spec::NAVIGATION_FLOATS];
+        let pack = |spec: &crate::model_spec::ModelSpec, count| {
+            Adapter::for_spec(spec).unwrap().prepare_session(
+                &warped,
+                [0.; 8],
+                [1., 0.],
+                [0.2, 0.3],
+                &navigation,
+                count,
+            )
+        };
+        let packed = pack(&spec, 13).unwrap();
+        assert_eq!(
+            packed,
+            [0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.2, 0.3, 1.]
+        );
+        assert!(pack(&spec, 12).is_err());
+        spec.input_shapes
+            .insert("nav_map".into(), vec![1, 1, 256, 256]);
+        spec.input_shapes.insert("navigation".into(), vec![1, 47]);
+        let packed = pack(&spec, 60).unwrap();
+        assert_eq!(&packed[12..59], &navigation);
+        assert_eq!(packed[59], 1.);
+        assert!(pack(&spec, 59).is_err());
     }
 }

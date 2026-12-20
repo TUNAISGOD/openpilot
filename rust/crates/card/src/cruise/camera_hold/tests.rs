@@ -66,6 +66,7 @@ struct Drive {
     _root: TempDir,
     cruise: CruiseCarrot,
     state: State,
+    stock_limit: f32,
     now: f64,
 }
 
@@ -101,6 +102,7 @@ impl Drive {
                 Default::default(),
             )
             .unwrap(),
+            stock_limit: 120.,
             now: 1.,
         }
     }
@@ -164,6 +166,7 @@ impl Drive {
         let mut message = message::Builder::new_default();
         let mut cs = message.init_root::<car_state::Builder<'_>>();
         cs.set_can_valid(!driver.bad_can);
+        cs.set_speed_limit(self.stock_limit);
         cs.set_v_ego_cluster(ego / 3.6);
         cs.set_v_ego(ego / 3.6);
         cs.set_gear_shifter(car_state::GearShifter::Drive);
@@ -223,6 +226,100 @@ fn button(button: Button, pressed: bool) -> Driver {
         button: Some((button, pressed)),
         ..Default::default()
     }
+}
+
+#[test]
+fn model_speed_up_uses_the_lower_limit_between_carrot_man_publications() {
+    for (published, stock) in [(60, 30.), (30, 60.)] {
+        let mut drive = Drive::tucson();
+        let driver = Driver::default();
+        assert_eq!(
+            drive.nav(20., driver, |mut nav| nav.set_n_road_limit_speed(published)),
+            20.
+        );
+        drive.stock_limit = stock;
+        assert_eq!(drive.step(20., driver, None), 33.);
+        drive.stock_limit = 60.;
+        assert_eq!(
+            drive.nav(20., driver, |mut nav| nav.set_n_road_limit_speed(60)),
+            66.
+        );
+        // The positive mode only limits increases. It never lowers a previous selection.
+        drive.stock_limit = 30.;
+        assert_eq!(drive.step(20., driver, None), 66.);
+    }
+}
+
+#[test]
+fn model_speed_up_requires_a_live_source_on_all_vehicles() {
+    for (active, external, expected) in [
+        (0, false, 20.),
+        (1, false, 66.),
+        (2, false, 66.),
+        (3, false, 20.),
+        (4, false, 20.),
+        (5, false, 20.),
+        (6, false, 20.),
+        (5, true, 66.),
+    ] {
+        let mut drive = Drive::new("KIA_EV4", true);
+        drive.stock_limit = 0.;
+        let driver = Driver::default();
+        drive.nav(20., driver, |mut nav| {
+            nav.set_n_road_limit_speed(60);
+            nav.set_active_carrot(active);
+            nav.set_external_route_active(external);
+        });
+        assert_eq!(drive.step(20., driver, None), expected);
+    }
+}
+
+#[test]
+fn model_speed_up_rejects_invalid_stock_and_stale_navigation() {
+    let mut drive = Drive::new("KIA_EV4", true);
+    let driver = Driver::default();
+    drive.nav(20., driver, |_| {});
+    assert_eq!(
+        drive.step(
+            20.,
+            Driver {
+                bad_can: true,
+                ..driver
+            },
+            None
+        ),
+        20.
+    );
+    for stock in [-1., f32::INFINITY, f32::NAN] {
+        drive.stock_limit = stock;
+        assert_eq!(drive.step(20., driver, None), 20.);
+    }
+    drive.stock_limit = 60.;
+    drive.now += 1.01;
+    assert_eq!(drive.step(20., driver, None), 20.);
+    assert_eq!(
+        drive.nav(20., driver, |mut nav| nav.set_n_road_limit_speed(0)),
+        20.
+    );
+    assert_eq!(drive.nav(20., driver, |_| {}), 66.);
+}
+
+#[test]
+fn model_speed_up_cannot_rearm_across_a_missing_stock_limit_after_a_camera() {
+    let mut drive = Drive::tucson();
+    drive.hold(60., 60);
+    drive.expect_clear(
+        35,
+        Driver {
+            model: Some(50.),
+            ..Default::default()
+        },
+        60.,
+    );
+    drive.stock_limit = 0.;
+    drive.expect_clear(1, Driver::default(), 60.);
+    drive.stock_limit = 120.;
+    drive.expect_clear(6, Driver::default(), 60.);
 }
 
 #[test]

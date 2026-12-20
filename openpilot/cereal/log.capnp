@@ -1202,6 +1202,11 @@ struct ModelDataV2 {
     desiredAcceleration @1 :Float32;
     shouldStop @2 :Bool;
     desiredVelocity @3 :Float32;
+    parallaxMode @4 :UInt8; # 0 absent, 3 automatic section, separate from the base action
+    parallaxAcceleration @5 :Float32;
+    parallaxCurvature @6 :Float32;
+    parallaxShouldStop @7 :Bool;
+    parallaxSession @8 :Bool; # verified Parallax peer, also during history-only frames
   }
 
   deprecated :group {

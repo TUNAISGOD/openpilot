@@ -7,7 +7,6 @@ use openpilot_logging::{
 use openpilot_params::Params;
 use std::{
     collections::HashMap,
-    ffi::OsString,
     io::Read,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -50,8 +49,10 @@ pub fn current(services: &mut Services<'_>) -> Result<String, Error> {
     )
 }
 pub fn apply(zone: &str, source: &str, services: &mut Services<'_>) -> Result<bool, Error> {
-    let target = services.paths.zoneinfo.join(zone);
-    if zone.is_empty() || !target.is_file() {
+    let Some(target) = openpilot_runtime_core::zone_file::resolve(
+        &services.paths.zoneinfo,
+        std::path::Path::new(zone),
+    ) else {
         services.logger.emit(
             log_site!(),
             Record::text(
@@ -60,35 +61,38 @@ pub fn apply(zone: &str, source: &str, services: &mut Services<'_>) -> Result<bo
             ),
         )?;
         return Ok(false);
-    }
+    };
     if priority(source) < priority(&current(services)?) {
         return Ok(false);
     }
     let localtime = &services.paths.localtime;
-    let resolved_target = target.canonicalize()?;
-    let already = localtime.is_symlink()
-        && std::fs::canonicalize(localtime).is_ok_and(|path| path == resolved_target);
-    if !already {
+    if !holds_zone(localtime, &target) {
         std::fs::create_dir_all(
             localtime
                 .parent()
                 .ok_or(Error::Contract("localtime has no parent"))?,
         )?;
+        let tmp = openpilot_runtime_core::zone_file::staging(localtime).into_os_string();
         for args in [
             vec![
-                OsString::from("rm"),
-                OsString::from("-f"),
-                localtime.as_os_str().to_owned(),
+                "install".into(),
+                "-m".into(),
+                "0644".into(),
+                target.into_os_string(),
+                tmp.clone(),
             ],
             vec![
-                OsString::from("ln"),
-                OsString::from("-s"),
-                target.into_os_string(),
+                "mv".into(),
+                "-T".into(),
+                tmp.clone(),
                 localtime.as_os_str().to_owned(),
             ],
         ] {
             let status = services.commands.run(&args)?;
             if !status.success() {
+                let _ = services
+                    .commands
+                    .run(&["rm".into(), "-f".into(), tmp.clone()]);
                 crate::exception(
                     services.logger,
                     "timezone: failed to set /data/etc/localtime",
@@ -110,6 +114,39 @@ pub fn apply(zone: &str, source: &str, services: &mut Services<'_>) -> Result<bo
     )?;
     Ok(true)
 }
+/// True when localtime is already a regular-file copy of the zone. A symlink,
+/// even to the right zone, is rewritten as a file.
+pub fn holds_zone(localtime: &std::path::Path, zone: &std::path::Path) -> bool {
+    !localtime.is_symlink()
+        && localtime.is_file()
+        && std::fs::read(localtime)
+            .ok()
+            .is_some_and(|current| std::fs::read(zone).is_ok_and(|wanted| current == wanted))
+}
+
+#[cfg(test)]
+mod localtime_tests {
+    use super::holds_zone;
+
+    #[test]
+    fn only_a_matching_regular_file_holds_the_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let seoul = dir.path().join("Seoul");
+        let tokyo = dir.path().join("Tokyo");
+        std::fs::write(&seoul, b"TZif seoul").unwrap();
+        std::fs::write(&tokyo, b"TZif tokyo").unwrap();
+        let localtime = dir.path().join("localtime");
+
+        assert!(!holds_zone(&localtime, &seoul));
+        std::os::unix::fs::symlink(&seoul, &localtime).unwrap();
+        assert!(!holds_zone(&localtime, &seoul));
+        std::fs::remove_file(&localtime).unwrap();
+        std::fs::copy(&seoul, &localtime).unwrap();
+        assert!(holds_zone(&localtime, &seoul));
+        assert!(!holds_zone(&localtime, &tokyo));
+    }
+}
+
 pub fn from_gps(longitude: f64) -> Result<String, Error> {
     if !longitude.is_finite() {
         return Err(Error::Contract("nonfinite longitude"));

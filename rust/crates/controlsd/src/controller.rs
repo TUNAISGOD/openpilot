@@ -107,6 +107,7 @@ pub struct Command {
     pub enabled: bool,
     pub lateral: bool,
     pub longitudinal: bool,
+    pub parallax_active: bool,
     pub left: bool,
     pub right: bool,
     /// `carControl.assistantLaneSignalId` for a native voice indicator.
@@ -308,16 +309,32 @@ impl Controls {
             cs.speed,
             cs.cruise * (1. / 3.6),
         )?;
-        let [accel, target, jerk] =
-            self.longitudinal
-                .update(&self.config, params, longitudinal, input, limits)?;
+        let parallax = input.model.parallax.filter(|proposal| {
+            longitudinal
+                && !self.handoff.continuing()
+                && !self.handoff.blocked()
+                && parallax_allowed(input, *proposal)
+                && params.string("CarrotCruiseMode").ok().flatten().as_deref() == Some("3")
+        });
+        let [accel, target, jerk] = self.longitudinal.update(
+            &self.config,
+            params,
+            longitudinal,
+            input,
+            limits,
+            parallax,
+        )?;
         let finite_target = input.model.desired_curvature.is_finite();
         let waiting_for_plan =
             (requested || (lane.use_lane_lines && meb)) && self.handoff.waiting_for_plan(input);
-        self.lane_lines = requested && lane_ready && !waiting_for_plan;
+        self.lane_lines = requested && lane_ready && !waiting_for_plan && parallax.is_none();
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
+        } else if let Some(proposal) = parallax {
+            // Still passes through the same curvature rate, acceleration,
+            // actuator and handoff limits as an ordinary lateral target.
+            (proposal.curvature, None)
         } else if waiting_for_plan {
             // The new model reaches controlsd before the asynchronous MPC.
             // Use only the current prediction, with normal rate limiting.
@@ -419,7 +436,7 @@ impl Controls {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || requested || meb || !model_current {
+        if !lateral || requested || meb || !model_current || parallax.is_some() {
             self.reset_model_corrections();
         }
         let (desired, curvature_limited) =
@@ -501,6 +518,7 @@ impl Controls {
             enabled: input.selfdrive.enabled && !impact_reboot,
             lateral,
             longitudinal,
+            parallax_active: parallax.is_some(),
             left,
             right,
             assistant_id: assistant_id.to_owned(),
@@ -525,10 +543,114 @@ impl Controls {
     }
 }
 
+fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
+    let car = &input.car;
+    let m = &input.model;
+    car.parallax_requested
+        && car.drive
+        && car.can_valid
+        && !car.can_timeout
+        && !car.steering_pressed
+        && !car.brake
+        && !car.gas
+        && !car.soft_hold
+        && !car.brake_hold
+        && !car.parking_brake
+        && !car.carrot_cruise
+        && car.speed.is_finite()
+        && car.speed >= 0.
+        && car.accel.is_finite()
+        && input.selfdrive.fresh
+        && input.selfdrive.active
+        && !input.selfdrive.soft_disabling
+        && !input.inhibit_handoff
+        && !input.longitudinal.fcw
+        && input.parallax_fresh
+        && input.longitudinal.speed.is_finite()
+        && input.longitudinal.acceleration.is_finite()
+        && input.longitudinal.jerk.is_finite()
+        && current_model(input)
+        && m.source == Some(Source::Jetlink)
+        && m.jetlink_validated
+        && !m.jetlink_lost
+        && !m.native_standby
+        && m.standby_frame_matches
+        && (-3.5..=2.).contains(&px.acceleration)
+        && (-0.2..=0.2).contains(&px.curvature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Inputs};
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
+
+    #[test]
+    fn parallax_cannot_cross_a_driver_override_or_model_handoff() {
+        use super::{parallax_allowed, Source};
+        use crate::inputs::Parallax;
+        let px = Parallax {
+            acceleration: -0.6,
+            curvature: 0.001,
+            stop: false,
+            timestamp_eof: 1,
+        };
+        let ready_parallax_input = || {
+            let mut input = Inputs::default();
+            input.car.drive = true;
+            input.car.can_valid = true;
+            input.car.parallax_requested = true;
+            input.model.source = Some(Source::Jetlink);
+            input.model.standby_frame_matches = true;
+            input.model.jetlink_validated = true;
+            input.model_checks = true;
+            input.selfdrive.active = true;
+            input.selfdrive.fresh = true;
+            input.parallax_fresh = true;
+            input
+        };
+        let input = ready_parallax_input();
+        assert!(parallax_allowed(&input, px));
+        for value in [-3.51, 2.01, f64::NAN, f64::INFINITY] {
+            assert!(!parallax_allowed(
+                &input,
+                Parallax {
+                    acceleration: value,
+                    ..px
+                }
+            ));
+            assert!(!parallax_allowed(
+                &input,
+                Parallax {
+                    curvature: value,
+                    ..px
+                }
+            ));
+        }
+        let vetoes: &[fn(&mut Inputs)] = &[
+            |i: &mut Inputs| i.car.gas = true,
+            |i: &mut Inputs| i.car.brake = true,
+            |i: &mut Inputs| i.car.steering_pressed = true,
+            |i: &mut Inputs| i.car.brake_hold = true,
+            |i: &mut Inputs| i.car.soft_hold = true,
+            |i: &mut Inputs| i.car.parallax_requested = false,
+            |i: &mut Inputs| i.car.drive = false,
+            |i: &mut Inputs| i.car.can_timeout = true,
+            |i: &mut Inputs| i.car.speed = f64::NAN,
+            |i: &mut Inputs| i.parallax_fresh = false,
+            |i: &mut Inputs| i.model.standby_frame_matches = false,
+            |i: &mut Inputs| i.model.jetlink_validated = false,
+            |i: &mut Inputs| i.model.jetlink_latched = true,
+            |i: &mut Inputs| i.model.source = Some(Source::Native),
+            |i: &mut Inputs| i.model_checks = false,
+            |i: &mut Inputs| i.inhibit_handoff = true,
+            |i: &mut Inputs| i.longitudinal.fcw = true,
+        ];
+        for veto in vetoes {
+            let mut sample = ready_parallax_input();
+            veto(&mut sample);
+            assert!(!parallax_allowed(&sample, px));
+        }
+    }
 
     #[test]
     fn invalid_curvature_history_recovers_from_measurement_under_the_rate_limit() {

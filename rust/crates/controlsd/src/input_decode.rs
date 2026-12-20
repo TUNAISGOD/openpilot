@@ -30,6 +30,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
     let model = service!(state, "modelV2", ModelV2);
     let meta = model.get_meta()?;
     let jetlink = model.get_jetlink()?;
+    let action = model.get_action()?;
     let phase = meta.get_lane_change_state().ok();
     let jetlink_phase = jetlink.get_phase().ok().map(|phase| phase.as_bytes());
     let route = meta
@@ -41,7 +42,19 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         .and(route)
         .and_then(|_| meta.get_lane_change_direction().ok());
     let mut value = Model {
-        desired_curvature: f64::from(model.get_action()?.get_desired_curvature()),
+        desired_curvature: f64::from(action.get_desired_curvature()),
+        parallax: (action.get_parallax_session()
+            && action.get_parallax_mode() == 3
+            && (0. ..50.).contains(&jetlink.get_execution_ms())
+            && jetlink
+                .get_generation()
+                .is_ok_and(|g| !g.as_bytes().is_empty()))
+        .then(|| Parallax {
+            acceleration: f64::from(action.get_parallax_acceleration()),
+            curvature: f64::from(action.get_parallax_curvature()),
+            stop: action.get_parallax_should_stop(),
+            timestamp_eof: model.get_timestamp_eof(),
+        }),
         jetlink_latched: jetlink.get_loss_latched(),
         jetlink_lost: jetlink_phase == Some(b"LOST"),
         jetlink_validated: jetlink_phase == Some(b"ACTIVE") && jetlink.get_validated(),
@@ -113,6 +126,25 @@ fn published_within(topic: &Topic, now: f64, max_age: f64) -> bool {
             .is_some_and(|age| age <= (max_age * 1e9).round() as u64)
 }
 
+fn parallax_fresh(proposal: Parallax, topics: [&Topic; 3], now: f64) -> bool {
+    // VisionIPC capture times use CLOCK_BOOTTIME. Service logMonoTime uses
+    // CLOCK_MONOTONIC, which can diverge from it over a suspend.
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let boot_ns = time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
+    let now_ns = (now * 1e9).round() as u64;
+    proposal.timestamp_eof != 0
+        && boot_ns
+            .checked_sub(proposal.timestamp_eof)
+            .is_some_and(|age| age < 200_000_000)
+        && topics.iter().all(|topic| {
+            topic.fresh(now, 0.15)
+                && topic.log_mono_time != 0
+                && now_ns
+                    .checked_sub(topic.log_mono_time)
+                    .is_some_and(|age| age < 150_000_000)
+        })
+}
+
 pub fn decode(state: &State, now: f64) -> Result<Inputs, Error> {
     decode_with_model(state, now, decode_model(state, true)?)
 }
@@ -144,6 +176,16 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
         gas: car.get_gas_pressed(),
         soft_hold: car.get_soft_hold_active() > 0,
         carrot_cruise: car.get_carrot_cruise() != 0,
+        parallax_requested: car.get_parallax_auto_state() == 1
+            && !car.get_cruise_cancel_state()
+            && car.get_activate_cruise() >= 0
+            && car.get_button_events().is_ok_and(|events| {
+                events.iter().all(|event| {
+                    event.get_type().is_ok_and(|kind| {
+                        kind != openpilot_cereal::car_capnp::car_state::button_event::Type::Cancel
+                    })
+                })
+            }),
         cruise_enabled: cruise.get_enabled(),
         cruise_standstill: cruise.get_standstill(),
         cruise: f64::from(car.get_v_cruise()),
@@ -261,10 +303,14 @@ pub fn decode_with_model(state: &State, now: f64, model: Model) -> Result<Inputs
     let radar_topic = state.topic("radarState")?;
     let assistance = state.topic("driverAssistance")?;
     let model_topic = state.topic("modelV2")?;
+    let car_topic = state.topic("carState")?;
     let events = service!(state, "onroadEvents", OnroadEvents);
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
         startup,
+        parallax_fresh: model
+            .parallax
+            .is_some_and(|px| parallax_fresh(px, [model_topic, plan_topic, car_topic], now)),
         car,
         live,
         torque,

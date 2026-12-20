@@ -245,6 +245,15 @@ impl<T: Transport> Client<T> {
         nonce: &str,
     ) -> Result<(Vec<u8>, Option<crate::app_pick::AppPick>), Error> {
         let mut hello = json!({"client":{"name":"jetlinkd-rs","nonce":nonce}});
+        if self.transport.gadget()
+            && self.transport.version() == wire::Version::V2
+            && self
+                .app
+                .as_ref()
+                .is_some_and(|app| crate::parallax::profile(&app.cache).current)
+        {
+            hello["client"][crate::parallax::CAPABILITY] = json!(crate::parallax::SPEC_SHA);
+        }
         let pick = self
             .app
             .as_ref()
@@ -336,6 +345,7 @@ impl<T: Transport> Client<T> {
                     && peer["carrot_host"] == "jetson"
                     && crate::jetson_pick::health_error(peer);
                 value["orin_hello_error"] = json!(unhealthy);
+                parallax_inventory(&mut value, peer);
                 let listed =
                     self.transport.gadget() && crate::jetson_pick::ls2_listed_on_peer(peer);
                 let cached = listed && !unhealthy;
@@ -1140,6 +1150,11 @@ impl<T: Transport> Client<T> {
         mut state: Value,
         expected: &crate::model_spec::ModelSpec,
     ) -> Result<OrinEngine, Error> {
+        if expected.sha256 == crate::jetson_pick::PARALLAX_SHA
+            && state["spec"] != serde_json::to_value(expected)?
+        {
+            return Ok(OrinEngine::Unavailable("orin_engine_rejected"));
+        }
         if state["state"] != "ready"
             || state["sha256"] != expected.sha256
             || !crate::model_spec::ModelSpec::parse(&serde_json::to_vec(&state["spec"])?)
@@ -1207,12 +1222,37 @@ impl<T: Transport> Client<T> {
             && hello["carrot_host"] == "jetson"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello);
-        let restore_until = if path == "usb" && !follows_app {
+        let parallax = self.jetson_peer
+            && self
+                .app
+                .as_ref()
+                .is_some_and(|app| crate::parallax::profile(&app.cache).current);
+        if parallax && (!orin_usb || self.transport.version() != wire::Version::V2) {
+            // Let automatic framing retry v2 after a v3 greeting.
+            self.hello_complete
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Err(Error::Contract("Parallax requires Jetson USB v2"));
+        }
+        let restore_until = if path == "usb" && !follows_app && !parallax {
             self.ls2_restore_deadline(&hello)?
         } else {
             None
         };
-        let orin = if orin_usb {
+        let orin = if parallax {
+            let app = self.app.as_mut().ok_or(Error::Closed)?;
+            let parked = app.parked();
+            let pick = crate::jetson_pick::parallax_pick(&app.cache, &hello, parked)?;
+            app.orin_key = Some(pick.model.clone());
+            app.parked_setup = parked;
+            self.require_setup()?;
+            orin_ready = Some(match self.prepare_orin(&pick, None)? {
+                OrinEngine::Ready(state) => state,
+                OrinEngine::Unavailable(reason) => return Err(Error::Contract(reason)),
+            });
+            self.require_setup()?;
+            hello["loaded"] = json!(pick.spec.sha256);
+            Some(pick)
+        } else if orin_usb {
             let app = self
                 .app
                 .as_mut()
@@ -1361,6 +1401,11 @@ impl<T: Transport> Client<T> {
         };
         if !valid_sha(&selected) {
             return Err(Error::Contract("App loaded model identity"));
+        }
+        if selected == crate::jetson_pick::PARALLAX_SHA && (!parallax || orin_ready.is_none()) {
+            return Err(Error::Contract(
+                "Parallax requires the signed Orin USB runtime",
+            ));
         }
         if selected == crate::jetson_pick::LS2_SHA && orin_ready.is_none() {
             return Err(Error::Contract("LS2 requires a verified Orin USB engine"));
@@ -1553,7 +1598,7 @@ impl<T: Transport> Client<T> {
                 .take(200)
                 .collect(),
         );
-        let packed = vec![0.; session.packed_count()];
+        let packed = session.resting_packed()?;
         self.session = Some(session);
         if aux_offered && self.aux.is_some() && self.jetson_peer && self.transport.gadget() {
             self.prepare_front()?;
@@ -1564,6 +1609,7 @@ impl<T: Transport> Client<T> {
         // A telemetry reply must not publish ready before parked approval.
         let ls2_active = self.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA;
         if parked_warmup
+            || parallax
             || ls2_active
             || self.session_contract().spec.sha256 == crate::jetson_pick::SPRINGBOK_SHA
         {
@@ -1610,7 +1656,11 @@ impl<T: Transport> Client<T> {
             crate::selection::remember(&app.cache, &self.session_contract().spec)?;
             self.app.as_mut().ok_or(Error::Closed)?.parked_setup = false;
         }
-        if let Some(app) = self.app.as_ref().filter(|app| app.orin_key.is_some()) {
+        if let Some(app) = self
+            .app
+            .as_ref()
+            .filter(|app| !parallax && app.orin_key.is_some())
+        {
             ls2::finish_restore(&app.cache)?;
         }
         if ls2_active {
@@ -1817,7 +1867,7 @@ impl<T: Transport> Client<T> {
         if response.payload.len() >= 20 {
             trace.peer_us = Some([8, 12, 16].map(|offset| wire::word(&response.payload, offset)));
         }
-        let full = self.session_contract().spec.output_count()?;
+        let full = self.session_contract().spec.reply_count()?;
         let omitted_len = omitted.map_or(0, |[start, stop]| stop - start);
         let end = 20 + (full - omitted_len) * 4;
         if response.payload.len() < 20 {
@@ -2025,6 +2075,33 @@ impl<T: Transport> Backend for Client<T> {
     }
 }
 
+// The signed host probes its engine before switching releases. Check the
+// inventory of the current host before authorizing that first boot.
+fn parallax_inventory(status: &mut Value, hello: &Value) {
+    use crate::jetson_pick::{orin_peer, PARALLAX_SHA};
+    let models = hello["cached_models"]
+        .as_array()
+        .filter(|models| models.iter().all(|sha| sha.as_str().is_some_and(valid_sha)));
+    let cached = models.is_some_and(|m| m.iter().any(|sha| sha == PARALLAX_SHA));
+    // An inactive client hasn't asked the server to echo its policy hash yet.
+    // parallax_pick still requires that exact echo on the subsequent boot.
+    let installed = cached && hello["carrot_source_commit"] == crate::parallax::SOURCE;
+    // The pinned default runtime predates stateful_v2. Its boot gate can
+    // install the new runtime, but this HELLO must never authorize inference.
+    let legacy = hello["carrot_source_commit"] == "84087a5b78118acc40234bfd8ef64235421f1aab"
+        && hello.get("stateful_v2").is_none()
+        && hello["protocol"] == 2
+        && hello["carrot_host"] == "jetson"
+        && crate::physical::legacy_usb_peer(hello);
+    let eligible = models.is_some()
+        && hello["carrot_boot_update_v1"] != true
+        && (orin_peer(hello) || legacy)
+        && (installed || hello["carrot_boot_update_installed"] == true);
+    let full = !cached && models.is_some_and(|m| ls2::cache_full(hello, m));
+    status["orin_parallax_ready"] = json!(eligible && !full);
+    status["orin_parallax_cache_full"] = json!(eligible && full);
+}
+
 fn valid_sha(value: &str) -> bool {
     value.len() == 64
         && value
@@ -2037,6 +2114,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     mod ls2_checks;
+    mod parallax_checks;
     struct WireFixture {
         replies: VecDeque<Message>,
         sent: usize,

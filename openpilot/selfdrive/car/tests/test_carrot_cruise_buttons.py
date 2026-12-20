@@ -38,6 +38,34 @@ def test_unknown_road_does_not_become_a_model_or_road_cruise_target(road_limit, 
     assert (helper.nRoadLimitSpeed_last, helper.road_limit_kph, helper._v_cruise_kph_at_brake) == (80, 80, 75)
 
 
+@pytest.mark.parametrize('road,active,external,stock,ratio,expected', [
+  (30, 0, False, 0., 1.1, 20.),  # boot default
+  (60, 5, False, 0., 1.1, 20.),  # bump event retaining the previous limit
+  (60, 3, False, 30., 1.1, 33.),
+  (30, 4, False, 60., 1.1, 33.),
+  (40, 6, False, 40., 1.1, 44.),
+  (40, 1, False, 0., 1.1, 44.),
+  (40, 2, False, 0., 1.1, 44.),
+  (40, 5, True, 30., 1.1, 44.),  # an external route still owns the limit
+  (0, 1, True, 60., 1.1, 20.),
+  (60, 0, False, float('inf'), 1.1, 20.),
+  (60, 0, False, 30., -1.1, 66.),  # negative mode keeps the published limit
+])
+def test_model_speed_up_uses_live_limit(monkeypatch, road, active, external, stock, ratio, expected):
+  nav = SimpleNamespace(nRoadLimitSpeed=road, activeCarrot=active, externalRouteActive=external,
+                        desiredSpeed=250, carrotCmdIndex=0, carrotCmd='', carrotArg='')
+  monkeypatch.setattr('openpilot.selfdrive.car.cruise.get_carrot_man', lambda sm: sm)
+  helper = VCruiseCarrot.__new__(VCruiseCarrot)
+  helper._pause_auto_speed_up = False
+  helper.applyModelSpeed, helper.model_v_kph = ratio, 100.
+  helper.autoSpeedUptoRoadSpeedLimit = 0.
+  helper._update_carrot_man(nav, stock)
+  assert helper._auto_speed_up(20.) == pytest.approx(expected)
+  helper._update_carrot_man(None, stock)
+  assert helper._speed_up_limit == 0.
+  assert helper._auto_speed_up(20.) == 20.
+
+
 def make_cruise_helper(button_kph, cruise_button_mode, carrot_cruise_active, cruise_enabled,
                        cruise_speed_initialized=True, cruise_speed_at_brake=0):
   helper = VCruiseCarrot.__new__(VCruiseCarrot)

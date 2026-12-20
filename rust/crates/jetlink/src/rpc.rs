@@ -149,6 +149,12 @@ impl ProxyClient {
             hello.spec,
             crate::wire::Version::from_u16(hello.protocol)?,
         )?;
+        if session.spec.sha256 == crate::jetson_pick::PARALLAX_SHA
+            && (!hello.jetson_peer
+                || hello.identity.get("artifact_sha256") != Some(&session.spec.sha256))
+        {
+            return Err(Error::Contract("Parallax requires a Jetson owner"));
+        }
         let shared =
             if hello.shared_input && SHARED_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
                 match crate::shared_input::Writer::request(
@@ -242,7 +248,7 @@ impl ProxyClient {
         trace.stage("ipc_receive");
         let reply = recv_packet(stream, deadline)?;
         trace.stage("ipc_validate");
-        if reply.len() != 21 + self.session.spec.output_count()? * 4
+        if reply.len() != 21 + self.session.spec.reply_count()? * 4
             || reply[0] != b'R'
             || reply[1..17] != self.generation
             || reply[17..21] != frame.to_le_bytes()

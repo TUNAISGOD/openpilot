@@ -176,6 +176,21 @@ test("geometry zero label shows vehicle default without a misleading percent suf
   assert.equal(context.formatSettingDisplayValue(p, 60), "60%");
 });
 
+test("Parallax shows standard and automatic only, without rounding other inputs into opt-in", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
+  const p = catalog.params.find((item) => item.name === "CarrotCruiseMode");
+  const ctx = vm.createContext({ SETTING_CONTROL_KINDS: ["segmented"] });
+  for (const fn of ["getSettingControlConfig", "getSettingOptionValues", "normalizeSettingNumericValue"]) {
+    vm.runInContext(functionSource(settings, fn), ctx);
+  }
+  const config = ctx.getSettingControlConfig(p);
+  assert.equal(config.kind, "segmented");
+  assert.equal(p.default, 0);
+  assert.deepEqual([...ctx.getSettingOptionValues(p.name, config)], [0, 3]);
+  for (const invalid of [-1, 1, 2, 2.9, 4, "3abc"]) assert.equal(ctx.normalizeSettingNumericValue(invalid, p), null);
+  for (const allowed of [0, 3]) assert.equal(ctx.normalizeSettingNumericValue(allowed, p), allowed);
+});
+
 test("CCNC experiment menu renders five independent switches", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../carrot_settings.json", root), "utf8"));
   const menu = catalog.menu.find((item) => item.id === "CCNC");

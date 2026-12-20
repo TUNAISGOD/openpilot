@@ -1,5 +1,11 @@
 ﻿"use strict";
 const EN = {
+  parallax_jetson_only: "Parallax Personal 3.10.4 requires Jetson Orin USB. No NOO inputs. Cruise mode is set separately.",
+  parallax_reboot: "Restart the comma and Jetson together while parked. Stay parked until the signed runtime and model are ready.",
+  parallax_warning: "The signed Jetson runtime replaces the active host. Custom NX4 CCNC lane and nearby vehicle processing may stop. Restoring the previous model does not restore custom patches. Check your V8 recovery package before continuing.",
+  parallax_confirm: "Save Parallax Personal 3.10.4 for the next boot?",
+  parallax_host_required: "Connect a ready Jetson Orin USB host with signed boot updates and check its engine inventory.",
+  parallax_restore: "Restore previous Jetson choice",
   title: "Driving model selection", guide: "When changes take effect", pick: "Change", jetson: "Jetson model", egpu: "eGPU model", internal: "Internal model",
   temp_c: "Temp", gpu_percent: "GPU load", power_w: "Input power", fan_rpm: "Fan speed",
   internal_help: "The comma's own driving model, used when no eGPU or Jetlink host runs the model. Applies from the next ignition.",
@@ -46,10 +52,11 @@ const EN = {
 };
 function t(key) { return typeof getUIText === "function" ? getUIText(`model_library_${key}`, EN[key]) : EN[key]; }
 function text(tag, value) { const e = document.createElement(tag); e.textContent = value; return e; }
+const PARALLAX = "parallax-personal-v3104";
 const SPRINGBOK = "springbok-1-0";
 const LS2 = "ls2-nav-v2-a0";
-const jetsonOnly = id => id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
-const selectable = model => model.id === LS2 ? model.available === true : model.available !== false;
+const jetsonOnly = id => id === PARALLAX || id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
+const selectable = model => model.id === LS2 || model.id === PARALLAX ? model.available === true : model.available !== false;
 const ORIN_CHOICES = [
   { id: "default" },
   { id: "n16", name: "N16 Nav", sha256: "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a", noo: true },
@@ -74,7 +81,11 @@ async function action(kind, model, host = null) {
     const response = await postJson("/api/egpu/model/library", { action: kind, model });
     renderLibrary(response.library, true, host);
     const savedMessage = { internal: "internal_saved", orin: "orin_saved", verify_ls2: "orin_saved", select: "saved" };
-    if (typeof showAppToast === "function") showAppToast(t(savedMessage[kind]));
+    const profile = response.library.parallax;
+    const restarting = profile && profile.current !== profile.requested;
+    const notice = kind === "restore_orin" || kind === "orin"
+      ? (restarting ? "parallax_reboot" : "orin_saved") : savedMessage[kind];
+    if (typeof showAppToast === "function") showAppToast(t(notice));
     globalThis.CarrotEgpuModel?.refresh();
     return true;
   } catch (error) {
@@ -260,7 +271,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   const hostState = !hostText ? "error" : host.state === "ready" && !host.preparation?.stage ? "ready" : "pending";
   const signature = JSON.stringify([library.models, library.selected, library.effective,
     library.effective_name, library.effective_noo, library.reboot_required, library.app_pick, library.orin_model,
-    library.orin_models, internal,
+    library.orin_models, library.parallax, internal,
     // Progress without a reported model has no visible host line. Replacing
     // the open selector on every such poll interrupts a parked pick.
     host?.transport, host?.label, host?.sha256, host?.state, host?.severity, usbBlocked(host), Boolean(hostStatus), t("title")]);
@@ -347,19 +358,27 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   const orinChoice = choices.find(model => model.id === library.orin_model);
   if (library.orin_model || library.orin_models) {
     const orin = document.createElement("select");
+    const profile = library.parallax;
+    const reboot = profile && profile.current !== profile.requested;
+    const locked = (profile?.current || profile?.requested) && !profile?.parked;
     for (const model of choices) {
       const { id, name } = model;
-      const label = id === "default" ? t("orin_default") : id === SPRINGBOK ? `${name} · ${t("no_noo")}` : name;
+      const label = id === "default" ? t("orin_default") : id === SPRINGBOK || id === PARALLAX ? `${name} · ${t("no_noo")}` : name;
       const suffix = !selectable(model) ? unavailableReason(model) : id === "n16-kr-v8" || id === LS2 ? t("orin_trial") : "";
       const option = text("option", suffix ? `${label} (${suffix})` : label);
       option.value = id;
-      option.disabled = !selectable(model);
+      option.disabled = Boolean(locked) || !selectable(model);
       orin.append(option);
     }
     orin.value = orinChoice?.id || "";
     const saveOrin = async () => {
       if (editor.dataset.busy) return;
-      if (!choices.some(model => model.id === orin.value && selectable(model))) {
+      if (locked || !choices.some(model => model.id === orin.value && selectable(model))) {
+        orin.value = orinChoice?.id || "";
+        return;
+      }
+      if (orin.value === PARALLAX && !profile?.requested &&
+          !globalThis.confirm(`${t("parallax_warning")}\n\n${t("parallax_confirm")}`)) {
         orin.value = orinChoice?.id || "";
         return;
       }
@@ -374,10 +393,33 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
 
     jetson = modelCard("jetson", t("jetson"), orin,
       orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name);
-    jetson.append(text("p", t("orin_label")));
+    jetson.append(text("p", t(reboot ? "parallax_reboot" : "orin_label")));
+    if (choices.some(model => model.id === PARALLAX)) {
+      jetson.append(text("p", t("parallax_warning")));
+    }
+    if (profile?.requested || profile?.current) {
+      jetson.append(text("p", t("parallax_jetson_only")));
+    }
+    if (profile?.requested) {
+      const previous = choices.find(m => m.id === profile.base);
+      const label = previous?.name || t("orin_default");
+      const restore = text("button", `${t("parallax_restore")} · ${label}`);
+      restore.type = "button";
+      restore.className = "btn";
+      restore.disabled = !profile.parked;
+      restore.addEventListener("click", async () => {
+        if (editor.dataset.busy || restore.disabled) return;
+        editor.dataset.busy = "1";
+        restore.disabled = true;
+        const saved = await action("restore_orin", PARALLAX, host);
+        delete editor.dataset.busy;
+        if (!saved) renderLibrary(library, true, host);
+      });
+      jetson.append(restore);
+    }
     const ls2 = choices.find(model => model.id === LS2);
     const retry = ls2?.preparation_error === "orin_warmup_failed" && selectable(ls2);
-    if (ls2 && (orinChoice !== ls2 || retry)) {
+    if (ls2 && !profile?.requested && (orinChoice !== ls2 || retry)) {
       const ready = retry ? t("ls2_retry") : t(ls2.stage === "cached" ? "ls2_cached" : "ls2_ready");
       jetson.append(text("p", `${ls2.name} · ${selectable(ls2) ? ready : unavailableReason(ls2)}`));
     }
@@ -404,9 +446,9 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
       jetson.append(confirm);
     }
     if (orinChoice?.sha256) {
-      const usbOnly = orinChoice.id === SPRINGBOK || orinChoice.id === LS2;
+      const usbOnly = orinChoice.id === SPRINGBOK || orinChoice.id === LS2 || orinChoice.id === PARALLAX;
       const connected = isJetson(host) && !usbBlocked(host) && host.state === "ready" && host.severity !== "error" && host.sha256?.toLowerCase() === orinChoice.sha256;
-      const pending = connected || (retry && orinChoice === ls2) ? "" : !selectable(orinChoice) ? unavailableReason(orinChoice) : t("orin_pending");
+      const pending = reboot ? t("pending_apply") : connected || (retry && orinChoice === ls2) ? "" : !selectable(orinChoice) ? unavailableReason(orinChoice) : t("orin_pending");
       jetson.append(text("p", [`${t(usbOnly ? "orin_saved_choice" : "app_pick")}: ${orinChoice.name}`, pending].filter(Boolean).join(" · ")));
     }
   }

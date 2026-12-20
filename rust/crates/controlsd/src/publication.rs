@@ -43,6 +43,7 @@ pub fn publish(
         {
             let mut actuators = cc.reborrow().init_actuators();
             actuators.set_long_control_state(state(controls.longitudinal.state));
+            actuators.set_parallax_active(command.parallax_active && command.errors.is_empty());
             actuators.set_accel(command.accel);
             actuators.set_a_target(command.target);
             actuators.set_jerk(command.jerk);
@@ -76,7 +77,11 @@ pub fn publish(
                 input.car.cruise_enabled && (!command.enabled || !controls.config.pcm_cruise),
             );
             if let Some(last) = input.longitudinal.speeds.last() {
-                cruise.set_resume(command.enabled && input.car.cruise_standstill && *last > 0.1);
+                let parallax_stop =
+                    command.parallax_active && input.model.parallax.is_some_and(|px| px.stop);
+                cruise.set_resume(
+                    command.enabled && !parallax_stop && input.car.cruise_standstill && *last > 0.1,
+                );
                 speed = last
                     / if input.car.cluster_ratio > 0.5 {
                         input.car.cluster_ratio

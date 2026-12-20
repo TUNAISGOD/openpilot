@@ -33,6 +33,16 @@ impl AppPick {
     // Jetson engine into a phone/Mac HELLO under another catalog name.
     fn check_app_target(&self) -> Result<(), Error> {
         use crate::jetson_pick;
+        if self.model.eq_ignore_ascii_case(jetson_pick::PARALLAX_ID)
+            || self
+                .spec
+                .sha256
+                .eq_ignore_ascii_case(jetson_pick::PARALLAX_SHA)
+        {
+            return Err(Error::Contract(
+                "Parallax requires the signed Jetson USB runtime",
+            ));
+        }
         if self.model.eq_ignore_ascii_case(jetson_pick::LS2_ID)
             || self.spec.sha256.eq_ignore_ascii_case(jetson_pick::LS2_SHA)
         {

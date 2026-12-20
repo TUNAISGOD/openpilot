@@ -67,6 +67,7 @@ pub fn publication(
     fresh: bool,
     native_standby: Option<u32>,
     standby_guard: bool,
+    parallax_requested: Option<bool>,
 ) -> Result<(), Error> {
     let mut handoff = None;
     if let Some(frame) = native_standby
@@ -97,9 +98,9 @@ pub fn publication(
         let valid = root.reborrow_as_reader().get_valid();
         match root.which()? {
             event::ModelV2(value) => {
-                let model = value?;
+                let mut model = value?;
                 let same_frame = model.reborrow_as_reader().get_frame_id() == status.frame;
-                let mut link = model.init_jetlink();
+                let mut link = model.reborrow().init_jetlink();
                 fill(link.reborrow(), status, handoff, standby_guard);
                 if valid
                     && fresh
@@ -109,7 +110,24 @@ pub fn publication(
                     && status.decision.source == Source::Jetlink
                     && status.decision.phase == Phase::Active
                 {
-                    if let Some(logits) = status
+                    if let Some(requested) =
+                        parallax_requested.filter(|_| !status.decision.loss_latched)
+                    {
+                        let mut action = model.get_action()?;
+                        action.set_parallax_session(true);
+                        if let Some(px) = status.parallax.filter(|px| {
+                            requested
+                                && px.mode == 3
+                                && (0. ..50.).contains(&status.execution_ms)
+                                && (-3.5..=2.).contains(&px.acceleration)
+                                && (-0.2..=0.2).contains(&px.curvature)
+                        }) {
+                            action.set_parallax_mode(px.mode);
+                            action.set_parallax_acceleration(px.acceleration);
+                            action.set_parallax_curvature(px.curvature);
+                            action.set_parallax_should_stop(px.should_stop);
+                        }
+                    } else if let Some(logits) = status
                         .lane_audit
                         .filter(|a| a.iter().all(|x| x.is_finite()))
                     {
@@ -240,6 +258,7 @@ mod tests {
             validated: true,
             link_warning: delay(28177, 20.0, 59.407),
             lane_audit: None,
+            parallax: None,
         };
         writer.update(&status, "", 20.0).unwrap();
         status.link_warning = delay(28183, 20.3, 64.5);
@@ -279,6 +298,7 @@ mod tests {
             validated: false,
             link_warning: None,
             lane_audit: None,
+            parallax: None,
         };
         for (source, fresh, driving_frame, handoff, expected) in [
             (Source::Native, true, 42, Some(42), true),
@@ -289,7 +309,7 @@ mod tests {
         ] {
             status.decision.source = source;
             let mut messages = messages(driving_frame);
-            publication(&mut messages, &status, fresh, handoff, true).unwrap();
+            publication(&mut messages, &status, fresh, handoff, true, None).unwrap();
             let model = messages
                 .model
                 .get_root_as_reader::<event::Reader>()
@@ -318,6 +338,84 @@ mod tests {
     }
 
     #[test]
+    fn parallax_proposals_require_the_same_requested_and_validated_frame() {
+        let action = openpilot_jetlink::parallax::Action {
+            mode: 3,
+            acceleration: -1.5,
+            curvature: 0.002,
+            should_stop: true,
+        };
+        let status = Status {
+            decision: Decision {
+                source: Source::Jetlink,
+                phase: Phase::Active,
+                loss_latched: false,
+                reset_required: false,
+            },
+            generation: "test".into(),
+            handoff_mono_time: 0,
+            delay_mono_time: 0,
+            frame: 42,
+            execution_ms: 31.,
+            validated: true,
+            link_warning: None,
+            lane_audit: None,
+            parallax: Some(action),
+        };
+        let read = |s: &Status, requested, fresh| {
+            let mut m = messages(42);
+            let event::ModelV2(model) = m
+                .model
+                .get_root::<event::Builder>()
+                .unwrap()
+                .which()
+                .unwrap()
+            else {
+                panic!()
+            };
+            model.unwrap().init_action().set_desired_acceleration(-2.);
+            publication(&mut m, s, fresh, None, false, requested).unwrap();
+            let event::ModelV2(model) = m
+                .model
+                .get_root_as_reader::<event::Reader>()
+                .unwrap()
+                .which()
+                .unwrap()
+            else {
+                panic!()
+            };
+            let a = model.unwrap().get_action().unwrap();
+            assert_eq!(a.get_desired_acceleration(), -2.);
+            if a.get_parallax_mode() != 0 {
+                assert_eq!(a.get_parallax_acceleration(), action.acceleration);
+                assert_eq!(a.get_parallax_curvature(), action.curvature);
+                assert!(a.get_parallax_should_stop());
+            }
+            (a.get_parallax_session(), a.get_parallax_mode())
+        };
+        assert_eq!(read(&status, None, true), (false, 0));
+        assert_eq!(read(&status, Some(false), true), (true, 0));
+        assert_eq!(read(&status, Some(true), true), (true, 3));
+        assert_eq!(read(&status, Some(true), false), (false, 0));
+        for i in 0..10 {
+            let mut bad = status.clone();
+            match i {
+                0 => bad.frame = 41,
+                1 => bad.validated = false,
+                2 => bad.decision.source = Source::Native,
+                3 => bad.decision.phase = Phase::Lost,
+                4 => bad.decision.loss_latched = true,
+                5 => bad.execution_ms = 50.,
+                6 => bad.parallax = None,
+                7 => bad.parallax.as_mut().unwrap().mode = 2,
+                8 => bad.parallax.as_mut().unwrap().acceleration = f32::NAN,
+                _ => bad.parallax.as_mut().unwrap().curvature = 0.21,
+            }
+            assert_eq!(read(&bad, Some(true), true).1, 0);
+        }
+    }
+
+    #[test]
     fn lane_audit_is_scoped_to_accepted_model_frames() {
         for (source, frame, fresh, validated, expected) in [
             (Source::Jetlink, 42, true, true, 7),
@@ -342,8 +440,9 @@ mod tests {
                 validated,
                 link_warning: None,
                 lane_audit: Some([2.; 7]),
+                parallax: None,
             };
-            publication(&mut m, &s, fresh, None, false).unwrap();
+            publication(&mut m, &s, fresh, None, false, None).unwrap();
             let event::ModelV2(model) = m
                 .model
                 .get_root_as_reader::<event::Reader>()

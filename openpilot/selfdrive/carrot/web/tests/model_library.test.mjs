@@ -671,3 +671,63 @@ test('Jetson telemetry updates in place, preserves zero and clears missing or st
   renderLibrary(library, true, host);
   assert.deepEqual(values(), empty);
 });
+
+test('Parallax is a parked Jetson choice and can restore LS2 without a working host', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const id = 'parallax-personal-v3104', ls2 = 'ls2-nav-v2-a0';
+  const priorConfirm = globalThis.confirm;
+  t.after(() => { if (priorConfirm) globalThis.confirm = priorConfirm; else delete globalThis.confirm; });
+  let confirmed = false;
+  globalThis.confirm = message => {
+    assert.match(message, /NX4 CCNC/);
+    assert.match(message, /does not restore custom patches/);
+    return confirmed;
+  };
+  const candidate = { id, name: 'Parallax Personal 3.10.4', noo: false, sha256: '7'.repeat(64) };
+  const library = (requested, parked, current = false) => ({
+    ...data, models: [...data.models, candidate],
+    internal_model: { selected: 'cd210', models: [candidate, { id: 'cd210', name: 'CD210' }] },
+    orin_model: requested ? id : ls2,
+    orin_models: [{ id: ls2, name: 'LS2 Nav', available: false }, {
+      ...candidate, available: parked, blocked_reason: parked ? null : 'orin_park_required',
+    }],
+    parallax: { current, requested, parked, base: ls2 },
+  });
+  const calls = [];
+  globalThis.postJson = async (_url, body) => {
+    calls.push(body);
+    return { library: library(body.action === 'orin', true) };
+  };
+  const orin = () => cardSelect(editor, 'jetson');
+  renderLibrary(library(false, false), true);
+  for (const kind of ['internal', 'egpu']) {
+    assert.ok(!cardSelect(editor, kind).children.some(option => option.value === id));
+  }
+  assert.ok(orin().children[1].disabled);
+  orin().value = id;
+  await orin().events.change();
+  assert.deepEqual(calls, []);
+  renderLibrary(library(false, true));
+  assert.match(orin().children[1].textContent, /NOO not supported/);
+  assert.ok(rows(editor).some(e => e.textContent.includes('NX4 CCNC')));
+  orin().value = id;
+  await orin().events.change();
+  assert.equal(orin().value, ls2);
+  assert.deepEqual(calls, []);
+  confirmed = true;
+  orin().value = id;
+  await orin().events.change();
+  assert.equal(orin().value, id);
+  assert.ok(rows(editor).some(e => e.textContent.includes('Restart the comma and Jetson')));
+  const restore = () => rows(editor).find(e => e.tag === 'button' && e.textContent.includes('LS2 Nav'));
+  renderLibrary(library(true, false, true));
+  assert.ok(restore().disabled);
+  await restore().events.click();
+  assert.equal(calls.length, 1);
+  renderLibrary(library(true, true, true));
+  await restore().events.click();
+  assert.equal(orin().value, ls2);
+  assert.deepEqual(calls, [{ action: 'orin', model: id }, { action: 'restore_orin', model: id }]);
+});

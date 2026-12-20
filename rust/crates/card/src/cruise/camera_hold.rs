@@ -284,7 +284,8 @@ impl CruiseCarrot {
         }
         let outside_range = self.lead_outside_range();
         let model_limit = if self.s.apply_model_speed < 0. {
-            self.model_speed_target().filter(|_| inputs.model.is_some())
+            self.model_speed_target(inputs)
+                .filter(|_| inputs.model.is_some())
         } else {
             None
         };
@@ -353,6 +354,7 @@ pub(super) const MOTION_MAX_AGE: f64 = 0.35;
 pub(super) struct SpeedInputs {
     pub(super) nav: Option<NavSample>,
     pub(super) road_limit: i32,
+    pub(super) speed_up_limit: Option<f64>,
     pub(super) model: Option<f64>,
     pub(super) radar: Option<f64>,
     pub(super) motion_clear: bool,

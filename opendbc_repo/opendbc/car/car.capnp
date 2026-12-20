@@ -344,6 +344,7 @@ struct CarState {
     selectionMonoTime @156 :UInt64; # most recent selected-path confirmation monotonic ns
     initialDistance @157 :UInt16; # metres at the first observation
   }
+  parallaxAutoState @158 :UInt8; # 0 idle, 1 section request, 2 paused. Never enables cruise.
 
   struct TeslaTrafficControl {
     available @0 :Bool;
@@ -563,6 +564,7 @@ struct CarControl {
     jerk @9: Float32;  # m/s^3
     aTarget @10: Float32;  # m/s^2
     stopObjectActive @11 :Bool; # synthetic signal-stop object included in the generated SCC packet
+    parallaxActive @12 :Bool; # a verified proposal was used by this control cycle
 
     enum LongControlState @0xe40f3a917d908282{
       off @0;

@@ -57,6 +57,59 @@ pub(super) fn enable_recovery_ssh(paths: &Paths) -> Result<(), Error> {
     Ok(())
 }
 
+/// Replace a /data/etc/localtime link with a copy of the zone it names (a
+/// dangling or foreign link falls back to the saved zone, then UTC).
+fn migrate_localtime(paths: &Paths) {
+    let localtime = paths.data.join("etc/localtime");
+    let Ok(link) = fs::read_link(&localtime) else {
+        return;
+    };
+    let source = localtime_source(paths, &link)
+        .or_else(|| {
+            let name = fs::read_to_string(paths.data.join("params/d/TimezoneName")).ok()?;
+            openpilot_runtime_core::zone_file::resolve(
+                &paths.system.join("usr/share/zoneinfo"),
+                std::path::Path::new(name.trim()),
+            )
+        })
+        .or_else(|| localtime_source(paths, std::path::Path::new("/usr/share/zoneinfo/UTC")));
+    let temporary = openpilot_runtime_core::zone_file::staging(&localtime);
+    let copied = match &source {
+        Some(zone) => Command::new("sudo")
+            .args(["-n", "install", "-m", "0644"])
+            .arg(zone)
+            .arg(&temporary)
+            .status(),
+        None => Command::new("sudo")
+            .args(["-n", "install", "-m", "0644", "/dev/null"])
+            .arg(&temporary)
+            .status(),
+    };
+    let moved = copied.is_ok_and(|status| status.success())
+        && Command::new("sudo")
+            .args(["-n", "mv", "-T"])
+            .arg(&temporary)
+            .arg(&localtime)
+            .status()
+            .is_ok_and(|status| status.success());
+    if moved {
+        println!("localtime: replaced link {} with a file", link.display());
+    } else {
+        let _ = Command::new("sudo")
+            .args(["-n", "rm", "-f"])
+            .arg(&temporary)
+            .status();
+        eprintln!("localtime: could not replace link {}", link.display());
+    }
+}
+
+/// The zone file a localtime link points at, if it is a real zone under
+/// /usr/share/zoneinfo of this system root.
+fn localtime_source(paths: &Paths, link: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = link.strip_prefix("/usr/share/zoneinfo").ok()?;
+    openpilot_runtime_core::zone_file::resolve(&paths.system.join("usr/share/zoneinfo"), name)
+}
+
 pub(super) fn agnos(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
     if !paths.system.join("AGNOS").is_file() {
         return Ok(());
@@ -90,6 +143,13 @@ pub(super) fn agnos(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
         .args(["chmod", "660"])
         .args(&devices)
         .status();
+    // A dangling link or a failed conversion must not cross the OS update boundary.
+    migrate_localtime(paths);
+    if version.trim() != target.version && paths.data.join("etc/localtime").is_symlink() {
+        return Err(Error::Configuration(
+            "cannot migrate AGNOS localtime".into(),
+        ));
+    }
     let confirmation = env::var_os("AGNOS_UPDATE_CONFIRMATION_FILE")
         .map_or_else(|| paths.data.join("agnos-update-confirmed"), Into::into);
     if version.trim() == target.version {
@@ -140,4 +200,34 @@ pub(super) fn agnos(paths: &Paths, stopped: &AtomicBool) -> Result<(), Error> {
         pause(Duration::from_secs(2), stopped);
     }
     Err(Error::Configuration("AGNOS automatic updater stopped three times; inspect agnos-updater-ui.log and use recovery port 6999".into()))
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+    #[test]
+    fn only_real_zone_files_are_copied() {
+        let root = std::env::temp_dir().join(format!("launcher-localtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let zoneinfo = root.join("usr/share/zoneinfo");
+        std::fs::create_dir_all(zoneinfo.join("Asia")).unwrap();
+        std::fs::write(zoneinfo.join("Asia/Seoul"), b"TZif2 seoul").unwrap();
+        std::fs::write(zoneinfo.join("Asia/Fake"), b"not a zone").unwrap();
+        let paths = Paths {
+            system: root.clone(),
+            ..Paths::default()
+        };
+        let source = |link: &str| localtime_source(&paths, std::path::Path::new(link));
+
+        assert_eq!(
+            source("/usr/share/zoneinfo/Asia/Seoul"),
+            Some(zoneinfo.join("Asia/Seoul"))
+        );
+        assert_eq!(source("/usr/share/zoneinfo/Asia/Fake"), None);
+        assert_eq!(source("/usr/share/zoneinfo/Asia/Missing"), None);
+        assert_eq!(source("/usr/share/zoneinfo/../zoneinfo/Asia/Seoul"), None);
+        assert_eq!(source("/etc/somewhere"), None);
+        assert_eq!(source("/usr/share/zoneinfo"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

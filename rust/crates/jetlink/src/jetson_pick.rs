@@ -61,6 +61,42 @@ pub const SPRINGBOK_SHA: &str = "833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0
 const SPRINGBOK_SPEC: &[u8] = include_bytes!("../../../../tools/jetlink/springbok/spec.json");
 const SPRINGBOK_PREFERENCE: &str = "springbok-1-0:";
 
+pub const PARALLAX_ID: &str = "parallax-personal-v3104";
+pub const PARALLAX_NAME: &str = "Parallax Personal 3.10.4";
+pub const PARALLAX_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
+
+/// The signed updater probes the engine before making it available. Do not
+/// upload a file, try LS2 provisioning or accept an older policy on this boot.
+pub(crate) fn parallax_pick(cache: &Path, hello: &Value, parked: bool) -> Result<AppPick, Error> {
+    if !orin_peer(hello)
+        || hello["protocol"] != 2
+        || hello[crate::parallax::CAPABILITY] != crate::parallax::SPEC_SHA
+        || hello["carrot_source_commit"] != crate::parallax::SOURCE
+        || hello["carrot_boot_update_v1"] == true
+        || hello["engine_state"] == "failed"
+        || health_error(hello)
+        || !cached(hello, PARALLAX_SHA)
+    {
+        return Err(Error::Contract(
+            "Parallax Personal 3.10.4 USB engine unavailable",
+        ));
+    }
+    let spec = crate::parallax::spec()?;
+    if !parked
+        && (hello["loaded"] != PARALLAX_SHA
+            || !crate::selection::approved(cache)?.is_some_and(|old| old == spec))
+    {
+        return Err(Error::Contract("park before changing the Orin model"));
+    }
+    Ok(AppPick {
+        model: PARALLAX_ID.into(),
+        name: PARALLAX_NAME.into(),
+        url: String::new(),
+        at: 1.,
+        spec,
+    })
+}
+
 pub const LS2_ID: &str = "ls2-nav-v2-a0";
 pub const LS2_NAME: &str = "LS2 Nav v2 A0";
 pub const LS2_SHA: &str = "27760d1f4b506c4003d8e9a3b802b5c7eb755762c723b09056dbf0f9ad4cc9f7";
@@ -105,7 +141,7 @@ pub(crate) fn springbok_spec() -> Result<ModelSpec, Error> {
     Ok(spec)
 }
 
-fn orin_peer(hello: &Value) -> bool {
+pub(crate) fn orin_peer(hello: &Value) -> bool {
     hello["carrot_host"] == "jetson"
         && hello["backend"] == "trt"
         && crate::physical::legacy_usb_peer(hello)
@@ -174,6 +210,19 @@ pub fn waiting_for_ls2_host(link: &Value) -> bool {
     link["state"] == "loading"
         && link["orin_hello_error"] == true
         && link["orin_ls2_stage"] == "waiting"
+}
+
+pub fn parallax_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
+    if !parked {
+        return Some("orin_park_required");
+    }
+    if link["state"] != "ready" || !ready_usb(link) || link["orin_hello_error"] == true {
+        return Some("parallax_host_required");
+    }
+    if link["orin_parallax_cache_full"] == true {
+        return Some("orin_cache_full");
+    }
+    (link["orin_parallax_ready"] != true).then_some("parallax_host_required")
 }
 
 pub fn springbok_blocked_reason(link: &Value, parked: bool) -> Option<&'static str> {
@@ -408,6 +457,7 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
 
 pub(crate) fn supports_v2(spec: &ModelSpec) -> bool {
     match spec.sha256.as_str() {
+        PARALLAX_SHA => crate::parallax::spec().is_ok_and(|expected| *spec == expected),
         LS2_SHA => ls2_spec().is_ok_and(|expected| same_contract(spec, &expected)),
         SPRINGBOK_SHA => springbok_spec().is_ok_and(|expected| same_contract(spec, &expected)),
         T6W5_SHA => t6w5_spec().is_ok_and(|expected| same_contract(spec, &expected)),
@@ -425,6 +475,13 @@ fn read_preference(cache: &Path) -> std::io::Result<String> {
 }
 
 pub fn read(cache: &Path) -> std::io::Result<String> {
+    if crate::parallax::profile(cache).current {
+        return Ok(PARALLAX_ID.into());
+    }
+    base_choice(cache)
+}
+
+pub fn base_choice(cache: &Path) -> std::io::Result<String> {
     read_preference(cache).map(|value| match value.split_once(':') {
         Some((LS2_ID, _)) => LS2_ID.into(),
         Some((SPRINGBOK_ID, _)) => SPRINGBOK_ID.into(),

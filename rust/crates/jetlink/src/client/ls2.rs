@@ -17,6 +17,14 @@ use std::{
 // Older hosts only list models with valid sidecars. That inventory cannot
 // reveal hidden .plan files, so also check the artifact count when offered.
 const KEEP_PLANS: usize = 6;
+
+pub(super) fn cache_full(hello: &Value, models: &[Value]) -> bool {
+    models.len() >= KEEP_PLANS
+        || hello
+            .get("cached_artifact_count")
+            .is_some_and(|n| n.as_u64().is_none_or(|count| count >= KEEP_PLANS as u64))
+}
+
 pub(super) const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 #[cfg(not(test))]
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -406,11 +414,7 @@ impl<T: Transport> Client<T> {
             return Ok(None);
         }
         let cache = &self.app.as_ref().ok_or(Error::Closed)?.cache;
-        if models.len() >= KEEP_PLANS
-            || hello
-                .get("cached_artifact_count")
-                .is_some_and(|n| n.as_u64().is_none_or(|count| count >= KEEP_PLANS as u64))
-        {
+        if cache_full(hello, models) {
             self.ls2_failed("orin_cache_full");
             return Ok(None);
         }
@@ -459,6 +463,13 @@ impl<T: Transport> Client<T> {
                     .as_array_mut()
                     .ok_or(Error::Closed)?
                     .push(json!(LS2_SHA));
+                // A completed build can fill the last slot before our next HELLO.
+                if let Some(count) = hello["cached_artifact_count"].as_u64() {
+                    hello["cached_artifact_count"] = json!(count.saturating_add(1));
+                }
+                if let Ok(mut status) = self.status.lock() {
+                    super::parallax_inventory(&mut status, hello);
+                }
                 self.ls2_stage("ready");
                 Ok(Some(state))
             }

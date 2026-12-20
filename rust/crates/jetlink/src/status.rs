@@ -75,7 +75,9 @@ pub fn read_fresh(path: &Path, now: f64) -> Value {
 /// Springbok has no map input, even if that old demand is still fresh.
 pub fn noo_model_active(path: &Path, now: f64) -> bool {
     let model = read_fresh(path, now);
-    model["active"] == true && model["sha256"] != crate::jetson_pick::SPRINGBOK_SHA
+    model["active"] == true
+        && model["sha256"] != crate::jetson_pick::SPRINGBOK_SHA
+        && model["sha256"] != crate::jetson_pick::PARALLAX_SHA
 }
 pub fn read_recovery(path: &Path, now: f64) -> Value {
     let value = read_fresh(path, now);
@@ -173,6 +175,7 @@ pub fn model_name(sha256: &str) -> String {
     match sha256 {
         "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec" => "Cinque v2".into(),
         crate::contract::SHA256 => "Native Cinque v3".into(),
+        crate::jetson_pick::PARALLAX_SHA => crate::jetson_pick::PARALLAX_NAME.into(),
         crate::jetson_pick::LS2_SHA => crate::jetson_pick::LS2_NAME.into(),
         crate::jetson_pick::SPRINGBOK_SHA => crate::jetson_pick::SPRINGBOK_NAME.into(),
         crate::jetson_pick::T6W5_SHA => crate::jetson_pick::T6W5_NAME.into(),
@@ -498,6 +501,7 @@ mod freshness_tests {
             (crate::jetson_pick::LS2_SHA, true),
             (crate::jetson_pick::T6W5_SHA, true),
             (crate::jetson_pick::SPRINGBOK_SHA, false),
+            (crate::jetson_pick::PARALLAX_SHA, false),
         ] {
             super::write(
                 &path,

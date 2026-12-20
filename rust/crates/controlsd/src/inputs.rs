@@ -24,6 +24,7 @@ pub struct CarState {
     pub gas: bool,
     pub soft_hold: bool,
     pub carrot_cruise: bool,
+    pub parallax_requested: bool,
     pub cruise_enabled: bool,
     pub cruise_standstill: bool,
     pub cruise: f64,
@@ -55,6 +56,7 @@ pub struct Selfdrive {
 #[derive(Default)]
 pub struct Model {
     pub desired_curvature: f64,
+    pub parallax: Option<Parallax>,
     pub jetlink_latched: bool,
     pub jetlink_lost: bool,
     pub jetlink_validated: bool,
@@ -88,6 +90,13 @@ pub struct Model {
     pub outer_prob: f64,
     pub path_x: Vec<f64>,
     pub path_y: Vec<f64>,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Parallax {
+    pub acceleration: f64,
+    pub curvature: f64,
+    pub stop: bool,
+    pub timestamp_eof: u64,
 }
 #[derive(Default)]
 pub struct LongPlan {
@@ -177,6 +186,7 @@ pub struct Inputs {
     pub torque_checks: bool,
     pub model_checks: bool,
     pub model_fresh: bool,
+    pub parallax_fresh: bool,
     pub carrot_fresh: bool,
     pub stop_object_inputs: bool,
     pub driver_monitoring_alert: u8,

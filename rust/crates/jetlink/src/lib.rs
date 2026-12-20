@@ -12,6 +12,7 @@ pub mod jetson_pick;
 pub mod mobile;
 pub mod model_spec;
 pub mod owner;
+pub mod parallax;
 pub mod park;
 pub mod peer;
 pub mod phase;

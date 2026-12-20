@@ -215,6 +215,7 @@ class VCruiseCarrot:
     self.trafficState = 0
     self.aTarget = 0
     self.nRoadLimitSpeed = 30
+    self._speed_up_limit = 0.
     self.desiredSpeed = 250
     self.road_limit_kph = 30
     self.nRoadLimitSpeed_last = 30
@@ -303,10 +304,18 @@ class VCruiseCarrot:
           cruiseSpeed1 = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
       self._cruise_speed_table = [cruiseSpeed1, cruiseSpeed2, cruiseSpeed3, cruiseSpeed4, cruiseSpeed5]
 
-  def _update_carrot_man(self, sm):
+  def _update_carrot_man(self, sm, stock_limit=0.):
     carrot_man = get_carrot_man(sm)
+    self._speed_up_limit = 0.
     if carrot_man is not None:
       self.nRoadLimitSpeed = carrot_man.nRoadLimitSpeed
+      if self.nRoadLimitSpeed > 0:
+        # Navigation / KISA owns the limit. Events 3–6 alone can retain an old road's limit.
+        if carrot_man.activeCarrot in (1, 2) or carrot_man.externalRouteActive:
+          self._speed_up_limit = self.nRoadLimitSpeed
+        elif math.isfinite(stock_limit) and stock_limit > 0:
+          # Stock CAN and carrotMan can change in either order.
+          self._speed_up_limit = min(stock_limit, self.nRoadLimitSpeed)
       self.desiredSpeed = carrot_man.desiredSpeed
       self.carrot_cmd_index = carrot_man.carrotCmdIndex
       self.carrot_cmd = carrot_man.carrotCmd
@@ -327,7 +336,7 @@ class VCruiseCarrot:
       self.autoCruiseControl_cancel_timer = max(0, self.autoCruiseControl_cancel_timer - 1)
 
     CC = sm['carControl']
-    self._update_carrot_man(sm)
+    self._update_carrot_man(sm, CS.speedLimit if CS.canValid else 0.)
     if sm.alive['longitudinalPlan']:
       lp = sm['longitudinalPlan']
       self.xState = lp.xState
@@ -757,16 +766,12 @@ class VCruiseCarrot:
     # An unavailable road limit is not a zero-speed target for model/road adjustment.
     if self.nRoadLimitSpeed <= 0:
       return v_cruise_kph
-    #if self._pause_auto_speed_up:
-    #  return v_cruise_kph
     if not self._pause_auto_speed_up and self.applyModelSpeed != 0.0:
       model_kph = self.model_v_kph * abs(self.applyModelSpeed)
-      apply_speed = min(model_kph, self.nRoadLimitSpeed * 1.1)
-
       if self.applyModelSpeed < 0.0:
-        v_cruise_kph = min(model_kph, apply_speed)
-      elif v_cruise_kph < apply_speed:
-        v_cruise_kph = apply_speed
+        v_cruise_kph = min(model_kph, self.nRoadLimitSpeed * 1.1)
+      elif self._speed_up_limit > 0:
+        v_cruise_kph = max(v_cruise_kph, min(model_kph, self._speed_up_limit * 1.1))
 
     road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
     if road_limit_kph < 1.0:

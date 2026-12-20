@@ -101,6 +101,7 @@ pub struct Status {
     pub validated: bool,
     pub link_warning: Option<LinkWarning>,
     pub lane_audit: Option<[f32; 7]>,
+    pub parallax: Option<crate::parallax::Action>,
 }
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct LinkWarning {
@@ -287,6 +288,7 @@ impl Runtime {
                 validated: false,
                 link_warning: None,
                 lane_audit: None,
+                parallax: None,
             },
             detail: String::new(),
         })
@@ -309,6 +311,7 @@ impl Runtime {
     }
     fn lost(&mut self, error: impl std::fmt::Display) {
         self.status.lane_audit = None;
+        self.status.parallax = None;
         let active = self.status.decision.source == Source::Jetlink;
         let active_frame = self
             .pending
@@ -468,6 +471,21 @@ impl Runtime {
                     eprintln!("{}", slow_frame_line(frame, &stages));
                 }
                 self.status.frame = frame;
+                self.status.parallax = if !discard
+                    && self.jetson_peer
+                    && sent_by == Source::Jetlink
+                    && self.status.decision.source == Source::Jetlink
+                    && self.status.decision.phase == Phase::Active
+                    && self.status.validated
+                    && self.selected_sha == crate::jetson_pick::PARALLAX_SHA
+                    && frame == self.frame
+                    && elapsed < WARM_FRAME
+                    && self.started.elapsed() < WARM_FRAME
+                {
+                    model.adapter.policy
+                } else {
+                    None
+                };
                 self.status.lane_audit =
                     if !discard && self.jetson_peer && sent_by == Source::Jetlink {
                         model.adapter.lane_audit
@@ -507,7 +525,17 @@ impl Runtime {
         &self.selected_sha
     }
     pub fn begin(&mut self, input: FrameInput, warp: impl FnOnce() -> Result<Vec<u8>, Error>) {
+        self.begin_with_parallax(input, warp, || None);
+    }
+
+    pub fn begin_with_parallax(
+        &mut self,
+        input: FrameInput,
+        warp: impl FnOnce() -> Result<Vec<u8>, Error>,
+        sample: impl FnOnce() -> Option<crate::parallax::Sample>,
+    ) {
         self.status.lane_audit = None;
+        self.status.parallax = None;
         let FrameInput {
             controls,
             frame,
@@ -605,7 +633,6 @@ impl Runtime {
         // received pair and lets the gap show in pose validity. Resetting here
         // cleared the phone's history every few frames whenever its answers
         // took longer than a frame period, and the published path shook.
-        let _ = prepare_only;
         let navigation = if navigation_mode == 2
             && model.client.session.spec.sha256 == crate::jetson_pick::T6W5_SHA
         {
@@ -616,7 +643,7 @@ impl Runtime {
         self.trace.stage("warp");
         let prepared = warp().and_then(|warped| {
             self.trace.stage("pack");
-            let packed = model.adapter.prepare_session(
+            let mut packed = model.adapter.prepare_session(
                 &warped,
                 desire,
                 traffic,
@@ -624,6 +651,10 @@ impl Runtime {
                 &navigation,
                 model.client.session.packed_count(),
             )?;
+            if model.client.session.spec.sha256 == crate::jetson_pick::PARALLAX_SHA && !prepare_only
+            {
+                model.adapter.set_sample(frame, &mut packed, sample());
+            }
             Ok((warped, packed))
         });
         match prepared {
@@ -1059,6 +1090,42 @@ mod tests {
                 roundtrip: Duration::from_millis(elapsed_ms),
                 parse: Duration::ZERO,
             },
+        }
+    }
+
+    #[test]
+    fn parallax_action_only_on_a_valid_current_active_sub_50ms_frame() {
+        for (active, same, elapsed, valid, accept) in [
+            (true, true, 49, true, true),
+            (true, true, 50, true, false),
+            (false, true, 28, true, false),
+            (true, false, 28, true, false),
+            (true, true, 28, false, false),
+        ] {
+            let mut test = TestRuntime::new();
+            let (mut model, _peer) = model();
+            if active {
+                test.activate();
+            }
+            test.submit(FRAME, FRAME_BUDGET_NS);
+            let runtime = &mut test.runtime;
+            runtime.jetson_peer = true;
+            runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
+            runtime.status.validated = valid;
+            runtime.started = Instant::now();
+            if !same {
+                runtime.frame += 1;
+            }
+            model.adapter.policy = Some(crate::parallax::Action {
+                mode: 3,
+                acceleration: 0.2,
+                curvature: 0.003,
+                should_stop: false,
+            });
+            runtime.collect(Ok(complete(model, FRAME, 0, elapsed)), false);
+            assert_eq!(runtime.status.parallax.is_some(), accept);
+            runtime.lost(Error::Closed);
+            assert!(runtime.status.parallax.is_none());
         }
     }
 

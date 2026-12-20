@@ -439,6 +439,7 @@
               "params": [
                 "CruiseEcoControl",
                 "CruiseCoastingPercent",
+                "CarrotCruiseMode",
                 "CarrotCruiseDecel",
                 "CarrotCruiseAtcDecel"
               ]
@@ -1237,6 +1238,29 @@
     },
     {
       "group": "크루즈",
+      "name": "CarrotCruiseMode",
+      "title": "당근크루즈모드",
+      "descr": "0: 기존 방식\n3: Parallax 자동 (실험용). Jetson에서 Parallax를 선택하고 일반 크루즈가 작동 중일 때만 신호 정지와 경로의 회전·분기 구간에서 사용합니다. 조향은 허용된 경우에만 적용합니다. 준비 전이나 오류 시 기존 제어를 사용합니다.",
+      "egroup": "CRUISE",
+      "etitle": "Carrot Cruise Mode",
+      "edescr": "0: Standard\n3: Automatic Parallax (experimental). Requires the Parallax model on Jetson and active cruise. Only for signal stops and guided turns or forks. Steering requires lateral control. Standard control during warm-up or errors.",
+      "cgroup": "巡航设置",
+      "ctitle": "胡萝卜巡航模式",
+      "cdescr": "0: 常规\n3: 自动 Parallax（实验性）。需在 Jetson 上选择 Parallax 且巡航已开启。仅用于信号灯停车、导航转弯和分岔，转向须已获准。准备中或出错时使用常规控制。",
+      "min": 0,
+      "max": 3,
+      "default": 0,
+      "unit": 3,
+      "risk": "high",
+      "control": "segmented",
+      "options": {
+        "ko": ["0 기존", "1 미사용", "2 미사용", "3 자동"],
+        "en": ["0 Standard", "1 Unused", "2 Unused", "3 Auto"],
+        "zh": ["0 常规", "1 未使用", "2 未使用", "3 自动"]
+      }
+    },
+    {
+      "group": "크루즈",
       "name": "CarrotCruiseDecel",
       "title": "당근크루즈감속도x0.01(-1)",
       "descr": "당근크루즈 감속도 지정\n -1:크루즈OFF",
@@ -1932,13 +1956,13 @@
       "group": "버튼설정",
       "name": "LfaButtonMode",
       "title": "LFA버튼작동모드(0)",
-      "descr": "0:일반\n 1:감속정지&Ready\n 2:당근크루즈",
+      "descr": "0:일반\n 1:감속정지&Ready\n 2:당근크루즈 (Parallax 모드 3에서는 짧게 눌러 자동 전환 일시정지·재개)",
       "egroup": "BUTN",
       "etitle": "LFA Button Mode(0)",
-      "edescr": "0:General, 1:Decel&Stop, leadCar ready, 2:CarrotCruise",
+      "edescr": "0:General, 1:Decel&Stop, leadCar ready, 2:CarrotCruise (short press pauses or resumes automatic selection in Parallax mode 3)",
       "cgroup": "按键设置",
       "ctitle": "LFA 按钮模式(0)",
-      "cdescr": "0: 常规, 1: 减速并停止/前车就绪, 2: 胡萝卜巡航",
+      "cdescr": "0: 常规, 1: 减速并停止/前车就绪, 2: 胡萝卜巡航（Parallax 模式 3 下短按暂停或恢复自动切换）",
       "min": 0,
       "max": 2,
       "default": 0,

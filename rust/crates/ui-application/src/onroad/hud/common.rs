@@ -68,10 +68,22 @@ pub fn gear(context: &Context) -> Result<String, crate::Error> {
 pub fn driving_mode(context: &Context) -> Result<(String, u32), crate::Error> {
     let messages = context.messages.borrow();
     let car = messages::car_state(&messages.state)?;
+    let now = (context.now_monotonic)();
+    let auto = car.get_parallax_auto_state();
     let (text, tint) = if car.get_brake_hold_active() {
         ("brake hold", color(255, 0, 0, 230))
     } else if car.get_soft_hold_active() != 0 {
         ("soft hold", color(255, 165, 0, 230))
+    } else if auto == 2 && messages.state.topic("carState")?.fresh(now, 0.15) {
+        return Ok(("PX OFF".into(), color(255, 165, 0, 230)));
+    } else if auto == 1
+        && messages.state.topic("carState")?.fresh(now, 0.15)
+        && messages.state.topic("carControl")?.fresh(now, 0.15)
+        && messages::car_control(&messages.state)?
+            .get_actuators()?
+            .get_parallax_active()
+    {
+        return Ok(("PX AUTO".into(), GREEN));
     } else if car.get_carrot_cruise() != 0 {
         ("carrot", GREEN)
     } else {

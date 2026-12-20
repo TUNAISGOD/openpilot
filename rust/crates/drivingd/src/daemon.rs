@@ -4,7 +4,7 @@ use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    indicator, internal_model, jetlink, noo, noo_aux, parameters,
+    indicator, internal_model, jetlink, noo, noo_aux, parallax, parameters,
     publication::{Output, Publication, Sources},
     state::State,
     usb_selection, Error,
@@ -226,6 +226,7 @@ pub fn run(
     ));
     let mut frame_count = 0u64;
     let mut noo_aux_filter = noo_aux::Filter::default();
+    let mut parallax_sampler = openpilot_jetlink::parallax::SideSampler::default();
     // Set while frames are answered by the peer model only.
     let mut internal_stale = false;
     let mut standby = standby::Standby::default();
@@ -430,7 +431,29 @@ pub fn run(
             Some("not_in_t6w5_session")
         };
         let mut shared_warp = false;
-        external.begin(
+        // No additional image copies or sensor work on other Jetlink models.
+        let parallax_motion = || {
+            if dropped.prepare_only
+                || !calibration.seen()
+                || extra.is_none()
+                || main_wide
+                || !standby_frame.fresh(noo_aux::boot_ns())
+                || !params
+                    .get_scalar_or_default("CarrotCruiseMode", |b| b == b"3")
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+            parallax::motion(
+                &subscribers.state,
+                &sources,
+                frame.metadata,
+                extra_frame.metadata,
+                process::monotonic(),
+            )
+        };
+        let mut parallax_requested = false;
+        external.begin_with_parallax(
             openpilot_jetlink::runtime::FrameInput {
                 controls,
                 frame: frame.metadata.frame_id,
@@ -453,6 +476,18 @@ pub fn run(
                     .map_err(|error| openpilot_jetlink::Error::Native(error.to_string()));
                 shared_warp = standby_session && warped.is_ok();
                 warped
+            },
+            || {
+                let motion = parallax_motion()?;
+                let layout = extra_frame.buffer.layout;
+                let sample = parallax_sampler.sample(
+                    motion,
+                    extra_frame.buffer.bytes(),
+                    [layout.width, layout.height, layout.stride],
+                    calibration.extra(),
+                )?;
+                parallax_requested = motion.mode == 3;
+                Some(sample)
             },
         );
         jetlink::persist(&params, &mut external_stored, &external.status)?;
@@ -783,12 +818,21 @@ pub fn run(
             let native_standby =
                 (standby_handoff && model_valid).then_some(frame.metadata.frame_id);
             let standby_guard = standby_configured && external.selected_sha() == T6W5_SHA;
+            let parallax = (external.selected_sha()
+                == openpilot_jetlink::jetson_pick::PARALLAX_SHA)
+                .then(|| {
+                    parallax_requested
+                        && external.status.parallax.is_some()
+                        && parallax_motion().is_some_and(|motion| motion.mode == 3)
+                        && start.elapsed() < WARM_FRAME
+                });
             jetlink::publication(
                 &mut messages,
                 &external.status,
                 fresh,
                 native_standby,
                 standby_guard,
+                parallax,
             )?;
             publishers.send(
                 "modelV2",

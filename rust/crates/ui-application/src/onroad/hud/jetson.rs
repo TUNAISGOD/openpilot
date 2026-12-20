@@ -135,6 +135,7 @@ fn metric(value: Option<f64>, limit: f64, prefix: &str, suffix: &str) -> (String
 
 fn connected_label(sha: &str, big: bool) -> String {
     match sha {
+        jetson_pick::PARALLAX_SHA => "jetSON Parallax".into(),
         jetson_pick::LS2_SHA => MICI_LS2_LABEL.into(),
         jetson_pick::SPRINGBOK_SHA => MICI_SPRINGBOK_LABEL.into(),
         jetson_pick::T6W5_SHA if !big => MICI_T6W5_LABEL.into(),
@@ -441,6 +442,10 @@ mod tests {
         );
         for big in [false, true] {
             assert_eq!(connected_label(jetson_pick::LS2_SHA, big), "LS2N A0");
+            assert_eq!(
+                connected_label(jetson_pick::PARALLAX_SHA, big),
+                "jetSON Parallax"
+            );
             assert_eq!(
                 connected_label(jetson_pick::SPRINGBOK_SHA, big),
                 "Springbok"

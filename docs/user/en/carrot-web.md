@@ -279,6 +279,15 @@ on the internal model. N16 KR v8 needs its engine already prepared in the Jetson
 the comma does not download or send it. N16 KR T6w5 is a Jetson USB model and becomes selectable once its engine
 passes verification on the Jetson. Springbok requires a prebuilt engine on the Jetson. Select it while parked and check the running model after USB reconnect and warmup. If initial inference fails, the next parked connection attempts to restore the previous selection.
 A saved internal T6w5 selection falls back to CD210 on the next drive.
+
+**LS2 Nav v2 A0** accepts a map and navigation commands. Select its prepared engine while parked and check the running model on the connection card.
+
+**Parallax Personal 3.10.4** is an optional experimental model for Jetson Orin USB. Park and disengage, select it under **Jetson model**, then restart the comma and Jetson together. The first setup may download about 836 MB for the signed runtime and model and prepare a TensorRT engine. Keep both devices powered, connected to the internet and parked until the connection card shows the running model. Parallax does not accept NOO map or command inputs. **Cruise → Carrot Cruise Mode** defaults to 0 for standard control. Select experimental automatic mode 3 separately.
+
+The USB host must report its engine inventory and support signed boot updates or already have the official runtime and engine. Setup is blocked if a new engine is needed and the host reports six or more engines. **Custom NX4 hosts** should have their V8 recovery package ready. The official Jetson runtime lacks the custom CCNC lane and nearby vehicle processing patch. Restoring the previous model does not reinstall this patch.
+
+Use **Restore previous Jetson choice** while parked to return to your saved model, including LS2. This also works when the Jetson is unavailable. Cancelling before the first restart leaves the original selection in effect. After activation, restart both devices together and check the running model. In-vehicle latency and driving behavior remain unverified.
+
 "Sent to Jetlink host" shows the choice; the connection card below
 shows the model the Jetson actually loaded (checked by hash). Before the reconnect the choice reads
 "waiting for reconnect". On the comma four driving screen, three lines beside the clock show the connected
