@@ -7,6 +7,11 @@ use openpilot_can::Packet;
 use openpilot_cereal::car_capnp::car_state;
 
 impl Vehicle for Interface {
+    fn set_carrot_decel(&mut self, policy: crate::core::CarrotDecel) {
+        if let Self::Hyundai(vehicle) = self {
+            vehicle.controller.jerk.carrot_decel = policy;
+        }
+    }
     fn set_speedcam_context(&mut self, engaged: bool, cruise_kph: f64) {
         if let Self::Hyundai(vehicle) = self {
             vehicle.state.speedcam_engaged = engaged;

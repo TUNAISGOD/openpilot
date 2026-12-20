@@ -1,4 +1,5 @@
 use super::{limits, Error};
+use crate::core::CarrotDecel;
 use openpilot_cereal::car_capnp::car_control::actuators::LongControlState;
 use openpilot_control_policy::math::clip;
 use std::collections::VecDeque;
@@ -12,6 +13,7 @@ pub struct HyundaiJerk {
     pub band_lower: f64,
     pub carrot_cruise: u8,
     pub carrot_accel: f64,
+    pub carrot_decel: CarrotDecel,
     history: VecDeque<f64>,
     error_values: [f64; 40],
 }
@@ -26,6 +28,7 @@ impl Default for HyundaiJerk {
             band_lower: 0.,
             carrot_cruise: 1,
             carrot_accel: 0.,
+            carrot_decel: CarrotDecel::Standard,
             history: VecDeque::with_capacity(50),
             error_values: [0.; 40],
         }
@@ -123,10 +126,21 @@ impl HyundaiJerk {
             i.decel
         };
         self.carrot_cruise = 0;
-        // Never replace an applied PX command with the fixed Carrot deceleration.
+        // Check the final, possibly guarded command as well as the plan.
+        let allow_fixed = match self.carrot_decel {
+            CarrotDecel::Standard => true,
+            CarrotDecel::PreserveBraking => false,
+            CarrotDecel::PositiveOnly => {
+                i.accel.is_finite()
+                    && i.accel > 0.
+                    && i.target_accel.is_finite()
+                    && i.target_accel > 0.
+            }
+        };
         if i.carrot_cruise > 0
             && !i.override_active
             && !i.parallax_active
+            && allow_fixed
             && !i.soft_hold
             && !i.stopping
             && i.speed > 10. / 3.6
@@ -139,6 +153,9 @@ impl HyundaiJerk {
             } else {
                 self.carrot_cruise = 2;
                 self.carrot_accel = i.accel.min(-decel * 0.01).max(self.carrot_accel - 0.01);
+                if self.carrot_decel == CarrotDecel::PositiveOnly {
+                    self.carrot_accel = self.carrot_accel.min(i.accel).min(i.target_accel);
+                }
             }
         }
         if self.carrot_cruise == 0 {
@@ -169,6 +186,46 @@ pub fn source_float_sum(values: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_parallax_dropout_never_replaces_braking_with_the_previous_acceleration() {
+        for (decel, atc_decel) in [(60., -1.), (-1., 60.), (-1., -1.)] {
+            let mut jerk = HyundaiJerk::default();
+            let frame = |active, target, accel| CruiseInput {
+                decel,
+                atc_decel,
+                atc_distance: 100.,
+                carrot_cruise: 1,
+                override_active: false,
+                parallax_active: active,
+                soft_hold: false,
+                stopping: false,
+                speed: 15.,
+                target_accel: target,
+                accel,
+                measured_accel: 0.6,
+            };
+            jerk.check_cruise(frame(true, 0.6, 0.6));
+            assert_eq!(jerk.carrot_accel, 0.6);
+            jerk.carrot_decel = CarrotDecel::PreserveBraking;
+            for accel in [-3., 0., 0.6] {
+                jerk.check_cruise(frame(false, accel, accel));
+                assert_eq!(jerk.carrot_cruise, 0);
+            }
+            // The final command can disagree with the sampled positive plan.
+            jerk.carrot_decel = CarrotDecel::PositiveOnly;
+            for (target, accel) in [(0.6, -3.), (-3., 0.6), (0.6, 0.), (0.6, f64::NAN)] {
+                jerk.check_cruise(frame(false, target, accel));
+                assert_eq!(jerk.carrot_cruise, 0);
+            }
+            jerk.check_cruise(frame(false, 0.3, 0.2));
+            assert_eq!(
+                jerk.carrot_cruise,
+                if decel.max(atc_decel) < 0. { 1 } else { 2 }
+            );
+            assert!(jerk.carrot_accel <= 0.2);
+        }
+    }
 
     #[test]
     fn parallax_only_suppresses_fixed_deceleration_on_applied_frames() {

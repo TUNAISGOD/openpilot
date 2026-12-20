@@ -303,6 +303,67 @@ fn press(c: &mut super::super::CruiseCarrot, kind: Type, enabled: bool) -> f64 {
 }
 
 #[test]
+fn manual_fallback_requires_current_positive_control_and_plan_without_stop_or_fcw() {
+    use super::super::pedals::tests::cruise;
+    use crate::core::{CarrotDecel::*, StateTail};
+    use openpilot_cereal::car_capnp::car_control::h_u_d_control::VisualAlert;
+
+    for (target, pid, stop, fcw, hud_fcw, expected) in [
+        (0.4, 0.3, false, false, false, PositiveOnly),
+        (-3., 0.3, false, false, false, PreserveBraking),
+        (0.4, -3., false, false, false, PreserveBraking),
+        (0.4, 0.3, true, false, false, PreserveBraking),
+        (0.4, 0.3, false, true, false, PreserveBraking),
+        (0.4, 0.3, false, false, true, PreserveBraking),
+        (f32::NAN, 0.3, false, false, false, PreserveBraking),
+    ] {
+        let mut sm = scene(10., 0, 1, true);
+        let now = 10.05;
+        sm.update(
+            now,
+            &[
+                packet(now, |e| {
+                    let mut plan = e.init_longitudinal_plan();
+                    plan.set_a_target(target);
+                    plan.set_should_stop(stop);
+                    plan.set_fcw(fcw);
+                }),
+                packet(now, |e| {
+                    let mut cc = e.init_car_control();
+                    cc.set_enabled(true);
+                    cc.set_long_active(true);
+                    if hud_fcw {
+                        cc.reborrow()
+                            .init_hud_control()
+                            .set_visual_alert(VisualAlert::Fcw);
+                    }
+                    let mut a = cc.init_actuators();
+                    a.set_a_target(0.4);
+                    a.set_accel(pid);
+                }),
+            ],
+        )
+        .unwrap();
+        let mut c = cruise();
+        c.s.carrot_cruise_active = true;
+        for mode in [0, 1, 2, 3] {
+            c.parallax.configure(mode, &sm, now);
+            let manual = matches!(mode, 1 | 2);
+            assert_eq!(
+                c.carrot_decel(&sm, now),
+                if manual { expected } else { Standard }
+            );
+            assert_eq!(
+                c.carrot_decel(&sm, now + 0.2),
+                if manual { PreserveBraking } else { Standard }
+            );
+        }
+        c.parallax.configure(2, &scene(11., 0, 1, false), 11.);
+        assert_eq!(c.carrot_decel(&sm, now), Standard);
+    }
+}
+
+#[test]
 fn manual_parallax_toggles_without_engaging_and_keeps_speed_adjustments() {
     use super::super::{pedals::tests::cruise, Number};
     for mode in [1, 2] {

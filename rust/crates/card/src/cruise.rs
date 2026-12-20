@@ -535,6 +535,16 @@ impl CruiseCarrot {
     }
 }
 impl StateTail for CruiseCarrot {
+    fn carrot_decel(&self, sm: &State, now: f64) -> crate::core::CarrotDecel {
+        use crate::core::CarrotDecel;
+        if !self.s.carrot_cruise_active || !self.parallax.manual() {
+            CarrotDecel::Standard
+        } else if parallax::protect_braking(sm, now) {
+            CarrotDecel::PreserveBraking
+        } else {
+            CarrotDecel::PositiveOnly
+        }
+    }
     fn cruise_speed_kph(&self) -> f64 {
         self.s.v_cruise_kph.value
     }

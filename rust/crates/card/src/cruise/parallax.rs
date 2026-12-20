@@ -93,6 +93,35 @@ impl Selection {
     }
 }
 
+pub(super) fn protect_braking(sm: &State, now: f64) -> bool {
+    use openpilot_cereal::car_capnp::car_control::h_u_d_control::VisualAlert;
+    // A rejected PX proposal (including FCW) clears parallaxActive. Only
+    // permit a fixed-decel fallback on fresh, positive plan and PID inputs.
+    let Some(event::LongitudinalPlan(Ok(plan))) =
+        fresh(sm, "longitudinalPlan", now, 0.15).and_then(|e| e.which().ok())
+    else {
+        return true;
+    };
+    let Some(event::CarControl(Ok(control))) =
+        fresh(sm, "carControl", now, 0.15).and_then(|e| e.which().ok())
+    else {
+        return true;
+    };
+    let positive = |a: f32| a.is_finite() && a > 0.;
+    plan.get_fcw()
+        || plan.get_should_stop()
+        || !positive(plan.get_a_target())
+        || !control.get_enabled()
+        || !control.get_long_active()
+        || !control.get_hud_control().is_ok_and(|hud| {
+            hud.get_visual_alert()
+                .is_ok_and(|alert| alert != VisualAlert::Fcw)
+        })
+        || !control
+            .get_actuators()
+            .is_ok_and(|a| positive(a.get_a_target()) && positive(a.get_accel()))
+}
+
 #[derive(Clone, Copy)]
 struct Guidance {
     session: u64,

@@ -111,6 +111,7 @@ impl Card {
             )?;
         }
         tail.project(state.reborrow())?;
+        vehicle.set_carrot_decel(tail.carrot_decel(io.subscribers(), tail_now));
         vehicle.set_soft_hold(state.reborrow_as_reader().get_soft_hold_active());
         vehicle.commit_state(state.reborrow_as_reader())?;
         let state_done = io.monotonic_ns();

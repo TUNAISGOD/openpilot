@@ -152,6 +152,16 @@ pub struct SettingsFlags {
     pub experimental: bool,
 }
 
+/// The same verified cruise selection must govern both the published request
+/// and the vehicle's fixed-deceleration fallback on this tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarrotDecel {
+    #[default]
+    Standard,
+    PositiveOnly,
+    PreserveBraking,
+}
+
 pub trait Vehicle {
     fn take_param_writes(&mut self) -> Vec<(String, Vec<u8>)> {
         Vec::new()
@@ -178,6 +188,7 @@ pub trait Vehicle {
         Vec::new()
     }
     fn set_speedcam_context(&mut self, _engaged: bool, _cruise_kph: f64) {}
+    fn set_carrot_decel(&mut self, _policy: CarrotDecel) {}
     fn speedcam_gas_tok_consumed(&self) -> bool {
         false
     }
@@ -197,6 +208,9 @@ pub trait Vehicle {
     fn set_soft_hold(&mut self, active: i16);
 }
 pub trait StateTail {
+    fn carrot_decel(&self, _sm: &State, _now: f64) -> CarrotDecel {
+        CarrotDecel::Standard
+    }
     fn cruise_speed_kph(&self) -> f64 {
         0.
     }
