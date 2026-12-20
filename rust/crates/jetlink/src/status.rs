@@ -224,6 +224,12 @@ pub struct Diagnostics {
     pub reason: String,
     pub addresses: Vec<String>,
     pub temp_c: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan_rpm: Option<u64>,
     pub active: bool,
     pub fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +256,9 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         reason: String::new(),
         addresses: Vec::new(),
         temp_c: None,
+        gpu_percent: None,
+        power_w: None,
+        fan_rpm: None,
         active: truth(&model["active"]),
         fresh: false,
         transport: link["transport"]
@@ -328,6 +337,30 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
     {
         result.temp_c = Some(health["temp_c"].clone());
     }
+    // Sensor and health samples are taken independently. Require both to be
+    // fresh, using the current USB peer rather than the saved HELLO.
+    let sensors = &link["telemetry"]["carrot_sensors"];
+    if link["transport"] == "usb"
+        && link["peer"]["carrot_host"] == "jetson"
+        && matches!(result.state.as_str(), "ready" | "loading")
+        && health["age_s"]
+            .as_f64()
+            .is_some_and(|v| (0. ..3.).contains(&v))
+        && link["telemetry_updated"]
+            .as_f64()
+            .zip(sensors["age_s"].as_f64())
+            .is_some_and(|(updated, age)| {
+                (0. ..3.).contains(&age) && (0. ..3.).contains(&(now - updated + age))
+            })
+    {
+        result.gpu_percent = sensors["gpu_percent"]
+            .as_f64()
+            .filter(|v| (0. ..=100.).contains(v));
+        result.power_w = sensors["power_w"]
+            .as_f64()
+            .filter(|v| (0. ..=200.).contains(v));
+        result.fan_rpm = sensors["fan_rpm"].as_u64().filter(|v| *v <= 50_000);
+    }
     if let Some(entries) = health["addresses"].as_array() {
         for entry in entries.iter().take(8) {
             let address = entry["address"]
@@ -399,6 +432,64 @@ pub fn write(path: &Path, value: &Value) -> std::io::Result<()> {
 #[cfg(test)]
 mod freshness_tests {
     use super::fresh;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn web_sensors_need_current_usb_jetson_and_both_sample_ages() {
+        let saved = json!({"peer":{"carrot_host":"jetson"},"transport":"usb"});
+        let mut link = json!({
+            "peer": saved["peer"], "transport":"usb", "state":"ready", "telemetry_updated":100.,
+            "telemetry":{
+                "carrot_health":{"age_s":0.25,"temp_c":51.5,"severity":"ok"},
+                "carrot_sensors":{"age_s":0.5,"gpu_percent":73.4,"power_w":12.25,"fan_rpm":3012}
+            }
+        });
+        let display =
+            |link: &Value, now| json!(super::diagnostics(&saved, link, &Value::Null, now));
+        let metrics = |link: &Value, now| {
+            let value = display(link, now);
+            json!([value["gpu_percent"], value["power_w"], value["fan_rpm"]])
+        };
+        let hidden = json!([null, null, null]);
+        assert_eq!(metrics(&link, 102.49), json!([73.4, 12.25, 3012]));
+        assert_eq!(metrics(&link, 102.5), hidden);
+        assert_eq!(display(&link, 102.5)["temp_c"], 51.5);
+        for (key, value) in [
+            ("transport", json!("tcp")),
+            ("peer", json!({"carrot_host":"mac"})),
+            ("peer", json!({"backend":"trt","device":"Orin"})),
+            ("state", json!("waiting")),
+            ("state", json!("disconnected")),
+        ] {
+            let mut other = link.clone();
+            other[key] = value;
+            assert_eq!(metrics(&other, 100.), hidden);
+        }
+        link["state"] = json!("loading");
+        link["telemetry"]["carrot_sensors"] =
+            json!({"age_s":0.,"gpu_percent":0,"power_w":0,"fan_rpm":0});
+        assert_eq!(metrics(&link, 100.), json!([0., 0., 0]));
+        link["telemetry"]["carrot_health"]["age_s"] = json!(2.5);
+        assert_eq!(metrics(&link, 100.5), hidden);
+        link["telemetry"]["carrot_health"]["age_s"] = json!(0.);
+        for age in [
+            json!(null),
+            json!(-0.1),
+            json!("0"),
+            json!(false),
+            json!(3.),
+        ] {
+            link["telemetry"]["carrot_sensors"]["age_s"] = age;
+            assert_eq!(metrics(&link, 100.5), hidden);
+        }
+        link["telemetry"]["carrot_sensors"] =
+            json!({"age_s":0.,"gpu_percent":101,"power_w":20.,"fan_rpm":50001});
+        assert_eq!(metrics(&link, 100.), json!([null, 20., null]));
+        link["telemetry"]["carrot_sensors"] =
+            json!({"age_s":0.,"gpu_percent":true,"power_w":"12","fan_rpm":-1});
+        assert_eq!(metrics(&link, 100.), hidden);
+    }
+
     #[test]
     fn a_live_springbok_session_does_not_inherit_the_noo_badge() {
         let cache = tempfile::tempdir().unwrap();
@@ -417,8 +508,6 @@ mod freshness_tests {
             assert!(!super::noo_model_active(&path, 105.));
         }
     }
-    use serde_json::json;
-
     #[test]
     fn ls2_status_uses_the_registered_orin_name() {
         assert_eq!(

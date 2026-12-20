@@ -1,8 +1,9 @@
 "use strict";
-import { hostModelName, renderLibrary } from "./model_library.js";
+import { hostModelName, renderLibrary, SENSOR_EXPIRY_MS } from "./model_library.js";
 
 const POLL_INTERVAL_MS = 2000;
 let pollTimer = null;
+let temperatureExpiry;
 let lastStatus = null;
 let restartPending = false;
 
@@ -150,7 +151,20 @@ function modelDisplayTitle(status, fallbackTitle = t("title")) {
 
 function render(status = lastStatus) {
   renderStatus(status);
-  renderLibrary(status?.library, false, status?.jetlink);
+  // A language-only repaint is not a new sensor sample.
+  const sampled = arguments.length > 0;
+  const host = status?.jetlink;
+  if (sampled) {
+    clearTimeout(temperatureExpiry);
+    if (host?.fresh === true && Number.isFinite(host.temp_c)) {
+      // A stalled fetch never reaches refresh's error handler. Expire the
+      // cached temperature too, so a language change cannot bring it back.
+      temperatureExpiry = setTimeout(() => {
+        if (lastStatus === status) renderStatus({ ...status, jetlink: { ...host, fresh: false } });
+      }, SENSOR_EXPIRY_MS);
+    }
+  }
+  renderLibrary(status?.library, false, host, sampled);
 }
 
 function renderStatus(status) {
@@ -213,7 +227,7 @@ function renderStatus(status) {
       !status.available ? "" : title,
       !status.available ? "" : connection,
       `${t("host_ip")}: ${(host.addresses || []).join(", ") || t("host_no_ip")}`,
-      Number.isFinite(host.temp_c) ? `${host.temp_c.toFixed(1)} °C` : "",
+      host.fresh !== false && Number.isFinite(host.temp_c) ? `${host.temp_c.toFixed(1)} °C` : "",
       host.reason ? hostReason(host.reason) : "",
     ].filter(Boolean).join(" · ");
     if (!status.available) document.getElementById("egpuModelTitle").textContent = title;

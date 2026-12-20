@@ -2,14 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderLibrary } from '../src/features/tools/model_library.js';
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.events = {}; }
+  constructor(tag) { this.tag = tag; this.textContent = ''; this.children = []; this.dataset = {}; this.events = {}; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute() {}
   showModal() { this.open = true; }
   close() { this.open = false; }
   addEventListener(name, callback) { this.events[name] = callback; }
-  querySelector(tag) { return this.children.find(e => e.tag === tag) || this.children.map(e => e.querySelector?.(tag)).find(Boolean); }
+  querySelector(tag) { return this.children.find(e => e.tag === tag || '.' + e.className === tag) || this.children.map(e => e.querySelector?.(tag)).find(Boolean); }
+}
+function rows(editor) {
+  return editor.children.flatMap(e => e.tag === 'section' || e.tag === 'details' ? e.children : [e]);
+}
+function cardSelect(editor, kind = 'internal') {
+  return editor.children.find(e => e.dataset.kind === kind).querySelector('select');
 }
 function setupDocument() {
   const elements = new Map();
@@ -113,11 +119,11 @@ test('shows the model a Jetlink host runs or prepares and the pick sent to it', 
   const { root, editor } = setupDocument();
   const host = { sha256: 'f'.repeat(64), preparation: null };
   renderLibrary({ ...data, app_pick: { model: 'n16' } }, true, host);
-  const lines = editor.children.map(x => x.textContent || '');
+  const lines = rows(editor).map(x => x.textContent || '');
   assert.ok(lines.some(x => x === 'Jetlink host running: Flip Flop · NOO not supported'));
   assert.ok(lines.some(x => x === 'Sent to Jetlink host: N16 Nav'));
   renderLibrary(data, true, { ...host, preparation: { stage: 'upload', fraction: 0.5, message: 'Uploading' } });
-  assert.ok(editor.children.some(x => x.textContent === 'Jetlink host preparing: Flip Flop · NOO not supported · Uploading · 50%'));
+  assert.ok(rows(editor).some(x => x.textContent === 'Jetlink host preparing: Flip Flop · NOO not supported · Uploading · 50%'));
   // A phone or tablet switches while parked: its state shows without opening the dialog.
   renderLibrary({ ...data, reboot_required: false }, true, host);
   assert.equal(root.querySelector('p').textContent, 'Internal model: CD210 · Jetlink host running: Flip Flop · NOO not supported');
@@ -134,14 +140,14 @@ test('internal model choice lists CD210 and Cheddar and saves with the internal 
     return { library: { ...data, internal_model: { ...internal_model, selected: body.model } } };
   };
   renderLibrary({ ...data, reboot_required: false, internal_model });
-  const internal = editor.querySelector('select');
+  const internal = cardSelect(editor);
   assert.deepEqual(internal.children.map(x => x.value), ['cd210', 'cheddar']);
   assert.equal(internal.value, 'cd210');
   assert.match(root.querySelector('p').textContent, /^Internal model: CD210/);
   internal.value = 'cheddar';
   await internal.events.change();
   assert.deepEqual(calls, [['/api/egpu/model/library', { action: 'internal', model: 'cheddar' }]]);
-  assert.equal(editor.querySelector('select').value, 'cheddar');
+  assert.equal(cardSelect(editor).value, 'cheddar');
   assert.match(root.querySelector('p').textContent, /Internal model: Cheddar/);
   assert.equal(editor.dataset.busy, undefined);
 });
@@ -150,7 +156,7 @@ test('internal model shows what the last drive ran, including a Cheddar load fai
   const old = globalThis.document;
   t.after(() => { globalThis.document = old; });
   const models = [{ id: 'cd210', name: 'CD210' }, { id: 'cheddar', name: 'Cheddar' }];
-  const texts = editor => editor.children.filter(e => e.tag === 'p').map(e => e.textContent);
+  const texts = editor => rows(editor).filter(e => e.tag === 'p').map(e => e.textContent);
   let { root, editor } = setupDocument();
   renderLibrary({ ...data, reboot_required: false, internal_model: { selected: 'cheddar', models,
     last: { selected: 'cheddar', running: 'cd210', error: 'model files: missing' } } });
@@ -175,7 +181,7 @@ test('internal model choices include POPv2 and an uninstalled model is not selec
     { id: 'popv2', name: 'POPv2', available: true }];
   renderLibrary({ ...data, reboot_required: false, internal_model: { selected: 'popv2', models,
     last: { selected: 'popv2', running: 'cd210', error: 'model files: missing' } } });
-  const select = editor.querySelector('select');
+  const select = cardSelect(editor);
   assert.deepEqual(select.children.map(x => x.value), ['cd210', 'cheddar', 'popv2']);
   assert.equal(select.children[1].disabled, true);
   assert.match(select.children[1].textContent, /not installed/);
@@ -197,9 +203,9 @@ test('Scarab requires a QCOM package, saves only the internal pick and reports C
     internal.selected = body.model;
     return { library };
   };
-  const select = () => editor.querySelector('select');
+  const select = () => cardSelect(editor);
   const summary = () => root.querySelector('p').textContent;
-  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  const lines = () => rows(editor).map(e => e.textContent).join(' ');
   renderLibrary(library);
   assert.equal(select().children[1].disabled, true);
   assert.match(select().children[1].textContent, /Scarab 1.0 · NOO not supported .*QCOM package missing or invalid/);
@@ -213,8 +219,8 @@ test('Scarab requires a QCOM package, saves only the internal pick and reports C
   await select().events.change();
   assert.deepEqual(calls, [{ action: 'internal', model: 'scarab' }]);
   assert.match(summary(), /CD210 · Scarab 1.0 applies at the next ignition/);
-  const external = editor.children.filter(e => e.tag === 'label').slice(1).map(e => e.children[0]);
-  assert.deepEqual(external.map(e => e.value), ['flip-flop', 'springbok-1-0']);
+  const external = rows(editor).filter(e => e.tag === 'label').slice(0, 2).map(e => e.children[0]);
+  assert.deepEqual(external.map(e => e.value), ['springbok-1-0', 'flip-flop']);
   assert.ok(external.every(e => !e.children.some(option => option.value === 'scarab')));
   internal.last = { selected: 'scarab', running: 'scarab' };
   renderLibrary(library);
@@ -234,7 +240,7 @@ test('Orin trial selection and rollback use the dedicated host preference', asyn
     calls.push(body);
     return { library: { ...data, orin_model: body.model } };
   };
-  const selector = () => editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  const selector = () => cardSelect(editor, 'jetson');
   renderLibrary({ ...data, orin_model: 'default' });
   for (const id of ['n16-kr-v8', 'n16', 'default']) {
     const select = selector();
@@ -250,13 +256,13 @@ test('USB selection updates immediately while the host still serves the old mode
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
   const library = { ...data, orin_model: 'n16', app_pick: { model: 'n16' } };
-  const host = { state: 'ready', severity: 'ok', sha256: '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a' };
+  const host = { state: 'ready', transport: 'usb', label: 'jetSON', severity: 'ok', sha256: '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a' };
   globalThis.postJson = async (_url, body) => ({ library: { ...library, orin_model: body.model } });
   renderLibrary(library, true, host);
-  const select = editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  const select = cardSelect(editor, 'jetson');
   select.value = 'n16-kr-v8';
   await select.events.change();
-  const lines = () => editor.children.map(e => e.textContent);
+  const lines = () => rows(editor).map(e => e.textContent);
   assert.ok(lines().includes('Sent to Jetlink host: N16 KR v8 · waiting for reconnect'));
   assert.ok(lines().includes('Jetlink host running: N16 Nav · NOO supported'));
   assert.ok(!lines().includes('Sent to Jetlink host: N16 Nav'));
@@ -289,8 +295,8 @@ test('T6w5 is selectable only via Orin USB after its engine is ready', async t =
     if (body.action === 'orin') library.orin_model = body.model;
     return { library };
   };
-  const internal = () => editor.querySelector('select');
-  const orin = () => editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  const internal = () => cardSelect(editor);
+  const orin = () => cardSelect(editor, 'jetson');
   renderLibrary(library);
   assert.deepEqual(internal().children.map(option => option.value), ['cd210', 'dtr6']);
   assert.equal(orin().children[1].disabled, true);
@@ -311,9 +317,9 @@ test('T6w5 is selectable only via Orin USB after its engine is ready', async t =
   assert.deepEqual(calls, [{ action: 'orin', model: id }]);
   assert.equal(orin().value, id);
   assert.equal(internal().value, 'cd210');
-  assert.ok(editor.children.some(e => e.textContent.includes(`${name} · waiting for reconnect`)));
-  assert.ok(editor.children.some(e => e.textContent.includes('only through Jetson USB')));
-  assert.ok(editor.children.some(e => e.textContent.includes('NOO mode 2')));
+  assert.ok(rows(editor).some(e => e.textContent.includes(`${name} · waiting for reconnect`)));
+  assert.ok(rows(editor).some(e => e.textContent.includes('only through Jetson USB')));
+  assert.ok(rows(editor).some(e => e.textContent.includes('NOO mode 2')));
 
   orin().value = 'n16-kr-v8';
   await orin().events.change();
@@ -344,11 +350,10 @@ test('Springbok is Orin-only and shows NOO and the reason selection is blocked',
     library.orin_model = body.model;
     return { library };
   };
-  const selector = title => editor.children.find(e => e.tag === 'label' && e.textContent.includes(title)).children[0];
-  const orin = () => selector('Orin USB');
-  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  const orin = () => cardSelect(editor, 'jetson');
+  const lines = () => rows(editor).map(e => e.textContent).join(' ');
   renderLibrary(library);
-  for (const select of [selector('Internal model'), selector('Model')]) {
+  for (const select of [cardSelect(editor), cardSelect(editor, 'egpu')]) {
     assert.ok(!select.children.some(option => option.value === id));
     select.value = id;
     await select.events.change();
@@ -389,7 +394,7 @@ test('Springbok is Orin-only and shows NOO and the reason selection is blocked',
   assert.match(lines(), /Saved Jetson choice: Springbok 1.0 · waiting for reconnect/);
   assert.match(lines(), /NOO not supported/);
 
-  const host = { state: 'ready', transport: 'usb', sha256 };
+  const host = { state: 'ready', transport: 'usb', label: 'jetSON', sha256 };
   for (const change of [{ transport: 'tcp' }, { sha256: 'f'.repeat(64) }, { severity: 'error' }, { state: 'loading' }]) {
     renderLibrary(library, false, { ...host, ...change });
     assert.match(lines(), /waiting for reconnect/);
@@ -420,14 +425,14 @@ test('a cached LS2 can be selected directly while N16 is loading without claimin
     calls.push(body);
     return { library: { ...library, orin_model: body.model } };
   };
-  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  const lines = () => rows(editor).map(e => e.textContent).join(' ');
   renderLibrary(library, true, host);
-  const select = editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  const select = cardSelect(editor, 'jetson');
   assert.equal(select.value, 'n16');
   assert.equal(select.children[1].disabled, false);
   assert.equal(editor.querySelector('button'), undefined);
   renderLibrary(library, false, { ...host, preparation: { stage: 'load', fraction: 0.75 } });
-  assert.equal(editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0], select);
+  assert.equal(cardSelect(editor, 'jetson'), select);
   assert.match(lines(), /Select LS2 while parked.*still need verification/);
   assert.doesNotMatch(lines(), /Ready\.|host running: LS2/);
   select.value = ls2.id;
@@ -457,9 +462,8 @@ test('LS2 preparation preserves V8 until a parked manual selection and a ready U
     library.orin_model = body.model;
     return { library };
   };
-  const selector = title => editor.children.find(e => e.tag === 'label' && e.textContent.includes(title)).children[0];
-  const orin = () => selector('Orin USB');
-  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  const orin = () => cardSelect(editor, 'jetson');
+  const lines = () => rows(editor).map(e => e.textContent).join(' ');
   for (const [stage, message] of [[null, /automatically/], ['downloading', /Downloading/],
     ['uploading', /Transferring/], ['building', /Building/], ['failed', /Preparation failed/]]) {
     ls2.stage = stage;
@@ -494,7 +498,7 @@ test('LS2 preparation preserves V8 until a parked manual selection and a ready U
   Object.assign(ls2, { stage: 'ready', preparation_error: null });
   renderLibrary(library);
   assert.match(lines(), /Select manually/);
-  for (const select of [selector('Internal model'), selector('Model')]) {
+  for (const select of [cardSelect(editor), cardSelect(editor, 'egpu')]) {
     assert.ok(!select.children.some(option => option.value === id));
     select.value = id;
     await select.events.change();
@@ -510,7 +514,7 @@ test('LS2 preparation preserves V8 until a parked manual selection and a ready U
   await orin().events.change();
   assert.deepEqual(calls.at(-1), { action: 'orin', model: id });
   assert.match(lines(), /Saved Jetson choice: LS2 Nav v2 A0 · waiting for reconnect/);
-  const host = { state: 'ready', transport: 'usb', sha256 };
+  const host = { state: 'ready', transport: 'usb', label: 'jetSON', sha256 };
   for (const change of [{ transport: 'tcp' }, { severity: 'error' }, { state: 'loading' }, { sha256: 'f'.repeat(64) }]) {
     renderLibrary(library, false, { ...host, ...change });
     assert.match(lines(), /waiting for reconnect/);
@@ -540,9 +544,9 @@ test('a parked LS2 health wait stays visible while the inference socket is unava
     stage: 'waiting', available: false, blocked_reason: 'orin_pending' };
   const springbok = { id: 'springbok-1-0', name: 'Springbok 1.0', sha256: 'b'.repeat(64), available: true };
   const library = { ...data, reboot_required: false, orin_model: ls2.id, orin_models: [ls2, springbok] };
-  const host = { state: 'loading', transport: 'usb', sha256: ls2.sha256, severity: 'error',
+  const host = { state: 'loading', transport: 'usb', label: 'jetSON', sha256: ls2.sha256, severity: 'error',
     preparation: { stage: 'waiting', message: 'Jetson 상태 회복 대기 중' } };
-  const lines = () => editor.children.map(e => e.textContent).join(' ');
+  const lines = () => rows(editor).map(e => e.textContent).join(' ');
   for (const severity of ['unknown', 'error']) {
     renderLibrary(library, false, { ...host, severity });
     assert.match(lines(), /Jetlink host preparing: LS2.*Jetson 상태 회복 대기 중/);
@@ -554,7 +558,7 @@ test('a parked LS2 health wait stays visible while the inference socket is unava
     assert.doesNotMatch(lines(), /Jetlink host (running|preparing)/);
   }
   renderLibrary(library, false, host);
-  const select = editor.children.find(e => e.tag === 'label' && e.textContent.includes('Orin USB')).children[0];
+  const select = cardSelect(editor, 'jetson');
   assert.equal(select.children[0].disabled, true);
   assert.equal(select.children[1].disabled, false);
   const calls = [];
@@ -566,4 +570,104 @@ test('a parked LS2 health wait stays visible while the inference socket is unava
   await select.events.change();
   assert.deepEqual(calls, [{ action: 'orin', model: springbok.id }]);
   assert.doesNotMatch(lines(), /Jetson 상태 회복 대기 중|host running/);
+});
+
+test('picker keeps the USB host distinct from the saved model and preserves guide state', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { editor } = setupDocument();
+  const library = { ...data, orin_model: 'n16', orin_models: [
+    { id: 'n16', name: 'N16 Nav', sha256: 'a'.repeat(64) },
+    { id: 'old', name: 'Previous', sha256: 'b'.repeat(64) },
+  ], internal_model: { selected: 'cd210', models: [{ id: 'cd210', name: 'CD210' }] } };
+  const host = { transport: 'usb', label: 'jetSON', state: 'ready', severity: 'ok', sha256: 'b'.repeat(64) };
+  renderLibrary(library, true, host);
+  assert.deepEqual(editor.children.slice(0, 3).map(c => c.dataset.kind), ['jetson', 'egpu', 'internal']);
+  const jetson = editor.children[0];
+  assert.equal(jetson.querySelector('strong').textContent, 'N16 Nav');
+  assert.equal(jetson.querySelector('small').textContent, '2');
+  assert.ok(jetson.children.some(e => e.textContent.includes('running: Previous')));
+  const guide = editor.querySelector('details');
+  guide.open = guide.isConnected = true;
+  guide.events.toggle();
+  renderLibrary(library, false, { ...host, severity: 'error' });
+  assert.equal(editor.querySelector('details').open, true);
+  assert.ok(!rows(editor).some(e => e.textContent.includes('running: Previous')));
+});
+
+test('only a matching USB Jetson clears reconnect; app errors and internal blocks stay visible', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { editor } = setupDocument();
+  const sha256 = 'f'.repeat(64);
+  const library = { ...data, orin_model: 'n16', orin_models: [{ id: 'n16', name: 'N16 Nav', sha256 }],
+    app_pick: { model: 'flip-flop', failed: true },
+    internal_model: { selected: 'scarab', last: null, models: [
+      { id: 'scarab', name: 'Scarab', available: false, blocked_reason: 'scarab_qcom_unavailable' },
+    ] } };
+  const host = { label: 'jetSON', transport: 'usb', state: 'ready', severity: 'ok', sha256 };
+  for (const change of [{ label: 'MAC' }, { label: 'Jetlink', transport: 'tcp' }, { transport: 'tcp' }]) {
+    renderLibrary(library, false, { ...host, ...change });
+    const [jetson, egpu, internal] = editor.children;
+    assert.ok(jetson.children.some(e => e.textContent.includes('waiting for reconnect')));
+    assert.ok(!jetson.querySelector('.model-picker__host'));
+    assert.ok(egpu.children.some(e => e.textContent.includes('download or preparation failed')));
+    assert.ok(internal.children.some(e => e.textContent.includes('QCOM package missing')));
+  }
+  renderLibrary(library, false, host);
+  assert.ok(!editor.children[0].children.some(e => e.textContent.includes('waiting for reconnect')));
+  renderLibrary(library, false, { ...host, reason: '[adb-handoff:busy]' });
+  assert.equal(editor.children[0].querySelector('.model-picker__host').dataset.state, 'error');
+  assert.ok(editor.children[0].children.some(e => e.textContent.includes('waiting for reconnect')));
+});
+
+test('progress updates in place while the Jetson picker is open', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  const { editor } = setupDocument();
+  const library = { ...data, orin_model: 'default' };
+  const update = fraction => renderLibrary(library, false, {
+    label: 'jetSON', transport: 'usb', state: 'loading', sha256: 'f'.repeat(64),
+    preparation: { stage: 'upload', fraction },
+  });
+  update(0.1);
+  const select = cardSelect(editor, 'jetson');
+  update(0.11);
+  assert.equal(cardSelect(editor, 'jetson'), select);
+  assert.match(editor.querySelector('.model-picker__host').textContent, /11%/);
+});
+
+test('Jetson telemetry updates in place, preserves zero and clears missing or stale samples', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { editor } = setupDocument();
+  const library = { ...data, orin_model: 'default' };
+  const host = { label: 'jetSON', state: 'ready', transport: 'usb', fresh: true,
+    temp_c: 51.22, gpu_percent: 95.7, power_w: 13.84, fan_rpm: 0 };
+  const values = () => editor.querySelector('dl').children.map(cell => cell.querySelector('dd').textContent);
+  const empty = ['—', '—', '—', '—'];
+  renderLibrary(library, false, host);
+  const picker = cardSelect(editor, 'jetson');
+  assert.deepEqual(values(), ['51.2 °C', '96 %', '13.8 W', '0 rpm']);
+  renderLibrary(library, false, { ...host, gpu_percent: 0, power_w: null, fan_rpm: 2450 });
+  assert.equal(cardSelect(editor, 'jetson'), picker);
+  assert.deepEqual(values(), ['51.2 °C', '0 %', '—', '2450 rpm']);
+  t.mock.timers.tick(2000);
+  renderLibrary(library, false, host, false);
+  t.mock.timers.tick(2500);
+  assert.equal(values()[3], '2450 rpm');
+  t.mock.timers.tick(1501);
+  assert.deepEqual(values(), empty);
+  for (const change of [{ label: 'MAC' }, { transport: 'tcp' }, { fresh: false }, { state: 'disconnected' },
+    { reason: '[adb-handoff:busy]' }, { temp_c: null, gpu_percent: 101, power_w: -1, fan_rpm: '0' }]) {
+    renderLibrary(library, false, { ...host, ...change });
+    assert.deepEqual(values(), empty);
+  }
+  renderLibrary(library, false, { ...host, state: 'loading' });
+  assert.equal(values()[3], '0 rpm');
+  renderLibrary(null);
+  assert.deepEqual(values(), empty);
+  renderLibrary(library, true, host);
+  assert.deepEqual(values(), empty);
 });

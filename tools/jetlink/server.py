@@ -25,6 +25,7 @@ from hud_wifi import CAPABILITY as HUD_WIFI_CAPABILITY, USB_CAPABILITY as HUD_US
 from hud_wifi import REQUEST as HUD_WIFI_REQUEST, RESPONSE as HUD_WIFI_RESPONSE, Worker
 from host_reader import ReadAheadTransport
 from host_health import health_worker
+from host_sensors import attach_sensors
 from host_lpm import SessionLease
 from blink_protocol import Host as BlinkerHost, CAPABILITY as BLINKER_CAPABILITY, BEGIN as BLINKER_BEGIN, ACK as BLINKER_ACK, DATA as BLINKER_DATA
 from wifi_protocol import CAPABILITY as WIFI_CAPABILITY, MESSAGE as WIFI_MESSAGE, receive as receive_wifi
@@ -76,14 +77,16 @@ class CarrotSession(Session):
     # from old HUD support so a Wi-Fi-only comma never starts USB accidentally.
     self.usb_display = True
     self.hud_wifi_supported = False
+    transport = self.t
     if sys.platform == 'linux':
-      self.t = ReadAheadTransport(self.t)
+      self.t = ReadAheadTransport(transport)
     self.telemetry = DisplayTelemetry(self.telemetry)
+    attach_sensors(self.telemetry, transport)
     self.blinker = BlinkerHost()
     self.telemetry.blinker = self.blinker
     self.navi = HostForwarder() if sys.platform == 'linux' and self.usb_display else None
     self.hud_wifi = None
-    self.power_lease = SessionLease(self.t.transport if isinstance(self.t, ReadAheadTransport) else self.t)
+    self.power_lease = SessionLease(transport)
 
   def _send_json(self, msg_type, seq, obj, flags=0):
     if msg_type == P.Msg.ENGINE_RESP and obj.get('state') == 'failed' and self.telemetry.health is not None:

@@ -27,6 +27,18 @@ sha256sum tools/jetlink/server.py
 
 T6w5 엔진 도구가 검사하는 위치는 Jetson의 활성 릴리스 `/opt/carrot-jetlink/current/tools/jetlink/`입니다. NX4 서버를 인식하면 같은 위치의 보조 모듈 해시도 대조합니다. 원본 V8 설치 패키지와 T6w5 주행 모델 가중치 및 장치별 TensorRT 엔진은 이 디렉터리에 포함하지 않습니다.
 
+## 당근웹 센서 표시용 파일 준비
+
+PC에서 NX4 CCNC 적용 후의 릴리스 사본을 준비하고 저장소 루트에서 실행합니다. 출력은 원본 밖의 새 디렉터리여야 합니다.
+
+```sh
+python3 -B tools/jetlink/nx4_ccnc/prepare_sensors.py ./nx4-copy ./sensors-overlay
+```
+
+[준비 도구](prepare_sensors.py)는 사본의 `tools/jetlink/server.py`, `ccnc_lane_aux.py`와 `n16-wip-abbe9fa5/jetlink/server/main.py`의 SHA-256을 대조합니다. 출력에는 런타임의 `main.py`와 `host_sensors.py`, 입력·출력 해시를 담은 `sensors-manifest.json`이 들어갑니다. 기존 NX4 서버, CCNC 보조 모듈, `host_health.py`와 추론 코드는 유지합니다. **일반 저장소의 `server.py`로 교체하지 마세요.** 콤마4 Git Pull로는 젯슨에 적용되지 않습니다.
+
+USB 젯슨에서 GPU 부하, INA3221의 `VDD_IN` 모듈 입력 전력, 팬 회전계 값을 백그라운드에서 읽습니다. 팬 PWM 값은 사용하지 않습니다. 콤마4는 센서와 상태 정보가 모두 측정 후 3초 미만일 때만 수치를 전달합니다. 구형 서버는 센서 오류도 0으로 보내므로 양수만 표시할 수 있습니다. 원본은 보존하고 별도 사본에서 검증한 뒤 장비 적용은 별도 승인을 받습니다.
+
 ## 엔진 교체 메모리 보완
 
 [memory.patch](memory.patch)는 설치된 `n16-wip-abbe9fa5` 런타임에서 이전 TensorRT 엔진의 참조를 교체 직후 놓고, 빌드·해제 뒤 남은 힙 메모리를 시스템에 돌려줍니다. LS2 빌드 직후 다음 엔진이 `CUDA out of memory`로 실패한 문제에 대한 보완입니다. 프레임 추론 경로는 바꾸지 않습니다. 실제 젯슨에서 줄어드는 메모리 양은 측정하지 않았습니다.

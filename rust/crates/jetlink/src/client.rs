@@ -104,6 +104,28 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     }
 }
 type HelloCheck = Box<dyn Fn(&Value) -> Result<(), Error> + Send>;
+
+fn jetson_sensors(telemetry: &Value) -> Value {
+    if let Some(sample) = telemetry.get("carrot_sensors") {
+        // An empty or partial sample is authoritative. Never fill a failed
+        // sensor with the zero placeholders from the older Tegra sampler.
+        return json!({
+            "age_s": sample["age_s"].as_f64(),
+            "gpu_percent": sample["gpu_percent"].as_f64(),
+            "power_w": sample["power_w"].as_f64(),
+            "fan_rpm": sample["fan_rpm"].as_u64(),
+        });
+    }
+    // The pinned host's CachedTelemetry expires samples after one second.
+    // Its sysfs reader substitutes zero on error and exports no sample time.
+    json!({
+        "age_s": 1.,
+        "gpu_percent": telemetry["gpu_load_pct"].as_f64().filter(|v| *v > 0.),
+        "power_w": telemetry["power_w"].as_f64().filter(|v| *v > 0.),
+        "fan_rpm": telemetry["fan_rpm"].as_u64().filter(|v| *v > 0),
+    })
+}
+
 /// INFER_REQ flag: a uint8 256x256 route map follows the packed floats
 /// (the modified Jetlink app; the server keeps it until the next one).
 pub const NAV_MAP_FLAG: u32 = 1 << 3;
@@ -348,6 +370,9 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 value["peer"] = Value::Object(identity);
+                if let Some(previous) = value.get_mut("telemetry").and_then(Value::as_object_mut) {
+                    previous.remove("carrot_sensors");
+                }
             }
             if let Some(telemetry) = telemetry {
                 // Bounded display snapshot; no executable model context is copied.
@@ -371,6 +396,9 @@ impl<T: Transport> Client<T> {
                     compact.insert("addresses".into(), Value::Array(addresses.iter().take(8).filter_map(|entry| entry["address"].as_str()).map(|address| json!({"address":address.chars().take(80).collect::<String>()})).collect()));
                 }
                 value["telemetry"] = json!({"carrot_health":compact});
+                if self.jetson_peer && self.transport.gadget() {
+                    value["telemetry"]["carrot_sensors"] = jetson_sensors(telemetry);
+                }
                 value["telemetry_updated"] = json!(crate::now_ns() as f64 / 1e9);
                 ls2::release_health_hold(&mut value);
             }
@@ -2572,6 +2600,43 @@ mod tests {
         client.idle_at = 0;
         assert!(client.idle().is_err());
         assert!(client.transport.closed);
+    }
+
+    #[test]
+    fn jetson_sensor_snapshot_replaces_missing_fields_and_expires_on_new_hello() {
+        let mut client = client(vec![]);
+        let peer = json!({"carrot_host":"jetson"});
+        client.report("loading", "hello", Some(&peer), None);
+        let legacy = json!({"gpu_load_pct":73,"power_w":12.25,"fan_rpm":3012,
+                            "carrot_health":{"age_s":0.2,"severity":"ok","temp_c":53.}});
+        let status = client.status.clone();
+        let sensors = || status.lock().unwrap()["telemetry"]["carrot_sensors"].clone();
+        client.report("ready", "ready", None, Some(&legacy));
+        assert!(sensors().is_null());
+        client.jetson_peer = true;
+        client.report("ready", "ready", None, Some(&legacy));
+        assert_eq!(
+            sensors(),
+            json!({"age_s":1.,"gpu_percent":73.,"power_w":12.25,"fan_rpm":3012})
+        );
+        let mut state = legacy;
+        state["carrot_sensors"] = json!({"gpu_percent":0,"fan_rpm":0,"age_s":0.4,"private":"drop"});
+        client.report("ready", "ready", None, Some(&state));
+        assert_eq!(
+            sensors(),
+            json!({"age_s":0.4,"gpu_percent":0.,"power_w":null,"fan_rpm":0})
+        );
+        client.report("loading", "hello", Some(&peer), None);
+        assert!(sensors().is_null());
+        state["carrot_sensors"] = json!({});
+        client.report("ready", "ready", None, Some(&state));
+        assert!(sensors()["age_s"].is_null() && sensors()["gpu_percent"].is_null());
+        let absent = jetson_sensors(&json!({"gpu_load_pct":0,"power_w":0,"fan_rpm":0,"pwm1":128}));
+        assert!(
+            absent["gpu_percent"].is_null()
+                && absent["power_w"].is_null()
+                && absent["fan_rpm"].is_null()
+        );
     }
     #[test]
     fn physical_hello_rejection_closes_before_engine_or_approval() {

@@ -202,6 +202,7 @@ test("model update card shows download progress before compilation is available"
 test("Jetson-only card shows IP and temperature, clears stale values and cannot compile eGPU", (t) => {
   const saved = globalThis.document;
   t.after(() => { globalThis.document = saved; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const elements = new Map();
   globalThis.document = { getElementById(id) {
     if (!elements.has(id)) elements.set(id, { dataset: {}, style: {}, classList: { toggle() {}, remove() {} } });
@@ -212,6 +213,19 @@ test("Jetson-only card shows IP and temperature, clears stale values and cannot 
   assert.equal(elements.get("egpuModelCard").hidden, false);
   assert.match(elements.get("jetlinkHealth").textContent, /192\.168\.0\.199.*64\.5/);
   assert.equal(elements.get("btnEgpuCompileRestart").hidden, true);
+  CarrotEgpuModel.render({ available: false, jetlink: { ...jetlink, fresh: true } });
+  t.mock.timers.tick(4000);
+  CarrotEgpuModel.render({ available: false, jetlink: { ...jetlink, fresh: true, temp_c: 61.5 } });
+  t.mock.timers.tick(3000);
+  CarrotEgpuModel.render();
+  assert.match(elements.get("jetlinkHealth").textContent, /61\.5/);
+  t.mock.timers.tick(3000);
+  assert.doesNotMatch(elements.get("jetlinkHealth").textContent, /°C/);
+  CarrotEgpuModel.render();
+  assert.doesNotMatch(elements.get("jetlinkHealth").textContent, /°C/);
+  assert.match(elements.get("jetlinkHealth").textContent, /192\.168\.0\.199/);
+  CarrotEgpuModel.render({ available: false, jetlink: { ...jetlink, fresh: false } });
+  assert.doesNotMatch(elements.get("jetlinkHealth").textContent, /64\.5/);
   CarrotEgpuModel.render({ available: false, jetlink: { ...jetlink, severity: "error", addresses: [], temp_c: null } });
   assert.doesNotMatch(elements.get("jetlinkHealth").textContent, /192\.168|64\.5/);
   assert.equal(elements.get("egpuModelCard").dataset.state, "error");

@@ -233,9 +233,16 @@ If only video is missing, check whether another browser owns the stream, whether
 - [Cruise and Following Gap](cruise-gap.md)
 - [Radar Tracks and Corner Radar](radar.md)
 
-### External driving model selection (`carrot-wip`)
+### Driving model selection
 
-In Tools, choose N16 Nav, Flip Flop, Light speed or Light speed 2 under **External driving model**. The choice saves automatically.
+Open **Tools → Change model → Jetson model**. The saved selection can differ from the model running on Jetlink while a reconnect is pending.
+Choose **Change** on a card to see the models for that device.
+
+The USB Jetson card shows temperature (°C), GPU load (%), board input power (W) and measured fan speed (rpm).
+A zero is a reported reading. A dash (—) means no recent reading is available. Older hosts or unsupported sensors may leave individual fields blank.
+
+
+In Tools, choose N16 Nav, Flip Flop, Light speed or Light speed 2 under **eGPU model**. The choice saves automatically.
 The eGPU and Jetlink app share this choice. Jetson Orin USB has its own selector. "Internal model" in the same dialog picks the model the comma itself runs: CD210 (default), Cheddar, POPv2, North Dakota, DTR6 or Scarab 1.0. POPv2 combines CD210's vision with a different comma policy (sunnypilot "Pop Model v2"). North Dakota is comma's April 2024 model, run as the 2024 openpilot ran it: 20 Hz history and steering from the model's own desired curvature (acceleration still follows the plan). It is two years older than the other models and has not been driven on this port yet. DTR6 is comma's "Down To Ride" model of August 2025 (sunnypilot "Down to Ride v6"), run with the 2025 openpilot's history (20 Hz, every fourth entry) and steering from the plan; not driven on this port yet either. It changes at the next ignition. While a model other than CD210 drives, a white badge (`CHEDDAR`, `POPV2`, `ND`, `DTR6`, `SCARAB`) shows at the top right of the driving view. If the chosen model cannot be loaded, the drive runs on CD210, a red badge (for example `POPV2 ERROR`) shows, and this dialog reports "Last drive ran: CD210 · POPv2 could not be loaded" with the reason. A model not installed on the device is shown as "not installed" and cannot be chosen.
 
 For standalone comma 4 use, select **Scarab 1.0**. The comma verifies its QCOM package before saving and loads it at the next ignition. It keeps the Jetson choice intact and falls back to CD210 on load failure. Neither Scarab nor Springbok accepts NOO map or command inputs. Hot standby remains specific to T6w5 with CD210. Both new ports await on-device driving tests.

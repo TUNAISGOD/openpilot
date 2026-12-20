@@ -1,6 +1,7 @@
 ﻿"use strict";
 const EN = {
-  title: "External driving model", internal: "Internal model",
+  title: "Driving model selection", guide: "When changes take effect", pick: "Change", jetson: "Jetson model", egpu: "eGPU model", internal: "Internal model",
+  temp_c: "Temp", gpu_percent: "GPU load", power_w: "Input power", fan_rpm: "Fan speed",
   internal_help: "The comma's own driving model, used when no eGPU or Jetlink host runs the model. Applies from the next ignition.",
   internal_saved: "Saved. The internal model changes at the next ignition.",
   internal_running: "Last drive ran", internal_pending: "applies at the next ignition",
@@ -10,6 +11,7 @@ const EN = {
   help: "eGPU and the Jetlink app share the main choice. eGPU applies it after reboot. The app applies it on the next parked connection unless a newer choice was made in the app. Jetson Orin USB has a separate selector. T6w5 and Springbok require an engine prepared on the Jetson.",
   change: "Change model", close: "Close", pending_apply: "Apply after restart",
   current: "eGPU this boot", next: "Model", saved: "Saved. eGPU: reboot to apply. Jetlink host: switches while parked.",
+  host_error: "Jetlink connection error", app_choice: "Jetlink app selection",
   host_running: "Jetlink host running", host_preparing: "Jetlink host preparing", app_pick: "Sent to Jetlink host",
   app_pick_failed: "download or preparation failed; choose it again to retry",
   noo: "NOO supported", no_noo: "NOO not supported", shared: "N16 supports navigation inputs. Flip Flop, Light speed and Light speed 2 do not.",
@@ -106,19 +108,25 @@ function progressText(preparation) {
 // The Jetlink host's running or preparing model, shown both in the summary
 // and in the dialog: a phone or tablet switches while parked, so its state
 // matters without opening the dialog.
+function isJetson(host) {
+  return host?.transport === "usb" && host.label === "jetSON";
+}
+function usbBlocked(host) {
+  return String(host?.reason || "").includes("[adb-handoff:");
+}
 function hostLine(library, host) {
   const running = hostModel(library, host);
-  if (!running) return "";
+  if (!running || usbBlocked(host)) return "";
   const peerModel = orinModels(library).find(model => model.sha256 === host.sha256?.toLowerCase());
   const usbOnly = peerModel?.id === SPRINGBOK || peerModel?.id === LS2;
   // While waiting for a healthy HELLO there is no inference socket. Its
   // connection error must not hide the wait or turn it into a running model.
   const waiting = peerModel?.id === LS2 && host.state === "loading" && host.preparation?.stage === "waiting";
   if (waiting && library.orin_model !== LS2) return "";
-  if (usbOnly && (host.transport !== "usb" || !["ready", "loading"].includes(host.state)
-    || (host.severity === "error" && !waiting))) return "";
+  if (usbOnly && (!isJetson(host) || !host.state)) return "";
+  if (!waiting && (host.severity === "error" || (host.state && !["ready", "loading"].includes(host.state)))) return "";
   const progress = usbOnly && host.state === "ready" ? "" : progressText(host.preparation);
-  const preparing = progress || (usbOnly && host.state === "loading");
+  const preparing = progress || host.state === "loading";
   return `${t(preparing ? "host_preparing" : "host_running")}: ${running}${progress ? ` · ${progress}` : ""}`;
 }
 function internalModelName(internal, id) {
@@ -140,15 +148,74 @@ function internalLastLine(internal) {
   if (last.selected !== internal.selected) return `${running} · ${internalModelName(internal, internal.selected)} ${t("internal_pending")}`;
   return running;
 }
-export function renderLibrary(library, force = false, host = null) {
-  if (!library?.models) return;
+function modelCard(kind, title, select, name) {
+  const label = document.createElement("label");
+  const card = text("section", "");
+  card.className = "model-picker";
+  card.dataset.kind = kind;
+  const heading = text("span", title);
+  heading.append(text("small", String(select.children.length)));
+  const change = text("span", t("pick"));
+  change.className = "model-picker__change";
+  select.setAttribute("aria-label", title);
+  label.append(select, heading, text("strong", name || "—"), change);
+  card.append(label);
+  return card;
+}
+
+const JETSON_METRICS = [
+  ["temp_c", -20, 150, 1, "°C"],
+  ["gpu_percent", 0, 100, 0, "%"],
+  ["power_w", 0, 200, 1, "W"],
+  ["fan_rpm", 0, 50000, 0, "rpm"],
+];
+
+function metricGrid() {
+  const grid = text("dl", "");
+  grid.className = "model-picker__metrics";
+  for (const [key] of JETSON_METRICS) {
+    const cell = text("div", "");
+    cell.append(text("dt", t(key)), text("dd", "—"));
+    grid.append(cell);
+  }
+  return grid;
+}
+
+// Allow for a slow response after the two-second polling delay. The Jetson
+// metrics and the temperature in the connection details expire together.
+export const SENSOR_EXPIRY_MS = 6000;
+let metricsExpiry;
+function updateMetrics(grid, host) {
+  if (!grid) return;
+  clearTimeout(metricsExpiry);
+  const valid = isJetson(host) && host.fresh === true && !usbBlocked(host)
+    && ["ready", "loading"].includes(host.state);
+  for (const [i, [key, min, max, digits, unit]] of JETSON_METRICS.entries()) {
+    const value = valid ? host[key] : null;
+    const display = Number.isFinite(value) && value >= min && value <= max
+      ? `${value.toFixed(digits)} ${unit}` : "—";
+    const output = grid.children[i].querySelector("dd");
+    if (output.textContent !== display) output.textContent = display;
+  }
+  if (valid) metricsExpiry = setTimeout(() => updateMetrics(grid, null), SENSOR_EXPIRY_MS);
+}
+
+export function renderLibrary(library, force = false, host = null, sampled = !force) {
+  if (!library?.models) {
+    updateMetrics(document.getElementById("modelLibraryEditor")?.querySelector?.(".model-picker__metrics"), null);
+    return;
+  }
   const root = document.getElementById("externalModelLibrary");
   if (!root) return;
   root.hidden = false;
   const dialog = document.getElementById("modelLibraryDialog");
   const editor = document.getElementById("modelLibraryEditor");
+  // Only a status poll carries a current sample. A save can reuse an old host snapshot.
   // Keep the submitted choice stable until its response arrives.
-  if (!force && (editor.dataset.busy || editor.querySelector("select")?.disabled)) return;
+  if (!force && (editor.dataset.busy || editor.querySelector("select")?.disabled)) {
+    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host);
+    return;
+  }
   const effective = library.models.find(m => m.id === library.effective);
   const selected = library.models.find(m => m.id === library.selected);
   const effectiveName = effective?.name || library.effective_name || library.effective;
@@ -189,20 +256,37 @@ export function renderLibrary(library, force = false, host = null) {
   root.querySelector("button").textContent = t("change");
   document.getElementById("modelLibraryTitle").textContent = t("title");
   document.getElementById("btnCloseModelLibrary").textContent = t("close");
+  const hostStatus = hostText || (host?.severity === "error" || usbBlocked(host) ? t("host_error") : "");
+  const hostState = !hostText ? "error" : host.state === "ready" && !host.preparation?.stage ? "ready" : "pending";
   const signature = JSON.stringify([library.models, library.selected, library.effective,
     library.effective_name, library.effective_noo, library.reboot_required, library.app_pick, library.orin_model,
     library.orin_models, internal,
     // Progress without a reported model has no visible host line. Replacing
     // the open selector on every such poll interrupts a parked pick.
-    host?.transport, host?.sha256, host?.state, host?.severity, hostText, t("title")]);
-  if (!force && editor.dataset.signature === signature) return;
+    host?.transport, host?.label, host?.sha256, host?.state, host?.severity, usbBlocked(host), Boolean(hostStatus), t("title")]);
+  // Keep the native picker open while loading messages and progress change.
+  function updateStatus(line) {
+    line.textContent = hostStatus;
+    line.dataset.state = hostState;
+  }
+  if (!force && editor.dataset.signature === signature) {
+    const line = editor.querySelector(".model-picker__host");
+    if (line) updateStatus(line);
+    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host);
+    return;
+  }
   editor.dataset.signature = signature;
   editor.replaceChildren();
+  const guide = text("details", "");
+  guide.open = editor.dataset.guide === "open";
+  guide.append(text("summary", t("guide")), text("p", t("help")), text("p", t("shared")));
+  guide.addEventListener("toggle", () => {
+    if (guide.isConnected) editor.dataset.guide = guide.open ? "open" : "closed";
+  });
+  let internalCard;
   const internalChoices = internal?.models?.filter(model => !jetsonOnly(model.id));
   if (internalChoices?.length) {
-    const internalLabel = text("label", t("internal"));
     const internalSelect = document.createElement("select");
-    internalSelect.setAttribute("aria-label", t("internal"));
     for (const model of internalChoices) {
       // A bundle that is not on the device cannot run; keep it visible but not selectable.
       const name = model.noo === false ? `${model.name} · ${t("no_noo")}` : model.name;
@@ -212,7 +296,7 @@ export function renderLibrary(library, force = false, host = null) {
       internalSelect.append(option);
     }
     internalSelect.value = internal.selected;
-    internalLabel.append(internalSelect);
+
     internalSelect.addEventListener("change", async () => {
       if (!internalChoices.some(model => model.id === internalSelect.value && model.available !== false)) {
         internalSelect.value = internal.selected;
@@ -225,18 +309,17 @@ export function renderLibrary(library, force = false, host = null) {
       if (!saved) renderLibrary(library, true, host);
       internalSelect.disabled = false;
     });
-    editor.append(internalLabel);
+    internalCard = modelCard("internal", t("internal"), internalSelect, internalName);
     const lastLine = internalLastLine(internal);
-    if (lastLine) editor.append(text("p", lastLine));
-    editor.append(text("p", t("internal_help")));
+    if (lastLine) internalCard.append(text("p", lastLine));
+    if (!lastLine && choice && (choice.blocked_reason || choice.available === false)) {
+      internalCard.append(text("p", unavailableReason(choice)));
+    }
+    guide.append(text("p", t("internal_help")));
   } else {
-    editor.append(text("p", `${t("internal")}: ${internalName}`));
+    internalCard = text("p", `${t("internal")}: ${internalName}`);
   }
-  editor.append(text("h3", t("title")), text("p", t("help")));
-  editor.append(text("p", `${t("current")} ${effectiveName} · ${t((effective?.noo ?? library.effective_noo) ? "noo" : "no_noo")}`));
-  const label = text("label", t("next"));
   const select = document.createElement("select");
-  select.setAttribute("aria-label", t("next"));
   const appChoices = library.models.filter(model => !jetsonOnly(model.id) && model.id !== "scarab");
   for (const model of appChoices) {
     const option = text("option", `${model.name} · ${t(model.noo ? "noo" : "no_noo")}`);
@@ -244,7 +327,7 @@ export function renderLibrary(library, force = false, host = null) {
     select.append(option);
   }
   select.value = library.selected;
-  label.append(select);
+
   select.addEventListener("change", async () => {
     if (!appChoices.some(model => model.id === select.value)) {
       select.value = library.selected;
@@ -257,13 +340,13 @@ export function renderLibrary(library, force = false, host = null) {
     if (!saved) renderLibrary(library, true, host);
     select.disabled = false;
   });
-  editor.append(label);
+  const egpu = modelCard("egpu", t("egpu"), select, selected?.name || library.selected);
+  egpu.append(text("p", `${t("current")} ${effectiveName} · ${t((effective?.noo ?? library.effective_noo) ? "noo" : "no_noo")}`));
+  let jetson;
   const choices = orinModels(library);
   const orinChoice = choices.find(model => model.id === library.orin_model);
   if (library.orin_model || library.orin_models) {
-    const orinLabel = text("label", t("orin_label"));
     const orin = document.createElement("select");
-    orin.setAttribute("aria-label", t("orin_label"));
     for (const model of choices) {
       const { id, name } = model;
       const label = id === "default" ? t("orin_default") : id === SPRINGBOK ? `${name} · ${t("no_noo")}` : name;
@@ -288,13 +371,15 @@ export function renderLibrary(library, force = false, host = null) {
       orin.disabled = false;
     };
     orin.addEventListener("change", saveOrin);
-    orinLabel.append(orin);
-    editor.append(orinLabel);
+
+    jetson = modelCard("jetson", t("jetson"), orin,
+      orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name);
+    jetson.append(text("p", t("orin_label")));
     const ls2 = choices.find(model => model.id === LS2);
     const retry = ls2?.preparation_error === "orin_warmup_failed" && selectable(ls2);
     if (ls2 && (orinChoice !== ls2 || retry)) {
       const ready = retry ? t("ls2_retry") : t(ls2.stage === "cached" ? "ls2_cached" : "ls2_ready");
-      editor.append(text("p", `${ls2.name} · ${selectable(ls2) ? ready : unavailableReason(ls2)}`));
+      jetson.append(text("p", `${ls2.name} · ${selectable(ls2) ? ready : unavailableReason(ls2)}`));
     }
     // Older servers exposed verification as a separate action.
     if (ls2?.stage === "cached" && !selectable(ls2) && ls2.can_verify === true && orinChoice !== ls2) {
@@ -309,32 +394,42 @@ export function renderLibrary(library, force = false, host = null) {
         delete editor.dataset.busy;
         verify.disabled = false;
       });
-      editor.append(verify);
+      jetson.append(verify);
     }
     if (retry && orinChoice === ls2) {
       const confirm = text("button", t("ls2_confirm"));
       confirm.type = "button";
       confirm.className = "btn";
       confirm.addEventListener("click", saveOrin);
-      editor.append(confirm);
+      jetson.append(confirm);
     }
     if (orinChoice?.sha256) {
       const usbOnly = orinChoice.id === SPRINGBOK || orinChoice.id === LS2;
-      const connected = host?.state === "ready" && host.severity !== "error" && host.sha256?.toLowerCase() === orinChoice.sha256
-        && (!usbOnly || host.transport === "usb");
+      const connected = isJetson(host) && !usbBlocked(host) && host.state === "ready" && host.severity !== "error" && host.sha256?.toLowerCase() === orinChoice.sha256;
       const pending = connected || (retry && orinChoice === ls2) ? "" : !selectable(orinChoice) ? unavailableReason(orinChoice) : t("orin_pending");
-      editor.append(text("p", [`${t(usbOnly ? "orin_saved_choice" : "app_pick")}: ${orinChoice.name}`, pending].filter(Boolean).join(" · ")));
+      jetson.append(text("p", [`${t(usbOnly ? "orin_saved_choice" : "app_pick")}: ${orinChoice.name}`, pending].filter(Boolean).join(" · ")));
     }
   }
-  if (orinChoice?.id === SPRINGBOK) {
-    editor.append(text("p", [t("springbok_jetson_only"), t("orin_springbok_noo")].join(" ")));
+  if (jetson && orinChoice?.id === SPRINGBOK) {
+    jetson.append(text("p", [t("springbok_jetson_only"), t("orin_springbok_noo")].join(" ")));
   }
-  if (orinChoice?.id === "n16-kr-t6w5") {
-    editor.append(text("p", `${t("t6w5_jetson_only")} ${t("orin_t6w5_noo")}`));
+  if (jetson && orinChoice?.id === "n16-kr-t6w5") {
+    jetson.append(text("p", `${t("t6w5_jetson_only")} ${t("orin_t6w5_noo")}`));
   }
-  if (hostText) editor.append(text("p", hostText));
+  if (hostStatus) {
+    const status = text("p", "");
+    status.className = "model-picker__host";
+    updateStatus(status);
+    (jetson && isJetson(host) ? jetson : egpu).append(status);
+  }
   const picked = library.models.find(m => m.id === library.app_pick?.model);
-  if (picked && !orinChoice?.sha256) editor.append(text("p", `${t("app_pick")}: ${picked.name}${library.app_pick.failed ? ` · ${t("app_pick_failed")}` : ""}`));
-  editor.append(text("p", t("shared")));
-  if (library.reboot_required) editor.append(text("p", t("saved")));
+  if (picked) egpu.append(text("p", `${t(orinChoice?.sha256 ? "app_choice" : "app_pick")}: ${picked.name}${library.app_pick.failed ? ` · ${t("app_pick_failed")}` : ""}`));
+  if (library.reboot_required) egpu.append(text("p", t("pending_apply")));
+  if (jetson) {
+    const grid = metricGrid();
+    jetson.append(grid);
+    if (sampled) updateMetrics(grid, host);
+    editor.append(jetson);
+  }
+  editor.append(egpu, internalCard, guide);
 }
