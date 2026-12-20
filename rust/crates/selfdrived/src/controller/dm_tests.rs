@@ -154,6 +154,40 @@ fn dm_published_mode_overrides_retired_disable_setting_and_persists_lock_and_rel
     );
 }
 #[test]
+fn px407_transitions_do_not_clear_dm_alert_or_persisted_lockout() {
+    let (mut c, mut effects, _) = fixture();
+    let topics = ["driverMonitoringState", "carState"];
+    let mut state = State::new(
+        &topics,
+        Options {
+            ignore_frequency: topics.iter().map(|name| (*name).into()).collect(),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    // OFF -> READY -> section -> crossing -> curve -> stopped lead -> ordinary cruise.
+    for (i, px) in [2, 6, 1, 3, 6, 4, 5, 6, 2, 0].into_iter().enumerate() {
+        let now = 1. + i as f64 * 0.05;
+        effects.now = now;
+        let mut m = capnp::message::Builder::new_default();
+        let mut root = m.init_root::<log_capnp::event::Builder>();
+        root.set_valid(true);
+        root.set_log_mono_time((now * 1e9) as u64);
+        root.init_car_state().set_parallax_auto_state(px);
+        let car = capnp::serialize::write_message_to_words(&m);
+        state.update(now, &[car, packet(now, false, true)]).unwrap();
+        c.events.clear();
+        c.driver_monitoring(&state, &mut effects).unwrap();
+        assert!(c.events.names().contains(&E::TooDistracted));
+        assert!(c.events.names().contains(&E::DriverUnresponsive2));
+        assert!(c.dm_uncertain_alerted);
+        assert!(effects.removed.is_empty());
+    }
+    assert_eq!(effects.writes, vec![("DriverTooDistracted".into(), true)]);
+    assert_eq!(effects.offroad.len(), 1);
+}
+
+#[test]
 fn disabling_dm_clears_uncertainty_once_and_suppresses_attention_events() {
     let (mut c, mut effects, mut state) = fixture();
     state.update(1., &[packet(1., false, false)]).unwrap();

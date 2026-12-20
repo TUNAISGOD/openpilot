@@ -1,0 +1,116 @@
+--- a/third_party/jetlink/jetlink/server/session.py
++++ b/third_party/jetlink/jetlink/server/session.py
+@@ -31,6 +31,7 @@
+ from jetlink import protocol as P
+ from jetlink import parallax_wire as px
+ from jetlink import output_projection as projection
++from jetlink.server import ccnc_lane_aux as ccnc
+ from jetlink.server.backends.base import ArtifactInvalid
+ from jetlink.server.cache import CacheEntry, EngineCache
+ from jetlink.server.telemetry import CachedTelemetry, NoTelemetry
+@@ -42,6 +43,7 @@
+   spec_from_onnx,
+ )
+ from jetlink.transport.base import LinkError, LinkTimeout, Message, Transport
++from jetlink.transport.usbbulk import UsbBulkTransport
+
+ log = logging.getLogger('jetlink.server')
+
+@@ -573,6 +575,8 @@
+     self.host = host
+     self.telemetry = host.telemetry
+     self.send_lock = threading.Lock()
++    self._ccnc = None
++    self._ccnc_generation = 0
+     self.client = ''   # who said hello; see _greet
+     self._reset(0)
+     self.telemetry.read()  # request the first sample without blocking connection setup
+@@ -616,8 +620,41 @@
+     except LinkError:
+       pass
+
++  def _close_ccnc(self) -> None:
++    if self._ccnc is None:
++      return
++    # A reply can have passed LaneAux.closed and still be waiting to send.
++    # Revoke it under the wire lock, then close outside it (LaneAux has its own lock).
++    with self.send_lock:
++      worker, self._ccnc = self._ccnc, None
++      self._ccnc_generation += 1
++    if worker is not None:
++      worker.close()
++
++  def _ccnc_transport(self):
++    return self.t
++
++  def _start_ccnc(self) -> None:
++    if not isinstance(self._ccnc_transport(), UsbBulkTransport):
++      return
++    if not (self.client and self.t.protocol_version == 2 and Path('/etc/nv_tegra_release').is_file()):
++      return
++    generation = self._ccnc_generation
++
++    def reply(kind, seq, parts):
++      with self.send_lock:
++        if generation == self._ccnc_generation:
++          self.t.send(kind, seq, parts)
++
++    worker = ccnc.LaneAux(reply)
++    if worker.enabled:
++      self._ccnc = worker
++    else:
++      worker.close()
++
+   def close(self) -> None:
+     """The connection is gone. The engine stays: see EngineHost."""
++    self._close_ccnc()
+     with self.host.lock:
+       if self.host.session is self:
+         self.host.session = None
+@@ -648,8 +685,12 @@
+       # the usb_device across a comma rebind, which is what a handover looks
+       # like from here - would drop the new modeld's hello as a replay and
+       # answer nothing at all. That was a whole drive on the small model.
++      self._close_ccnc()
+       self._greet(msg)
+       self.on_hello(msg)
++      return
++    # The boot-only USB updater uses the same numbers before runtime HELLO.
++    if self._ccnc is None and mt in ccnc.KINDS:
+       return
+     # dwc3 occasionally sends a request twice (see FfsTransport.write_chunk).
+     # Seqs never repeat on a connection, so anything at or below the last one is
+@@ -661,6 +702,8 @@
+     self.last_seq = msg.seq
+     if mt == P.Msg.INFER_REQ:
+       self.on_infer(msg)
++    elif mt in ccnc.KINDS:
++      self._ccnc.handle(msg)
+     elif mt == P.Msg.PING:
+       self._send(P.Msg.PONG, msg.seq)
+     elif mt == P.Msg.ENGINE_REQ:
+@@ -729,6 +772,8 @@
+       resp[px.CAPABILITY] = px.SPEC_SHA
+     if self._projection_negotiated:
+       resp[projection.CAPABILITY] = projection.descriptor()
++    self._start_ccnc()
++    resp[ccnc.CAPABILITY] = resp[ccnc.CAPABILITY_V2] = self._ccnc is not None
+     self._send_json(P.Msg.HELLO_RESP, msg.seq, resp)
+
+   def on_engine_req(self, msg: Message) -> None:
+--- a/tools/jetlink/server.py
++++ b/tools/jetlink/server.py
+@@ -278,8 +278,13 @@
+       return
+     return super()._infer(loaded, msg)
+
++  def _ccnc_transport(self):
++    return self.t.transport if isinstance(self.t, ReadAheadTransport) else self.t
++
+   def close(self):
+     try:
++      # Stop auxiliary replies before the read-ahead transport starts teardown.
++      self._close_ccnc()
+       if getattr(self, 'blinker', None) is not None:
+         self.blinker.close()
+       if self.hud_wifi is not None:
