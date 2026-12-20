@@ -213,6 +213,9 @@ def load_timing():
     require(digest(path) == TIMING_SHA, 'timing module changed')
     timing = SimpleNamespace(**runpy.run_path(str(path)))
     require(timing._writer is not None, 'writer unavailable')
+    # logind removes the service user's /dev/shm files at SSH logout.
+    # The service owns this private tmpfs directory throughout model switches.
+    timing._writer.path = Path('/run/carrot-jetlink') / timing._writer.path.name
     slow = timing._writer.path.with_name('jetlink-timing-slow-%d.jsonl' % os.geteuid())
     keep_slow(timing._writer, timing.Recorder(slow, limit=1 << 20))
     return timing

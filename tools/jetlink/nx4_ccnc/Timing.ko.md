@@ -24,7 +24,7 @@ python3 -B tools/jetlink/nx4_ccnc/package_selector.py grid8-timing.tar > grid8-t
 
 ### 기록 수집과 비교
 
-전원을 끄기 전에 젯슨의 `/dev/shm/jetlink-timing-1000.jsonl`과 존재하는 경우 직전 파일 `.1`을 PC에 보관합니다. 1000은 현재 서비스 UID입니다. 일반 파일은 각 12 MiB로 순환합니다. 예를 들어 20 Hz에서 한 줄이 600바이트이면 파일당 약 17분 분량입니다. 순환 직후에는 직전 파일 하나와 현재 파일 일부만 남으므로 최근 약 17~35분을 볼 수 있습니다. 행 크기와 프레임 빈도에 따라 실제 시간은 달라집니다. 이전 파일을 먼저 읽고 한 세션의 콤마4 기록과 비교합니다. 동일 프레임과 USB 순번이 여러 세션에 나타나면 세션 지정 없이 합치지 않습니다. 서로 다른 장치의 단조 시각을 직접 빼지 않습니다.
+서비스를 중지하거나 전원을 끄기 전에 젯슨의 `/run/carrot-jetlink/jetlink-timing-1000.jsonl`과 존재하는 경우 직전 파일 `.1`을 PC에 보관합니다. 1000은 현재 서비스 UID입니다. 일반 파일은 각 12 MiB로 순환합니다. 예를 들어 20 Hz에서 한 줄이 600바이트이면 파일당 약 17분 분량입니다. 순환 직후에는 직전 파일 하나와 현재 파일 일부만 남으므로 최근 약 17~35분을 볼 수 있습니다. 행 크기와 프레임 빈도에 따라 실제 시간은 달라집니다. 이전 파일을 먼저 읽고 한 세션의 콤마4 기록과 비교합니다. 동일 프레임과 USB 순번이 여러 세션에 나타나면 세션 지정 없이 합치지 않습니다. 서로 다른 장치의 단조 시각을 직접 빼지 않습니다.
 
 ```sh
 python3 -B tools/jetlink/extract_latency.py /path/to/rlog.zst > c4.jsonl
@@ -38,7 +38,7 @@ python3 -B tools/jetlink/compare_latency.py c4.jsonl jetson.jsonl --session "$SE
 
 ### 지연 표본 별도 보관
 
-송신 실패, 송신 10ms 이상, 수신 큐 진입부터 송신 완료까지 50ms 이상인 행은 같은 기록 스레드가 `/dev/shm/jetlink-timing-slow-1000.jsonl`과 직전 파일 `.1`에 각각 최대 1 MiB씩 순환 보관합니다. 일반 파일과 중복되므로 **두 종류를 합치지 마세요.** 두 종류 모두 RAM에 있어 재부팅하면 사라집니다. 이전 파일이 있다면 먼저 읽습니다.
+송신 실패, 송신 10ms 이상, 수신 큐 진입부터 송신 완료까지 50ms 이상인 행은 같은 기록 스레드가 `/run/carrot-jetlink/jetlink-timing-slow-1000.jsonl`과 직전 파일 `.1`에 각각 최대 1 MiB씩 순환 보관합니다. 일반 파일과 중복되므로 **두 종류를 합치지 마세요.** 두 종류 모두 RAM에 있어 재부팅하면 사라집니다. 이전 파일이 있다면 먼저 읽습니다.
 
 ```sh
 cat jetlink-timing-slow-1000.jsonl.1 jetlink-timing-slow-1000.jsonl > slow.jsonl

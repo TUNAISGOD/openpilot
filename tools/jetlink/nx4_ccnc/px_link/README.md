@@ -39,12 +39,14 @@ sudo -n /usr/bin/python3 -I -B install.py install --parked
 
 ## 송신 진단과 기록 보존
 
+SSH 로그아웃 후에도 기록을 유지합니다. 서비스 중지·재시작 또는 전원 차단 전에 수집하세요.
+
 기본 V8의 모든 주행 모델과 두 Grid8 프로필에서 추론 응답을 기록합니다. 기존 `prepare_timing.py` 오버레이를 중복 적용하지 마세요. `rx_queued_ns`는 리더가 완성된 요청을 큐에 넣기 직전의 시각입니다. 시작 직후처럼 같은 요청 객체임을 확인할 수 없을 때는 생략합니다. `dispatch_ns`는 추론 진입 시각이며 `usb_send_start_ns`와 `usb_send_done_ns`는 송신 잠금 안에서 전송 함수를 호출한 구간입니다. 커널 실행 대기 통계가 꺼져 있어도 CPU 시간과 경과 시간을 기록합니다.
 
 전원을 끄기 전에 서비스 UID에 해당하는 파일과 각 파일의 직전 기록 `.1`을 수집합니다.
 
-- `/dev/shm/jetlink-timing-<UID>.jsonl`에 각 12 MiB까지 일반 기록을 보관합니다. 기록이 밀리면 추가 표본을 생략하고 `dropped`에 누적합니다.
-- `/dev/shm/jetlink-timing-slow-<UID>.jsonl`에 각 1 MiB까지 지연 표본을 별도 보관합니다. 송신 10 ms 이상, 큐 진입 직전부터 송신 종료까지 50 ms 이상, 송신 실패 중 하나에 해당하는 표본입니다. 큐 시각이 없으면 추론 진입부터 계산합니다. 콤마4 전체 왕복 시간과 구분하세요. 별도 기록 실패는 `slow_dropped`에 누적합니다. 두 종류에 같은 표본이 있으므로 섞어서 집계하지 마세요.
+- `/run/carrot-jetlink/jetlink-timing-<UID>.jsonl`에 각 12 MiB까지 일반 기록을 보관합니다. 기록이 밀리면 추가 표본을 생략하고 `dropped`에 누적합니다.
+- `/run/carrot-jetlink/jetlink-timing-slow-<UID>.jsonl`에 각 1 MiB까지 지연 표본을 별도 보관합니다. 송신 10 ms 이상, 큐 진입 직전부터 송신 종료까지 50 ms 이상, 송신 실패 중 하나에 해당하는 표본입니다. 큐 시각이 없으면 추론 진입부터 계산합니다. 콤마4 전체 왕복 시간과 구분하세요. 별도 기록 실패는 `slow_dropped`에 누적합니다. 두 종류에 같은 표본이 있으므로 섞어서 집계하지 마세요.
 
 진단만 중지하려면 주차 후 서비스가 멈춘 정비 구간에 `sudo -n systemctl edit carrot-jetlink.service`로 기존 설정을 보존하면서 아래 내용을 추가합니다. 보호된 루트에 쓰기가 허용되지 않으면 `systemctl edit --runtime`으로 현재 부팅에만 적용합니다. 저장 후 `sudo -n systemctl daemon-reload`를 실행하고 정비 절차대로 서비스를 재시작합니다. 다시 기록하려면 추가한 항목만 지우고 같은 절차로 재시작하세요.
 

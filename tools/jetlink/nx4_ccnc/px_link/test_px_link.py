@@ -362,6 +362,7 @@ class Timing(unittest.TestCase):
       self.assertIs(self.tm, link.load_timing())
       start.assert_called_once()
     self.tm.begin.__globals__['_enabled'] = False
+    self.assertEqual(self.tm._writer.path.parent, Path('/run/carrot-jetlink'))
     self.queue = self.tm._writer.pending
 
   def connect(self, mode='base', sha=install.LS2):
