@@ -260,3 +260,102 @@ fn parallax_compact_response_crosses_real_owner_proxy_socket() {
     proxy.close();
     server.stop(Duration::from_secs(2)).unwrap();
 }
+
+fn nx4_peer(mode: &str) -> Value {
+    let mut peer = hello();
+    peer[NX4_LINK] = json!(mode);
+    peer["carrot_aux_v1"] = json!(true);
+    peer["carrot_aux_v2"] = json!(true);
+    peer["carrot_boot_update_installed"] = json!(true);
+    if mode == "base" {
+        peer["carrot_source_commit"] = json!(NX4_BASE);
+        peer["cached_models"] = json!(vec![jetson_pick::LS2_SHA; 6]);
+        peer["loaded"] = json!(jetson_pick::LS2_SHA);
+        peer.as_object_mut().unwrap().remove("stateful_v2");
+        peer.as_object_mut().unwrap().remove(px::CAPABILITY);
+    }
+    peer
+}
+#[test]
+fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
+    let mut link = json!({"state":"ready","transport":"usb"});
+    let base = nx4_peer("base");
+    parallax_inventory(&mut link, &base);
+    assert_eq!(link["orin_nx4_local"], true);
+    assert_eq!(jetson_pick::parallax_blocked_reason(&link, true), None);
+    for key in [
+        NX4_LINK,
+        "carrot_aux_v2",
+        "carrot_aux_v1",
+        "carrot_boot_update_installed",
+        "carrot_source_commit",
+        "cached_models",
+    ] {
+        let mut peer = base.clone();
+        peer.as_object_mut().unwrap().remove(key);
+        parallax_inventory(&mut link, &peer);
+        assert_eq!(link["orin_nx4_local"], false, "{key}");
+        assert_eq!(
+            jetson_pick::parallax_blocked_reason(&link, true),
+            Some("nx4_link_required")
+        );
+    }
+}
+#[test]
+fn nx4_parked_switch_requires_a_new_connection_in_both_directions() {
+    for (from, to) in [("base", "parallax"), ("parallax", "base")] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        if from == "base" {
+            std::fs::write(
+                cache.join(jetson_pick::PARALLAX_ID),
+                br#"{"boot":"prior","current":false,"requested":true,"local":true}"#,
+            )
+            .unwrap();
+        }
+        for parked in [false, true] {
+            let mut client = usb(cache, nx4_peer(from), Value::Null, 0, parked);
+            assert!(client.connect().is_err());
+            let sent = &client.transport.sent;
+            assert_eq!(sent.len(), if parked { 2 } else { 1 });
+            let read = |i: usize| -> Value {
+                let size = wire::word(&sent[i], 16) as usize;
+                serde_json::from_slice(&sent[i][32..32 + size]).unwrap()
+            };
+            assert!(read(0).get("tuna_nx4_select_v1").is_none());
+            assert_eq!(read(0)["client"][px::CAPABILITY], px::SPEC_SHA);
+            if parked {
+                assert_eq!(read(1)["tuna_nx4_select_v1"], to);
+                assert_eq!(read(1)["tuna_nx4_parked"], true);
+            }
+        }
+    }
+}
+#[test]
+fn nx4_local_never_uses_official_px_or_a_host_without_ccnc() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    std::fs::write(
+        cache.join(jetson_pick::PARALLAX_ID),
+        br#"{"boot":"prior","current":false,"requested":true,"local":true}"#,
+    )
+    .unwrap();
+    let release: Value = serde_json::from_slice(px::release(cache)).unwrap();
+    assert_eq!(release["source_commit"], NX4_BASE);
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    for key in [NX4_LINK, "carrot_aux_v1", "carrot_aux_v2", px::CAPABILITY] {
+        let mut peer = nx4_peer("parallax");
+        peer.as_object_mut().unwrap().remove(key);
+        let mut client = usb(cache, peer, spec.clone(), px::REPLY, true);
+        assert!(client.connect().is_err());
+        assert_eq!(client.transport.sent.len(), 1);
+    }
+    let mut client = usb(cache, nx4_peer("parallax"), spec, px::REPLY, true);
+    assert_eq!(client.connect().unwrap()["artifact_sha256"], PARALLAX_SHA);
+    px::save(cache, false, true).unwrap();
+    assert!(px::profile(cache).local);
+    assert_eq!(
+        px::release(cache),
+        include_bytes!("../../../data/host_release.json")
+    );
+}

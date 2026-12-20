@@ -219,6 +219,9 @@ pub fn parallax_blocked_reason(link: &Value, parked: bool) -> Option<&'static st
     if link["state"] != "ready" || !ready_usb(link) || link["orin_hello_error"] == true {
         return Some("parallax_host_required");
     }
+    if link["orin_nx4_protected"] == true && link["orin_nx4_local"] != true {
+        return Some("nx4_link_required");
+    }
     if link["orin_parallax_cache_full"] == true {
         return Some("orin_cache_full");
     }

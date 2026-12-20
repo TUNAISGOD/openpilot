@@ -11,7 +11,8 @@ impl<T: Transport> Client<T> {
         }
         let app = self.app.as_ref().ok_or(Error::Closed)?;
         let release = crate::parallax::release(&app.cache);
-        let parallax = crate::parallax::profile(&app.cache).current;
+        let profile = crate::parallax::profile(&app.cache);
+        let parallax = profile.current && !profile.local;
         let switching = parallax != (hello["usb_source_commit"] == crate::parallax::SOURCE);
         if parallax && !self.transport.gadget() {
             return Err(Error::Contract("Parallax requires Jetson USB"));

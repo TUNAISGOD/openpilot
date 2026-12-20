@@ -740,3 +740,60 @@ test('Parallax is a parked Jetson choice and can restore LS2 without a working h
   assert.equal(orin().value, ls2);
   assert.deepEqual(calls, [{ action: 'orin', model: id }, { action: 'restore_orin', model: id }]);
 });
+
+test('NX4 keeps CCNC, blocks missing links and restores V8 after a local Parallax selection', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const id = 'parallax-personal-v3104', base = 'n16-kr-v8';
+  const library = (requested, current) => ({
+    ...data, orin_model: requested ? id : base,
+    orin_models: [{ id: base, name: 'N16 KR V8', available: true },
+      { id, name: 'Parallax Personal 3.10.4', available: true }, data.models[0]],
+    parallax: { local: true, parked: true, base, requested, current },
+  });
+  const calls = [], prompts = [], notices = [];
+  let accept = false;
+  globalThis.confirm = message => { prompts.push(message); return accept; };
+  globalThis.showAppToast = message => notices.push(message);
+  globalThis.postJson = async (_url, body) => {
+    calls.push(body);
+    return { library: library(body.action === 'orin_nx4', body.action === 'restore_orin') };
+  };
+  const orin = () => cardSelect(editor, 'jetson');
+  const choose = async model => {
+    orin().value = model;
+    await orin().events.change();
+  };
+  const content = () => rows(editor).map(e => e.textContent).join(' ');
+  const blocked = library(false, false);
+  blocked.parallax.local = false;
+  Object.assign(blocked.orin_models[1], { available: false, blocked_reason: 'nx4_link_required' });
+  renderLibrary(blocked, true);
+  assert.ok(orin().children[1].disabled);
+  assert.match(content(), /Official installation is disabled/);
+  assert.doesNotMatch(content(), /replaces the active host/);
+  await choose(id);
+  assert.deepEqual(prompts, []);
+  renderLibrary(library(false, false));
+  assert.match(content(), /keeps Jetson V8 and NX4 CCNC/);
+  await choose(id);
+  assert.match(prompts[0], /NOO is unsupported/);
+  assert.match(prompts[0], /restart only the comma 4/);
+  assert.doesNotMatch(prompts[0], /replaces the active host/);
+  assert.equal(orin().value, base);
+  assert.deepEqual(calls, []);
+  accept = true;
+  await choose(id);
+  assert.equal(orin().value, id);
+  assert.match(content(), /restart only the comma 4/);
+  assert.doesNotMatch(content(), /Restart the comma and Jetson/);
+  renderLibrary(library(true, true));
+  await rows(editor).find(e => e.tag === 'button' && e.textContent.includes('N16 KR V8')).events.click();
+  assert.equal(orin().value, base);
+  assert.equal(notices.length, 2);
+  for (const notice of notices) assert.match(notice, /restart only the comma 4/);
+  renderLibrary(library(false, false));
+  await choose('n16');
+  assert.deepEqual(calls, [{ action: 'orin_nx4', model: id }, { action: 'restore_orin', model: id }, { action: 'orin', model: 'n16' }]);
+});

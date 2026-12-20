@@ -247,10 +247,7 @@ impl<T: Transport> Client<T> {
         let mut hello = json!({"client":{"name":"jetlinkd-rs","nonce":nonce}});
         if self.transport.gadget()
             && self.transport.version() == wire::Version::V2
-            && self
-                .app
-                .as_ref()
-                .is_some_and(|app| crate::parallax::profile(&app.cache).current)
+            && self.app.is_some()
         {
             hello["client"][crate::parallax::CAPABILITY] = json!(crate::parallax::SPEC_SHA);
         }
@@ -1189,6 +1186,23 @@ impl<T: Transport> Client<T> {
         if let Some(check) = &self.hello_check {
             check(&hello)?;
         }
+        // No peripheral, engine or driving messages may precede the local switch.
+        if let Some(app) = &self.app {
+            let profile = crate::parallax::profile(&app.cache);
+            if hello["carrot_boot_update_v1"] != true
+                && (profile.local && profile.current || hello.get(NX4_LINK).is_some())
+            {
+                if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
+                    return Err(Error::Contract("nx4_link_required"));
+                }
+                if let Some(target) = nx4_transition(&hello, profile, app.parked())? {
+                    let switch = json!({"client":{"name":"jetlinkd-rs","nonce":nonce},
+                        "tuna_nx4_select_v1":target, "tuna_nx4_parked":true});
+                    self.send(1, &serde_json::to_vec(&switch)?, deadline)?;
+                    return Err(Error::Closed);
+                }
+            }
+        }
         if hello["carrot_wifi_v1"] == true {
             self.wifi = Some(crate::wifi::Publisher::spawn()?);
             self.provision_wifi(true)?;
@@ -2077,6 +2091,47 @@ impl<T: Transport> Backend for Client<T> {
 
 // The signed host probes its engine before switching releases. Check the
 // inventory of the current host before authorizing that first boot.
+const NX4_LINK: &str = "tuna_nx4_px_v1";
+const NX4_BASE: &str = "84087a5b78118acc40234bfd8ef64235421f1aab";
+
+fn nx4_mode(hello: &Value) -> Option<&str> {
+    if hello["protocol"] != 2
+        || hello["carrot_host"] != "jetson"
+        || hello["carrot_boot_update_installed"] != true
+        || hello["carrot_boot_update_v1"] == true
+        || !crate::physical::legacy_usb_peer(hello)
+    {
+        return None;
+    }
+    match hello[NX4_LINK].as_str()? {
+        "base" if hello["carrot_source_commit"] == NX4_BASE => Some("base"),
+        "parallax" if hello["carrot_source_commit"] == crate::parallax::SOURCE => Some("parallax"),
+        _ => None,
+    }
+}
+fn nx4_ccnc(hello: &Value) -> bool {
+    hello[crate::aux::CAPABILITY] == true && hello[crate::aux::CAPABILITY_V2] == true
+}
+fn nx4_transition(
+    hello: &Value,
+    profile: crate::parallax::Profile,
+    parked: bool,
+) -> Result<Option<&'static str>, Error> {
+    let mode = nx4_mode(hello).ok_or(Error::Contract("nx4_link_required"))?;
+    let want_px = profile.current && profile.local;
+    if want_px && (!nx4_ccnc(hello) || crate::jetson_pick::health_error(hello)) {
+        return Err(Error::Contract("nx4_link_required"));
+    }
+    let target = if want_px { "parallax" } else { "base" };
+    if target == mode {
+        return Ok(None);
+    }
+    if !parked {
+        return Err(Error::Contract("orin_park_required"));
+    }
+    Ok(Some(target))
+}
+
 fn parallax_inventory(status: &mut Value, hello: &Value) {
     use crate::jetson_pick::{orin_peer, PARALLAX_SHA};
     let models = hello["cached_models"]
@@ -2097,8 +2152,16 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
         && hello["carrot_boot_update_v1"] != true
         && (orin_peer(hello) || legacy)
         && (installed || hello["carrot_boot_update_installed"] == true);
-    let full = !cached && models.is_some_and(|m| ls2::cache_full(hello, m));
-    status["orin_parallax_ready"] = json!(eligible && !full);
+    let nx4 = nx4_mode(hello).is_some()
+        && nx4_ccnc(hello)
+        && models.is_some()
+        && !crate::jetson_pick::health_error(hello);
+    let protected = hello.get(NX4_LINK).is_some()
+        || (hello["carrot_source_commit"] == NX4_BASE && hello[crate::aux::CAPABILITY] == true);
+    status["orin_nx4_local"] = json!(nx4);
+    status["orin_nx4_protected"] = json!(protected);
+    let full = !nx4 && !cached && models.is_some_and(|m| ls2::cache_full(hello, m));
+    status["orin_parallax_ready"] = json!(nx4 || (!protected && eligible && !full));
     status["orin_parallax_cache_full"] = json!(eligible && full);
 }
 

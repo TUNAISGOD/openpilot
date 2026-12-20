@@ -1,5 +1,8 @@
 ﻿"use strict";
 const EN = {
+  parallax_local: "The installed Parallax model keeps Jetson V8 and NX4 CCNC processing. NOO is unsupported. To switch back, use Restore previous Jetson choice.",
+  parallax_local_reboot: "Save in Park, then restart only the comma 4. Keep Jetson running. Do not drive until the model and CCNC are ready.",
+  nx4_link_required: "Parallax unavailable. Check the NX4 CCNC USB connection and the installed Jetson engine. Official installation is disabled.",
   parallax_jetson_only: "Parallax Personal 3.10.4 requires Jetson Orin USB. No NOO inputs. Cruise mode is set separately.",
   parallax_reboot: "Restart the comma and Jetson together while parked. Stay parked until the signed runtime and model are ready.",
   parallax_warning: "The signed Jetson runtime replaces the active host. Custom NX4 CCNC lane and nearby vehicle processing may stop. Restoring the previous model does not restore custom patches. Check your V8 recovery package before continuing.",
@@ -56,7 +59,9 @@ const PARALLAX = "parallax-personal-v3104";
 const SPRINGBOK = "springbok-1-0";
 const LS2 = "ls2-nav-v2-a0";
 const jetsonOnly = id => id === PARALLAX || id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
-const selectable = model => model.id === LS2 || model.id === PARALLAX ? model.available === true : model.available !== false;
+const selectable = model => model.blocked_reason !== "nx4_link_required" &&
+  (model.id === LS2 || model.id === PARALLAX ? model.available === true : model.available !== false);
+const rebootMessage = profile => profile?.local === true ? "parallax_local_reboot" : "parallax_reboot";
 const ORIN_CHOICES = [
   { id: "default" },
   { id: "n16", name: "N16 Nav", sha256: "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a", noo: true },
@@ -83,8 +88,8 @@ async function action(kind, model, host = null) {
     const savedMessage = { internal: "internal_saved", orin: "orin_saved", verify_ls2: "orin_saved", select: "saved" };
     const profile = response.library.parallax;
     const restarting = profile && profile.current !== profile.requested;
-    const notice = kind === "restore_orin" || kind === "orin"
-      ? (restarting ? "parallax_reboot" : "orin_saved") : savedMessage[kind];
+    const notice = kind === "restore_orin" || kind === "orin" || kind === "orin_nx4"
+      ? (restarting ? rebootMessage(profile) : "orin_saved") : savedMessage[kind];
     if (typeof showAppToast === "function") showAppToast(t(notice));
     globalThis.CarrotEgpuModel?.refresh();
     return true;
@@ -359,6 +364,8 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   if (library.orin_model || library.orin_models) {
     const orin = document.createElement("select");
     const profile = library.parallax;
+    const local = profile?.local === true;
+    const warning = local ? `${t("parallax_local")}\n${t("parallax_local_reboot")}` : t("parallax_warning");
     const reboot = profile && profile.current !== profile.requested;
     const locked = (profile?.current || profile?.requested) && !profile?.parked;
     for (const model of choices) {
@@ -378,13 +385,13 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
         return;
       }
       if (orin.value === PARALLAX && !profile?.requested &&
-          !globalThis.confirm(`${t("parallax_warning")}\n\n${t("parallax_confirm")}`)) {
+          !globalThis.confirm(`${warning}\n\n${t("parallax_confirm")}`)) {
         orin.value = orinChoice?.id || "";
         return;
       }
       orin.disabled = true;
       editor.dataset.busy = "1";
-      const saved = await action("orin", orin.value, host);
+      const saved = await action(local && orin.value === PARALLAX ? "orin_nx4" : "orin", orin.value, host);
       delete editor.dataset.busy;
       if (!saved) renderLibrary(library, true, host);
       orin.disabled = false;
@@ -393,15 +400,19 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
 
     jetson = modelCard("jetson", t("jetson"), orin,
       orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name);
-    jetson.append(text("p", t(reboot ? "parallax_reboot" : "orin_label")));
+    jetson.append(text("p", t(reboot ? rebootMessage(profile) : "orin_label")));
     const parallax = choices.find(model => model.id === PARALLAX);
     if (parallax) {
-      if (parallax.blocked_reason === "orin_cache_full") {
+      const linkRequired = parallax.blocked_reason === "nx4_link_required";
+      if (parallax.blocked_reason === "orin_cache_full" || linkRequired) {
         const notice = text("p", `${parallax.name} · ${unavailableReason(parallax)}`);
         notice.setAttribute("role", "status");
         jetson.append(notice);
       }
-      jetson.append(text("p", t("parallax_warning")));
+      if (local) {
+        jetson.append(text("p", t("parallax_local")));
+        if (!reboot) jetson.append(text("p", t("parallax_local_reboot")));
+      } else if (!linkRequired) jetson.append(text("p", t("parallax_warning")));
     }
     if (profile?.requested || profile?.current) {
       jetson.append(text("p", t("parallax_jetson_only")));

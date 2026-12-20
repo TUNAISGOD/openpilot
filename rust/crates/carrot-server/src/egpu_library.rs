@@ -181,11 +181,13 @@ fn add_model_choices(value: &mut serde_json::Value, repository: &Path, cache: &P
     } else {
         serde_json::json!(base)
     };
+    let link = fresh_jetlink_status();
     value["parallax"] = serde_json::json!({
+        "local":profile.local || link["orin_nx4_local"]==true,
         "current": profile.current, "requested": profile.requested, "base": base,
         "parked": parked,
     });
-    value["orin_models"] = orin_models(&fresh_jetlink_status(), parked);
+    value["orin_models"] = orin_models(&link, parked);
 }
 
 fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
@@ -214,6 +216,21 @@ fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
     ])
 }
 
+fn select_local(
+    cache: &Path,
+    key: &str,
+    link: &serde_json::Value,
+    parked: bool,
+) -> Result<(), String> {
+    if key != jetson_pick::PARALLAX_ID || link["orin_nx4_local"] != true {
+        return Err("nx4_link_required".into());
+    }
+    if let Some(reason) = jetson_pick::parallax_blocked_reason(link, parked) {
+        return Err(reason.into());
+    }
+    parallax::save_local(cache, parked).map_err(|e| e.to_string())
+}
+
 fn save_orin(
     cache: &Path,
     key: &str,
@@ -227,6 +244,9 @@ fn save_orin(
     if key == jetson_pick::PARALLAX_ID {
         if let Some(reason) = jetson_pick::parallax_blocked_reason(link, parked) {
             return Err(reason.into());
+        }
+        if link["orin_nx4_local"] == true || parallax::profile(cache).local {
+            return Err("nx4_link_required".into());
         }
         return parallax::save(cache, true, parked).map_err(error);
     }
@@ -320,6 +340,15 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
                 _ => e.to_string(),
             })?;
             return Ok(serde_json::json!({"ok": true, "library": status(&repository)}));
+        }
+        if body["action"] == "orin_nx4" {
+            select_local(
+                &jetlink_cache(),
+                key,
+                &fresh_jetlink_status(),
+                orin_parked(),
+            )?;
+            return Ok(serde_json::json!({"ok":true,"library":status(&repository)}));
         }
         if body["action"] == "orin" {
             save_orin(
@@ -614,4 +643,25 @@ mod tests {
             "t6w5_jetson_only"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_choice_does_not_fall_through_to_an_official_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let id = jetson_pick::PARALLAX_ID;
+    let mut link = serde_json::json!({"transport":"usb","state":"ready","orin_parallax_ready":true,"orin_nx4_local":true});
+    assert!(save_orin(cache, id, &link, true).is_err());
+    assert!(select_local(cache, id, &link, false).is_err());
+    assert!(select_local(cache, jetson_pick::LS2_ID, &link, true).is_err());
+    assert!(!parallax::profile(cache).requested);
+    select_local(cache, id, &link, true).unwrap();
+    let p = parallax::profile(cache);
+    assert!(p.local && p.requested && !p.current);
+    link["orin_nx4_local"] = false.into();
+    assert!(select_local(cache, id, &link, true).is_err());
+    assert!(save_orin(cache, id, &link, true).is_err());
+    parallax::save(cache, false, true).unwrap();
+    assert_eq!(parallax::profile(cache), parallax::Profile::default());
 }

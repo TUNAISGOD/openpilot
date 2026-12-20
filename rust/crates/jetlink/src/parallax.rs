@@ -38,6 +38,7 @@ pub(crate) fn spec() -> Result<ModelSpec, Error> {
 pub struct Profile {
     pub current: bool,
     pub requested: bool,
+    pub local: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +46,8 @@ struct Choice {
     boot: String,
     current: bool,
     requested: bool,
+    #[serde(default)]
+    local: bool,
 }
 
 fn boot_id() -> std::io::Result<String> {
@@ -70,6 +73,7 @@ fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
             choice.requested
         },
         requested: choice.requested,
+        local: choice.local && (choice.requested || (boot == choice.boot && choice.current)),
     })
 }
 
@@ -84,13 +88,43 @@ pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
         return Err(Error::Contract("orin_park_required"));
     }
     let boot = boot_id()?;
-    let current = read_at(cache, &boot)?.current;
+    let current = read_at(cache, &boot)?;
+    store(
+        cache,
+        boot,
+        current,
+        requested,
+        current.local && current.current,
+    )
+}
+
+pub fn save_local(cache: &Path, parked: bool) -> Result<(), Error> {
+    if !parked {
+        return Err(Error::Contract("orin_park_required"));
+    }
+    let boot = boot_id()?;
+    let current = read_at(cache, &boot)?;
+    if current.current && !current.local {
+        return Err(Error::Contract("parallax_reboot"));
+    }
+    store(cache, boot, current, true, true)
+}
+
+fn store(
+    cache: &Path,
+    boot: String,
+    profile: Profile,
+    requested: bool,
+    local: bool,
+) -> Result<(), Error> {
+    let current = profile.current;
     fs::create_dir_all(cache)?;
     let mut file = tempfile::NamedTempFile::new_in(cache)?;
     file.write_all(&serde_json::to_vec(&Choice {
         boot,
         current,
         requested,
+        local,
     })?)?;
     file.as_file().sync_all()?;
     file.persist(cache.join(FILE))
@@ -100,7 +134,9 @@ pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
 }
 
 pub(crate) fn release(cache: &Path) -> &'static [u8] {
-    if profile(cache).current {
+    // The NX4 extension is selected after V8 boot approval, never via the official PX updater.
+    let profile = profile(cache);
+    if profile.current && !profile.local {
         RELEASE
     } else {
         DEFAULT_RELEASE
