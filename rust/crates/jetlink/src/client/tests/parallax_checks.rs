@@ -448,6 +448,17 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
     parallax_inventory(&mut link, &base);
     assert_eq!(link["orin_nx4_local"], true);
     assert_eq!(jetson_pick::parallax_blocked_reason(&link, true), None);
+    let mut disabled = base.clone();
+    disabled.as_object_mut().unwrap().remove(NX4_LINK);
+    disabled["cached_models"] = json!([jetson_pick::LS2_SHA]);
+    disabled["carrot_aux_v1"] = json!(false);
+    disabled["carrot_aux_v2"] = json!(false);
+    parallax_inventory(&mut link, &disabled);
+    assert_eq!(link["orin_parallax_ready"], false);
+    assert_eq!(
+        jetson_pick::parallax_blocked_reason(&link, true),
+        Some("nx4_link_required")
+    );
     for key in [
         NX4_LINK,
         "carrot_aux_v2",
@@ -465,6 +476,26 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
             Some("nx4_link_required")
         );
     }
+}
+
+#[test]
+fn nx4_cancel_during_v8_fallback_must_not_switch_on_a_later_parked_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    local_choice(cache);
+    std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+    px::save(cache, false, true).unwrap();
+    let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    let mut client = v8_ls2(cache, peer, true);
+    assert_eq!(
+        client.connect().unwrap()["artifact_sha256"],
+        jetson_pick::LS2_SHA
+    );
+    assert_eq!(packet(&client.transport.sent[1]).0, 3);
+    assert!(!client.app.as_ref().unwrap().orin_changed());
+    assert!(!px::profile(cache).requested);
 }
 #[test]
 fn nx4_parked_switch_requires_a_new_connection_in_both_directions() {

@@ -2191,7 +2191,9 @@ fn nx4_transition(
         // and omitted its capability. Never fall through to the PX updater.
         if want_px {
             LocalBoot::set_active(&app.cache, false)?;
-            if nx4_available(hello) {
+            // A parked owner may have cancelled PX while V8 was the fallback.
+            // Never enter PX on a later rejoin after that cancellation.
+            if profile.requested && nx4_available(hello) {
                 if !app.parked() {
                     app.orin_pending = true;
                 } else if LocalBoot::claim(&app.cache, true)? {
@@ -2242,9 +2244,12 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
         && (orin_peer(hello) || legacy)
         && (installed || hello["carrot_boot_update_installed"] == true);
     let nx4 = nx4_available(hello);
+    // The NX4 V8 server still sends both keys as false when its auxiliary
+    // worker is unavailable. That is not permission to replace this runtime.
     let protected = hello.get(NX4_LINK).is_some()
         || (hello["carrot_source_commit"] == NX4_BASE
-            && (hello[crate::aux::CAPABILITY] == true || hello[crate::aux::CAPABILITY_V2] == true));
+            && (hello.get(crate::aux::CAPABILITY).is_some()
+                || hello.get(crate::aux::CAPABILITY_V2).is_some()));
     status["orin_nx4_local"] = json!(nx4);
     status["orin_nx4_protected"] = json!(protected);
     let full = !nx4 && !cached && models.is_some_and(|m| ls2::cache_full(hello, m));
