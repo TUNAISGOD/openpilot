@@ -67,14 +67,21 @@ pub const PARALLAX_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd
 
 /// The signed updater probes the engine before making it available. Do not
 /// upload a file, try LS2 provisioning or accept an older policy on this boot.
-pub(crate) fn parallax_pick(cache: &Path, hello: &Value, parked: bool) -> Result<AppPick, Error> {
+pub(crate) fn parallax_pick(
+    cache: &Path,
+    hello: &Value,
+    parked: bool,
+    local: bool,
+) -> Result<AppPick, Error> {
     if !orin_peer(hello)
         || hello["protocol"] != 2
         || hello[crate::parallax::CAPABILITY] != crate::parallax::SPEC_SHA
         || hello["carrot_source_commit"] != crate::parallax::SOURCE
         || hello["carrot_boot_update_v1"] == true
         || hello["engine_state"] == "failed"
-        || health_error(hello)
+        // A recent unrelated error can remain in Jetson telemetry for 30 s.
+        // Only a negotiated, resident NX4 engine may rejoin through that hold.
+        || (health_error(hello) && !(local && hello["loaded"] == PARALLAX_SHA))
         || !cached(hello, PARALLAX_SHA)
     {
         return Err(Error::Contract(
@@ -401,7 +408,23 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
         .and_then(Result::ok);
     // Only a temporary health veto on an otherwise usable parked pick
     // defers the entire fallback chain. Moving reconnects keep their guards.
-    let unhealthy = health_error(hello);
+    // On a local PX fallback, keep the exact approved V8 engine running.
+    // A health hold still forbids switching to or provisioning another LS2.
+    let unhealthy = health_error(hello)
+        && !(hello["carrot_source_commit"] == crate::parallax::NX4_BASE
+            && hello["protocol"] == 2
+            && hello["loaded"] == LS2_SHA
+            && ls2.is_some()
+            && matches!(
+                crate::parallax::boot_profile(cache),
+                crate::parallax::Profile {
+                    current: true,
+                    local: true,
+                    ..
+                }
+            )
+            && crate::selection::approved(cache)?
+                .is_some_and(|old| ls2.as_ref().is_some_and(|spec| same_contract(&old, spec))));
     let wait_for_ls2 = parked && unhealthy && ls2.is_some();
     let ls2 = ls2
         .filter(|_| !unhealthy)

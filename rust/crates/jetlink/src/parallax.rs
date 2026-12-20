@@ -7,6 +7,7 @@ pub(crate) const CAPABILITY: &str = "carrot_parallax_v3104";
 pub(crate) const SPEC_SHA: &str =
     "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
 pub(crate) const SOURCE: &str = "c335f5e14a242a2ea9f72f8769b19626d6877173";
+pub(crate) const NX4_BASE: &str = "84087a5b78118acc40234bfd8ef64235421f1aab";
 const RELEASE: &[u8] = include_bytes!("../data/parallax-release.json");
 const DEFAULT_RELEASE: &[u8] = include_bytes!("../data/host_release.json");
 const FILE: &str = "parallax-personal-v3104";
@@ -77,10 +78,76 @@ fn read_at(cache: &Path, boot: &str) -> std::io::Result<Profile> {
     })
 }
 
-pub fn profile(cache: &Path) -> Profile {
+/// The saved boot target is independent of the runtime that actually warmed up.
+pub(crate) fn boot_profile(cache: &Path) -> Profile {
     boot_id()
         .and_then(|boot| read_at(cache, &boot))
         .unwrap_or_default()
+}
+
+pub fn profile(cache: &Path) -> Profile {
+    let mut profile = boot_profile(cache);
+    if profile.current && profile.local {
+        profile.current = LocalBoot::read(cache).is_ok_and(|state| state.active);
+    }
+    profile
+}
+
+/// A rejected switch can end the USB session. Bound retries across new Clients
+/// and daemon restarts without overwriting a concurrent next-boot web choice.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LocalBoot {
+    boot: String,
+    to_px: u8,
+    to_base: u8,
+    active: bool,
+}
+
+impl LocalBoot {
+    const FILE: &'static str = "nx4-switch-boot";
+
+    fn read(cache: &Path) -> std::io::Result<Self> {
+        let boot = boot_id()?;
+        match fs::read(cache.join(Self::FILE)) {
+            Ok(bytes) => {
+                let saved: Self = serde_json::from_slice(&bytes)?;
+                if saved.boot == boot {
+                    return Ok(saved);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Self {
+            boot,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn claim(cache: &Path, to_px: bool) -> std::io::Result<bool> {
+        let mut state = Self::read(cache)?;
+        let attempts = if to_px {
+            &mut state.to_px
+        } else {
+            &mut state.to_base
+        };
+        // The first request may only retire a session that already saw frames.
+        if *attempts >= 2 {
+            return Ok(false);
+        }
+        *attempts += 1;
+        store_json(cache, Self::FILE, &state)?;
+        Ok(true)
+    }
+
+    pub(crate) fn set_active(cache: &Path, active: bool) -> std::io::Result<()> {
+        let mut state = Self::read(cache)?;
+        if state.active != active {
+            state.active = active;
+            store_json(cache, Self::FILE, &state)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
@@ -117,17 +184,25 @@ fn store(
     requested: bool,
     local: bool,
 ) -> Result<(), Error> {
-    let current = profile.current;
+    store_json(
+        cache,
+        FILE,
+        &Choice {
+            boot,
+            current: profile.current,
+            requested,
+            local,
+        },
+    )
+    .map_err(Into::into)
+}
+
+fn store_json(cache: &Path, name: &str, value: &impl serde::Serialize) -> std::io::Result<()> {
     fs::create_dir_all(cache)?;
     let mut file = tempfile::NamedTempFile::new_in(cache)?;
-    file.write_all(&serde_json::to_vec(&Choice {
-        boot,
-        current,
-        requested,
-        local,
-    })?)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
     file.as_file().sync_all()?;
-    file.persist(cache.join(FILE))
+    file.persist(cache.join(name))
         .map_err(|error| error.error)?;
     fs::File::open(cache)?.sync_all()?;
     Ok(())
@@ -135,7 +210,7 @@ fn store(
 
 pub(crate) fn release(cache: &Path) -> &'static [u8] {
     // The NX4 extension is selected after V8 boot approval, never via the official PX updater.
-    let profile = profile(cache);
+    let profile = boot_profile(cache);
     if profile.current && !profile.local {
         RELEASE
     } else {

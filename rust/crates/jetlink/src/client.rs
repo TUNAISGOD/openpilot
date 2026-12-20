@@ -202,14 +202,26 @@ impl AppSelection {
         (self.parked)() || crate::park::in_park()
     }
 
+    /// During the first PX warmup the public profile still reports the last
+    /// usable engine. A V8 fallback always follows the saved base chain.
+    fn orin_choice(&self) -> std::io::Result<String> {
+        if self.orin_key.as_deref() == Some(crate::jetson_pick::PARALLAX_ID)
+            && crate::parallax::boot_profile(&self.cache).current
+        {
+            return Ok(crate::jetson_pick::PARALLAX_ID.into());
+        }
+        crate::jetson_pick::base_choice(&self.cache)
+    }
+
     fn orin_selection_changed(&self) -> bool {
-        self.orin_key.as_ref().is_some_and(|saved| {
-            crate::jetson_pick::read(&self.cache).is_ok_and(|current| &current != saved)
-        }) || (self.ls2_retry
-            && matches!(
-                crate::jetson_pick::ls2_warmup_blocked(&self.cache),
-                Ok(false)
-            ))
+        self.orin_key
+            .as_ref()
+            .is_some_and(|saved| self.orin_choice().is_ok_and(|current| &current != saved))
+            || (self.ls2_retry
+                && matches!(
+                    crate::jetson_pick::ls2_warmup_blocked(&self.cache),
+                    Ok(false)
+                ))
     }
 
     fn orin_changed(&self) -> bool {
@@ -1162,6 +1174,23 @@ impl<T: Transport> Client<T> {
         state["spec"] = serde_json::to_value(expected)?;
         Ok(OrinEngine::Ready(state))
     }
+    /// The peer still runs PX but the comma wants V8. Keep the transport
+    /// open without binding an engine or publishing a driving socket. A real
+    /// disconnect (or entering Park) starts a fresh HELLO, never a hot loop.
+    fn wait_for_nx4_base(&mut self, until_park: bool) -> Result<Identity, Error> {
+        self.report("loading", "nx4-wait-base", None, None);
+        loop {
+            self.require_setup()?;
+            if until_park && self.app.as_ref().is_some_and(AppSelection::parked) {
+                return Err(Error::Closed);
+            }
+            let deadline = Deadline::after(Duration::from_secs(1))?;
+            let seq = self.send(12, b"{}", deadline)?;
+            self.expect(13, seq, deadline)?;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     fn connect_app(&mut self) -> Result<Identity, Error> {
         if self.dead {
             return Err(Error::Closed);
@@ -1187,20 +1216,37 @@ impl<T: Transport> Client<T> {
             check(&hello)?;
         }
         // No peripheral, engine or driving messages may precede the local switch.
-        if let Some(app) = &self.app {
-            let profile = crate::parallax::profile(&app.cache);
-            if hello["carrot_boot_update_v1"] != true
-                && (profile.local && profile.current || hello.get(NX4_LINK).is_some())
-            {
-                if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
-                    return Err(Error::Contract("nx4_link_required"));
-                }
-                if let Some(target) = nx4_transition(&hello, profile, app.parked())? {
+        let app = self.app.as_mut().ok_or(Error::Closed)?;
+        let profile = crate::parallax::boot_profile(&app.cache);
+        let mut parallax = self.jetson_peer && profile.current && !profile.local;
+        let mut local_base = false;
+        if self.jetson_peer
+            && hello["carrot_boot_update_v1"] != true
+            && (profile.local && profile.current || hello.get(NX4_LINK).is_some())
+        {
+            if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
+                // Auto framing must actually retry USB v2 after a v3 greeting.
+                self.hello_complete
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return Err(Error::Contract("nx4_link_required"));
+            }
+            match nx4_transition(&hello, profile, app)? {
+                Nx4Action::Switch(target) => {
                     let switch = json!({"client":{"name":"jetlinkd-rs","nonce":nonce},
                         "tuna_nx4_select_v1":target, "tuna_nx4_parked":true});
+                    // The retry record is durable now. Check park again before sending.
+                    if !app.parked() || !(app.connected)() {
+                        return Err(Error::Contract("orin_park_required"));
+                    }
                     self.send(1, &serde_json::to_vec(&switch)?, deadline)?;
                     return Err(Error::Closed);
                 }
+                Nx4Action::Base => {
+                    parallax = false;
+                    local_base = profile.current && profile.local;
+                }
+                Nx4Action::Parallax => parallax = true,
+                Nx4Action::WaitForBase { until_park } => return self.wait_for_nx4_base(until_park),
             }
         }
         if hello["carrot_wifi_v1"] == true {
@@ -1236,11 +1282,6 @@ impl<T: Transport> Client<T> {
             && hello["carrot_host"] == "jetson"
             && hello["backend"] == "trt"
             && crate::physical::legacy_usb_peer(&hello);
-        let parallax = self.jetson_peer
-            && self
-                .app
-                .as_ref()
-                .is_some_and(|app| crate::parallax::profile(&app.cache).current);
         if parallax && (!orin_usb || self.transport.version() != wire::Version::V2) {
             // Let automatic framing retry v2 after a v3 greeting.
             self.hello_complete
@@ -1255,7 +1296,8 @@ impl<T: Transport> Client<T> {
         let orin = if parallax {
             let app = self.app.as_mut().ok_or(Error::Closed)?;
             let parked = app.parked();
-            let pick = crate::jetson_pick::parallax_pick(&app.cache, &hello, parked)?;
+            let pick =
+                crate::jetson_pick::parallax_pick(&app.cache, &hello, parked, profile.local)?;
             app.orin_key = Some(pick.model.clone());
             app.parked_setup = parked;
             self.require_setup()?;
@@ -1272,7 +1314,7 @@ impl<T: Transport> Client<T> {
                 .as_mut()
                 .ok_or(Error::Contract("missing Orin selection"))?;
             let parked = app.parked();
-            app.orin_key = Some(crate::jetson_pick::read(&app.cache)?);
+            app.orin_key = Some(crate::jetson_pick::base_choice(&app.cache)?);
             // A cancelled load can finish on the host after the driver leaves
             // park. Do not replace a prior approval with that engine in motion.
             if crate::selection::approved(&app.cache)?
@@ -1286,6 +1328,9 @@ impl<T: Transport> Client<T> {
             let mut installed = if let Some(until) = restore_until {
                 self.require_upload()?;
                 self.wait_ls2_inventory(&payload, &mut hello, until)?;
+                None
+            } else if local_base {
+                // The optional PX selector must never provision an engine on V8.
                 None
             } else {
                 self.ensure_ls2(&mut hello, parked)?
@@ -1656,7 +1701,7 @@ impl<T: Transport> Client<T> {
             self.require_upload()?;
             let app = self.app.as_ref().ok_or(Error::Closed)?;
             // Springbok may itself be the fallback under a saved LS2 pick.
-            let current = crate::jetson_pick::read(&app.cache)?;
+            let current = app.orin_choice()?;
             if app.orin_key.as_ref() != Some(&current)
                 || (ls2_setup && current != crate::jetson_pick::LS2_ID)
                 || (springbok_setup
@@ -1669,6 +1714,12 @@ impl<T: Transport> Client<T> {
             }
             crate::selection::remember(&app.cache, &self.session_contract().spec)?;
             self.app.as_mut().ok_or(Error::Closed)?.parked_setup = false;
+        }
+        if parallax && profile.local {
+            crate::parallax::LocalBoot::set_active(
+                &self.app.as_ref().ok_or(Error::Closed)?.cache,
+                true,
+            )?;
         }
         if let Some(app) = self
             .app
@@ -2089,10 +2140,8 @@ impl<T: Transport> Backend for Client<T> {
     }
 }
 
-// The signed host probes its engine before switching releases. Check the
-// inventory of the current host before authorizing that first boot.
+use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
-const NX4_BASE: &str = "84087a5b78118acc40234bfd8ef64235421f1aab";
 
 fn nx4_mode(hello: &Value) -> Option<&str> {
     if hello["protocol"] != 2
@@ -2112,26 +2161,66 @@ fn nx4_mode(hello: &Value) -> Option<&str> {
 fn nx4_ccnc(hello: &Value) -> bool {
     hello[crate::aux::CAPABILITY] == true && hello[crate::aux::CAPABILITY_V2] == true
 }
+
+fn nx4_available(hello: &Value) -> bool {
+    nx4_mode(hello).is_some()
+        && nx4_ccnc(hello)
+        && hello["engine_state"] != "failed"
+        && hello["cached_models"]
+            .as_array()
+            .is_some_and(|models| models.iter().all(|sha| sha.as_str().is_some_and(valid_sha)))
+        && !crate::jetson_pick::health_error(hello)
+}
+
+enum Nx4Action {
+    Base,
+    Parallax,
+    Switch(&'static str),
+    WaitForBase { until_park: bool },
+}
+
 fn nx4_transition(
     hello: &Value,
     profile: crate::parallax::Profile,
-    parked: bool,
-) -> Result<Option<&'static str>, Error> {
-    let mode = nx4_mode(hello).ok_or(Error::Contract("nx4_link_required"))?;
+    app: &mut AppSelection,
+) -> Result<Nx4Action, Error> {
+    use crate::parallax::LocalBoot;
     let want_px = profile.current && profile.local;
-    if want_px && (!nx4_ccnc(hello) || crate::jetson_pick::health_error(hello)) {
+    if hello["carrot_source_commit"] == NX4_BASE && crate::physical::legacy_usb_peer(hello) {
+        // V8 can be healthy even if the optional selector failed its checks
+        // and omitted its capability. Never fall through to the PX updater.
+        if want_px {
+            LocalBoot::set_active(&app.cache, false)?;
+            if nx4_available(hello) {
+                if !app.parked() {
+                    app.orin_pending = true;
+                } else if LocalBoot::claim(&app.cache, true)? {
+                    return Ok(Nx4Action::Switch("parallax"));
+                }
+            }
+        }
+        return Ok(Nx4Action::Base);
+    }
+    if nx4_mode(hello) != Some("parallax") {
         return Err(Error::Contract("nx4_link_required"));
     }
-    let target = if want_px { "parallax" } else { "base" };
-    if target == mode {
-        return Ok(None);
+    if want_px {
+        if !nx4_ccnc(hello) {
+            return Err(Error::Contract("nx4_link_required"));
+        }
+        // parallax_pick additionally checks the exact policy, engine and
+        // in-motion approval. A transient health message is not a switch.
+        return Ok(Nx4Action::Parallax);
     }
-    if !parked {
-        return Err(Error::Contract("orin_park_required"));
+    let until_park = !app.parked();
+    if !until_park && LocalBoot::claim(&app.cache, false)? {
+        return Ok(Nx4Action::Switch("base"));
     }
-    Ok(Some(target))
+    Ok(Nx4Action::WaitForBase { until_park })
 }
 
+// The signed host probes its engine before switching releases. Check the
+// inventory of the current host before authorizing that first boot.
 fn parallax_inventory(status: &mut Value, hello: &Value) {
     use crate::jetson_pick::{orin_peer, PARALLAX_SHA};
     let models = hello["cached_models"]
@@ -2143,7 +2232,7 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
     let installed = cached && hello["carrot_source_commit"] == crate::parallax::SOURCE;
     // The pinned default runtime predates stateful_v2. Its boot gate can
     // install the new runtime, but this HELLO must never authorize inference.
-    let legacy = hello["carrot_source_commit"] == "84087a5b78118acc40234bfd8ef64235421f1aab"
+    let legacy = hello["carrot_source_commit"] == NX4_BASE
         && hello.get("stateful_v2").is_none()
         && hello["protocol"] == 2
         && hello["carrot_host"] == "jetson"
@@ -2152,12 +2241,10 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
         && hello["carrot_boot_update_v1"] != true
         && (orin_peer(hello) || legacy)
         && (installed || hello["carrot_boot_update_installed"] == true);
-    let nx4 = nx4_mode(hello).is_some()
-        && nx4_ccnc(hello)
-        && models.is_some()
-        && !crate::jetson_pick::health_error(hello);
+    let nx4 = nx4_available(hello);
     let protected = hello.get(NX4_LINK).is_some()
-        || (hello["carrot_source_commit"] == NX4_BASE && hello[crate::aux::CAPABILITY] == true);
+        || (hello["carrot_source_commit"] == NX4_BASE
+            && (hello[crate::aux::CAPABILITY] == true || hello[crate::aux::CAPABILITY_V2] == true));
     status["orin_nx4_local"] = json!(nx4);
     status["orin_nx4_protected"] = json!(protected);
     let full = !nx4 && !cached && models.is_some_and(|m| ls2::cache_full(hello, m));

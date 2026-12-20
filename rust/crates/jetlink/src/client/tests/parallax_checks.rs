@@ -146,7 +146,7 @@ fn pinned_legacy_orin_can_upgrade_but_cannot_run_parallax() {
     });
     parallax_inventory(&mut link, &peer);
     assert_eq!(jetson_pick::parallax_blocked_reason(&link, true), None);
-    assert!(jetson_pick::parallax_pick(dir.path(), &peer, true).is_err());
+    assert!(jetson_pick::parallax_pick(dir.path(), &peer, true, false).is_err());
     for (key, value) in [
         ("carrot_boot_update_installed", json!(false)),
         ("carrot_boot_update_v1", json!(true)),
@@ -276,6 +276,171 @@ fn nx4_peer(mode: &str) -> Value {
     }
     peer
 }
+
+fn local_choice(cache: &Path) {
+    std::fs::write(
+        cache.join(jetson_pick::PARALLAX_ID),
+        br#"{"boot":"prior","current":false,"requested":true,"local":true}"#,
+    )
+    .unwrap();
+}
+
+fn v8_ls2(cache: &Path, peer: Value, parked: bool) -> Client<AppWire> {
+    let spec = jetson_pick::ls2_spec().unwrap();
+    let mut client = usb(
+        cache,
+        peer,
+        Value::Null,
+        spec.output_count().unwrap(),
+        parked,
+    );
+    client.transport.replies[1] = json_reply(
+        4,
+        2,
+        json!({"state":"ready", "sha256":jetson_pick::LS2_SHA, "spec":spec}),
+    );
+    client
+}
+
+fn packet(bytes: &[u8]) -> (u16, Value) {
+    let header =
+        Header::decode_version(bytes[..32].try_into().unwrap(), wire::Version::V2).unwrap();
+    let body = serde_json::from_slice(&bytes[32..32 + header.length as usize]).unwrap();
+    (header.kind, body)
+}
+
+#[test]
+fn nx4_v8_keeps_approved_ls2_without_switch_or_px_on_unavailable_or_moving_hello() {
+    for missing in [NX4_LINK, "carrot_aux_v2", "severity", "telemetry", "park"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        local_choice(cache);
+        let saved = format!("{}:springbok-1-0:n16-kr-v8", jetson_pick::LS2_ID);
+        std::fs::write(cache.join("orin-model"), &saved).unwrap();
+        let spec = jetson_pick::ls2_spec().unwrap();
+        selection::remember(cache, &spec).unwrap();
+        let mut peer = nx4_peer("base");
+        peer["stateful_v2"] = json!(true);
+        peer["carrot_nav_u8_v1"] = json!(true);
+        match missing {
+            "severity" => peer[missing] = json!("error"),
+            "telemetry" => peer[missing] = json!({"carrot_health":{"severity":"error"}}),
+            "park" => {}
+            _ => {
+                peer.as_object_mut().unwrap().remove(missing);
+            }
+        }
+        let mut client = v8_ls2(cache, peer, missing != "park");
+        assert_eq!(
+            client.connect().unwrap()["artifact_sha256"],
+            jetson_pick::LS2_SHA,
+            "{missing}"
+        );
+        let (kind, request) = packet(&client.transport.sent[1]);
+        assert_eq!(kind, 3);
+        assert_eq!(request["sha256"], jetson_pick::LS2_SHA);
+        assert_eq!(client.transport.sent.len(), 12);
+        assert_eq!(selection::approved(cache).unwrap(), Some(spec));
+        assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+        assert_eq!(
+            std::fs::read_to_string(cache.join("orin-model")).unwrap(),
+            saved
+        );
+        assert_eq!(
+            client.app.as_ref().unwrap().orin_changed(),
+            missing == "park"
+        );
+        let profile = px::profile(cache);
+        assert!(profile.local && profile.requested && !profile.current);
+        assert!(!cache.join("ls2-install-boot").exists());
+        assert_eq!(
+            px::release(cache),
+            include_bytes!("../../../data/host_release.json")
+        );
+    }
+}
+
+#[test]
+fn nx4_declined_switch_is_bounded_across_clients_and_falls_back_to_v8() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    local_choice(cache);
+    std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+    let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    for _ in 0..2 {
+        let mut client = v8_ls2(cache, peer.clone(), true);
+        assert!(matches!(client.connect(), Err(Error::Closed)));
+        assert!(client.transport.closed);
+        assert_eq!(client.transport.sent.len(), 2);
+        let (kind, select) = packet(&client.transport.sent[1]);
+        assert_eq!(kind, 1);
+        assert_eq!(select["tuna_nx4_select_v1"], "parallax");
+        assert!(!px::profile(cache).current);
+    }
+    let mut client = v8_ls2(cache, peer, true);
+    assert_eq!(
+        client.connect().unwrap()["artifact_sha256"],
+        jetson_pick::LS2_SHA
+    );
+    assert!(!client.app.as_ref().unwrap().orin_changed());
+    assert!(!px::profile(cache).current);
+    assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+}
+
+#[test]
+fn nx4_active_px_rejoins_through_transient_health_only_with_an_exact_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    local_choice(cache);
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    let mut peer = nx4_peer("parallax");
+    peer["severity"] = json!("error");
+    assert!(usb(cache, peer.clone(), spec.clone(), px::REPLY, false)
+        .connect()
+        .is_err());
+    for parked in [true, false] {
+        let mut client = usb(cache, peer.clone(), spec.clone(), px::REPLY, parked);
+        assert_eq!(client.connect().unwrap()["artifact_sha256"], PARALLAX_SHA);
+        assert!(px::profile(cache).current);
+        assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::PARALLAX_ID);
+        assert_eq!(client.status.lock().unwrap()["orin_hello_error"], true);
+    }
+    for (key, value) in [
+        ("engine_state", json!("failed")),
+        ("loaded", Value::Null),
+        ("cached_models", json!([])),
+    ] {
+        let mut bad = peer.clone();
+        bad[key] = value;
+        let mut client = usb(cache, bad, spec.clone(), px::REPLY, true);
+        assert!(client.connect().is_err());
+        assert_eq!(client.transport.sent.len(), 1);
+    }
+}
+
+#[test]
+fn nx4_restore_never_drives_px_after_two_unconfirmed_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    for attempt in 0..3 {
+        let mut client = usb(cache, nx4_peer("parallax"), Value::Null, 0, true);
+        client.transport.replies.truncate(1);
+        assert!(matches!(client.connect(), Err(Error::Closed)));
+        assert_eq!(client.transport.sent.len(), 2);
+        let (kind, request) = packet(&client.transport.sent[1]);
+        if attempt < 2 {
+            assert_eq!(kind, 1);
+            assert_eq!(request["tuna_nx4_select_v1"], "base");
+        } else {
+            assert_eq!(kind, 12);
+            assert!(request.get("tuna_nx4_select_v1").is_none());
+        }
+        assert!(selection::approved(cache).unwrap().is_none());
+    }
+}
+
 #[test]
 fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
     let mut link = json!({"state":"ready","transport":"usb"});
@@ -307,26 +472,21 @@ fn nx4_parked_switch_requires_a_new_connection_in_both_directions() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         if from == "base" {
-            std::fs::write(
-                cache.join(jetson_pick::PARALLAX_ID),
-                br#"{"boot":"prior","current":false,"requested":true,"local":true}"#,
-            )
-            .unwrap();
+            local_choice(cache);
         }
         for parked in [false, true] {
             let mut client = usb(cache, nx4_peer(from), Value::Null, 0, parked);
             assert!(client.connect().is_err());
             let sent = &client.transport.sent;
-            assert_eq!(sent.len(), if parked { 2 } else { 1 });
-            let read = |i: usize| -> Value {
-                let size = wire::word(&sent[i], 16) as usize;
-                serde_json::from_slice(&sent[i][32..32 + size]).unwrap()
-            };
+            assert_eq!(sent.len(), if parked || from == "parallax" { 2 } else { 1 });
+            let read = |i: usize| packet(&sent[i]).1;
             assert!(read(0).get("tuna_nx4_select_v1").is_none());
             assert_eq!(read(0)["client"][px::CAPABILITY], px::SPEC_SHA);
             if parked {
                 assert_eq!(read(1)["tuna_nx4_select_v1"], to);
                 assert_eq!(read(1)["tuna_nx4_parked"], true);
+            } else if from == "parallax" {
+                assert_eq!(packet(&sent[1]).0, 12);
             }
         }
     }
@@ -335,11 +495,7 @@ fn nx4_parked_switch_requires_a_new_connection_in_both_directions() {
 fn nx4_local_never_uses_official_px_or_a_host_without_ccnc() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();
-    std::fs::write(
-        cache.join(jetson_pick::PARALLAX_ID),
-        br#"{"boot":"prior","current":false,"requested":true,"local":true}"#,
-    )
-    .unwrap();
+    local_choice(cache);
     let release: Value = serde_json::from_slice(px::release(cache)).unwrap();
     assert_eq!(release["source_commit"], NX4_BASE);
     let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
