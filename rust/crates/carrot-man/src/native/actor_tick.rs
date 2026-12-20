@@ -30,6 +30,7 @@ static ONROAD: AtomicBool = AtomicBool::new(false);
 pub(super) struct Tick<'a> {
     pub owner: &'a mut Owner,
     pub sub: &'a mut SubMaster,
+    pub stock_driver: &'a mut bus::StockDriver,
     pub publisher: &'a mut PubMaster,
     pub vision: &'a mut VisionCurveSpeed,
     pub geos: Option<&'a Geos>,
@@ -44,6 +45,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     let Tick {
         owner,
         sub,
+        stock_driver,
         publisher,
         vision,
         geos,
@@ -203,6 +205,8 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     } else {
         bus::stock_junction(&sub.state, mono, owner.serv.settings.stock_atc_mode)
     };
+    // The button edge which engages cruise can precede the first active tick.
+    let junction = stock_driver.guard(&mut owner.serv, onroad, junction);
     let decision = owner.serv.tick_with_stock_observation(
         TickInput {
             now: mono,

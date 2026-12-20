@@ -98,6 +98,7 @@ pub fn run(config: Config) -> Result<(), Error> {
         "mapRenderState",
     ];
     let mut sub = SubMaster::for_runtime(&topics, Options::default())?;
+    let mut stock_driver = super::bus::StockDriver::default();
     let mut publisher = PubMaster::for_runtime(&["carrotMan", "navRoute", "navInstructionCarrot"])?;
     let mut vision = VisionCurveSpeed::default();
     let geos = config
@@ -135,6 +136,7 @@ pub fn run(config: Config) -> Result<(), Error> {
             let result = iteration::tick(iteration::Tick {
                 owner: &mut owner,
                 sub: &mut sub,
+                stock_driver: &mut stock_driver,
                 publisher: &mut publisher,
                 vision: &mut vision,
                 geos: geos.as_ref(),

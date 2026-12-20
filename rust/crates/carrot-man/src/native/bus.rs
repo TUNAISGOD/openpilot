@@ -3,7 +3,7 @@ use crate::{
     navigation::v2,
     serv::{
         stock_turn::{Block, Junction, Matched, Observation},
-        CarState, GpsInput, InstructionInput,
+        CarState, CarrotServ, GpsInput, InstructionInput,
     },
     Error,
 };
@@ -116,6 +116,187 @@ pub fn fallback(state: &State) -> Result<Option<nav_instruction::Reader<'_>>, Er
     Ok(Some(topic!(state, "navInstruction", NavInstruction)))
 }
 
+fn speed_override(car: car_state::Reader<'_>) -> Result<bool, Block> {
+    use car_state::button_event::Type;
+    Ok(car.get_gas_pressed()
+        || car.get_brake_pressed()
+        || car.get_cruise_cancel_state()
+        || car
+            .get_button_events()
+            .map_err(|_| Block::Invalid)?
+            .iter()
+            .any(|button| {
+                matches!(
+                    button.get_type(),
+                    Ok(Type::AccelCruise
+                        | Type::DecelCruise
+                        | Type::SetCruise
+                        | Type::ResumeCruise
+                        | Type::Cancel
+                        | Type::MainCruise
+                        | Type::PaddleLeft
+                        | Type::PaddleRight)
+                )
+            }))
+}
+
+fn steering_override(car: car_state::Reader<'_>) -> bool {
+    car.get_steering_pressed()
+        || (car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
+}
+
+/// carState is 100 Hz, while the owner samples only the latest state at
+/// 20 Hz. Keep button edges and short overrides from the intervening frames.
+#[derive(Default)]
+pub(crate) struct StockInputs {
+    pub(crate) speed: bool,
+    pub(crate) steering: bool,
+    invalid: bool,
+    speed_turn: Option<Turn>,
+    steering_turn: Option<Turn>,
+}
+
+impl StockInputs {
+    pub(crate) fn observe(&mut self, mut bytes: &[u8]) -> Result<(), Block> {
+        let msg = capnp::serialize::read_message_from_flat_slice(&mut bytes, Default::default())
+            .map_err(|_| Block::Invalid)?;
+        let event = msg
+            .get_root::<event::Reader>()
+            .map_err(|_| Block::Invalid)?;
+        let event::CarState(Ok(car)) = event.which().map_err(|_| Block::Invalid)? else {
+            return Err(Block::Invalid);
+        };
+        if !event.get_valid() || !car.get_can_valid() || car.get_can_timeout() {
+            self.invalid = true;
+            return Ok(());
+        }
+        let speed = speed_override(car)?;
+        let steering = steering_override(car);
+        if speed || steering {
+            let turn = Candidate::read(car, event.get_log_mono_time())
+                .map(|c| c.turn)
+                .filter(|t| t.city);
+            if speed {
+                self.speed = true;
+                self.speed_turn = turn.or(self.speed_turn);
+            }
+            if steering {
+                self.steering = true;
+                self.steering_turn = turn.or(self.steering_turn);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(self, serv: &mut CarrotServ, mut observation: Observation) -> Observation {
+        use Block::*;
+        let mode = serv.settings.stock_atc_mode;
+        if mode == 0
+            || !serv.settings.vehicle_route_drive
+            || observation.is_ok_and(|m| !m.junction.turn.city)
+            || matches!(
+                observation,
+                Err(RouteOff | External | Inactive | NonCity | NoRoute)
+            )
+        {
+            return observation;
+        }
+        let current = observation.ok().map(|m| m.junction.turn);
+        let same = |turn: Option<Turn>| turn.zip(current).is_none_or(|(a, b)| a == b);
+        if self.speed && same(self.speed_turn) {
+            if let Some(turn) = self.speed_turn {
+                serv.cancel_stock_turn(turn, false);
+            }
+            return Err(Driver);
+        }
+        if self.steering && matches!(mode, 1 | 2) && same(self.steering_turn) {
+            if let Some(turn) = self.steering_turn {
+                serv.cancel_stock_turn(turn, true);
+            }
+            match &mut observation {
+                Ok(matched) => matched.turn_block = Some(Driver),
+                Err(NoTurn(_)) => return Err(Driver),
+                _ => {}
+            }
+        }
+        if self.invalid {
+            Err(Invalid)
+        } else {
+            observation
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StockDriver {
+    queue: Option<openpilot_msgq::MultiSubscriber>,
+    packet: Vec<u8>,
+}
+
+impl StockDriver {
+    fn drain(&mut self) -> Result<StockInputs, Block> {
+        if self.queue.is_none() {
+            let service =
+                openpilot_messaging::services::lookup("carState").ok_or(Block::Invalid)?;
+            self.queue = Some(
+                openpilot_msgq::MultiSubscriber::queued_for_runtime(&[
+                    openpilot_msgq::Subscription {
+                        endpoint: service.name,
+                        capacity: service.queue_size,
+                        polled: true,
+                    },
+                ])
+                .map_err(|_| Block::Invalid)?,
+            );
+            // The reader starts at the writer's current position, so the
+            // preceding interval is unknown. Wait for a full sampled tick.
+            return Err(Block::Stale);
+        }
+        let queue = self.queue.as_mut().ok_or(Block::Invalid)?;
+        let mut batch = StockInputs::default();
+        // Normally five frames. Bound work after a stall and reject the
+        // observation while the queue catches up.
+        for _ in 0..32 {
+            if !queue
+                .receive_one_into(0, &mut self.packet)
+                .map_err(|_| Block::Invalid)?
+            {
+                return Ok(batch);
+            }
+            if batch.observe(&self.packet).is_err() {
+                batch.invalid = true;
+            }
+        }
+        Err(Block::Stale)
+    }
+
+    pub(super) fn guard(
+        &mut self,
+        serv: &mut CarrotServ,
+        onroad: bool,
+        junction: Observation,
+    ) -> Observation {
+        if !onroad || serv.settings.stock_atc_mode == 0 || !serv.settings.vehicle_route_drive {
+            self.queue = None;
+            return junction;
+        }
+        let batch = self.drain();
+        if junction.is_ok_and(|m| !m.junction.turn.city)
+            || matches!(
+                junction,
+                Err(Block::RouteOff
+                    | Block::External
+                    | Block::Inactive
+                    | Block::NonCity
+                    | Block::NoRoute)
+            )
+        {
+            return junction;
+        }
+        batch?.apply(serv, junction)
+    }
+}
+
 pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
     use Block::*;
     // Do not reuse the last 800 ms match while mapsd withdraws it.
@@ -166,32 +347,13 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
     let route = car.get_vehicle_navi_display_route();
     let city = route.get_city_turn() || route.get_turn_mono_time() == 0;
     if mode != 0 && city {
-        use car_state::button_event::Type;
         if car.get_navi_motorway() || car.get_vehicle_navi_curve_road_allowed() {
             return Err(NonCity);
         }
         if car.get_vehicle_sensors_invalid() {
             return Err(Invalid);
         }
-        if car.get_cruise_cancel_state()
-            || car
-                .get_button_events()
-                .map_err(|_| Invalid)?
-                .iter()
-                .any(|button| {
-                    matches!(
-                        button.get_type(),
-                        Ok(Type::AccelCruise
-                            | Type::DecelCruise
-                            | Type::SetCruise
-                            | Type::ResumeCruise
-                            | Type::Cancel
-                            | Type::MainCruise
-                            | Type::PaddleLeft
-                            | Type::PaddleRight)
-                    )
-                })
-        {
+        if speed_override(car)? {
             return Err(Driver);
         }
     }
@@ -200,9 +362,7 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
     let turn_block = if city && matches!(mode, 1 | 2) {
         if car.get_steer_fault_permanent() || car.get_steer_fault_temporary() {
             Some(Invalid)
-        } else if car.get_steering_pressed()
-            || (car.get_turn_signal_driver_valid() && car.get_turn_signal_driver_direction() != 0)
-        {
+        } else if steering_override(car) {
             Some(Driver)
         } else if !control.get_lat_active() {
             Some(Inactive)
@@ -405,6 +565,109 @@ mod stock_tests {
         e.set_log_mono_time(10_000_000_000);
         fill(e);
         capnp::serialize::write_message_to_words(&msg)
+    }
+
+    #[test]
+    fn stock_driver_keeps_a_single_edge_between_latest_samples() -> Result<(), Error> {
+        use crate::serv::{settings::Settings, TickInput};
+        use car_state::button_event::Type;
+        let root = tempfile::tempdir()?;
+        let params = openpilot_params::Params::open(root.path(), "d")?;
+        params.put("AutoCurveSpeedLowerLimit", b"30")?;
+        let mut settings = Settings::read(&params)?;
+        settings.stock_atc_mode = 2;
+        settings.vehicle_route_drive = true;
+        settings.deceleration = 1.35;
+        settings.road_limit_offset = -1.;
+        let mut serv = CarrotServ::new(settings);
+        let input = TickInput {
+            now: 10.,
+            car: Some(CarState {
+                can_valid: true,
+                v_ego: 16.,
+                v_cruise: 80.,
+                ..Default::default()
+            }),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+        };
+        let mut j = Junction {
+            turn: Turn {
+                epoch: 100,
+                stamp: 200,
+                side: 1,
+                city: true,
+            },
+            distance: 26.,
+        };
+        let matched = Ok(Matched {
+            junction: j,
+            turn_block: None,
+        });
+        let batch = |change: fn(car_state::Builder<'_>)| {
+            let mut batch = StockInputs::default();
+            for i in 0..5 {
+                let packet = frame(|mut e| {
+                    e.set_log_mono_time(9_960_000_000 + i * 10_000_000);
+                    let mut c = e.init_car_state();
+                    c.set_can_valid(true);
+                    c.set_gear_shifter(car_state::GearShifter::Drive);
+                    c.set_vehicle_navi_map_turn_side(1);
+                    c.set_v_cruise(78. + i as f32);
+                    let mut route = c.reborrow().init_vehicle_navi_display_route();
+                    route.set_status(2);
+                    route.set_start_mono_time(100);
+                    route.set_turn_mono_time(200);
+                    route.set_turn_side(1);
+                    route.set_city_turn(true);
+                    route.set_turn_distance(26.);
+                    if i == 1 {
+                        change(c);
+                    }
+                });
+                batch.observe(&packet).unwrap();
+            }
+            batch
+        };
+        let automatic = batch(|_| {});
+        assert!(!automatic.speed && !automatic.steering);
+        assert!(automatic
+            .apply(&mut serv, matched)
+            .unwrap()
+            .turn_block
+            .is_none());
+        let edge = || batch(|c| c.init_button_events(1).get(0).set_type(Type::AccelCruise));
+        assert!(edge().speed);
+        let mut original = serv.clone();
+        original.settings.stock_atc_mode = 0;
+        assert!(edge().apply(&mut original, matched).is_ok());
+        let mut ramp = matched.unwrap();
+        ramp.junction.turn.city = false;
+        assert!(edge().apply(&mut serv, Ok(ramp)).is_ok());
+        let mut steering = serv.clone();
+        let short = batch(|mut c| c.set_steering_pressed(true));
+        assert!(short.steering && !short.speed);
+        let o = short.apply(&mut steering, matched);
+        let d = steering.tick_with_stock_observation(input.clone(), o);
+        assert_eq!(d.stock_atc_status, "driver_speed");
+        assert_eq!(d.source, "stock_turn");
+        assert!(d.stock_atc_turn.is_none());
+        // A tap during a map gap cancels the same OEM turn even if the
+        // match is first published after both the press and release.
+        assert_eq!(edge().apply(&mut serv, Err(NoMatch)).unwrap_err(), Driver);
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_eq!(d.stock_atc_status, "driver");
+        assert!(d.stock_atc_turn.is_none());
+        assert_ne!(d.source, "stock_turn");
+        j.turn.stamp += 1;
+        let d = serv.tick_with_stock_junction(input, Some(j));
+        assert!(d.stock_atc_turn.is_some());
+        Ok(())
     }
 
     #[test]

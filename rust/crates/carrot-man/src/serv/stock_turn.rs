@@ -92,6 +92,18 @@ pub struct Profile {
     pub(super) pass_epoch: Option<u64>,
 }
 
+impl super::CarrotServ {
+    /// A driver edge can arrive while the map match is briefly withdrawn.
+    /// Remember only the OEM candidate present on the edge itself.
+    pub(crate) fn cancel_stock_turn(&mut self, turn: Turn, steering_only: bool) {
+        if steering_only {
+            self.stock_turn.steering_cancelled = Some(turn);
+        } else {
+            self.stock_turn.retired = Some((turn, Block::Driver));
+        }
+    }
+}
+
 impl Profile {
     fn pass(&mut self, old: Approach, steering_allowed: bool) -> Observation {
         self.retired = Some((old.junction.turn, Block::Passed));
