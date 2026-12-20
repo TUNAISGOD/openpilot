@@ -277,6 +277,48 @@ class Runtime(unittest.TestCase):
         link.grid8(PX)
 
 
+def staged_sensor(folder):
+  source = Path(__file__).resolve().parents[2] / 'host_sensors.py'
+  target = folder / source.name
+  target.write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
+  return target
+
+
+class Display(unittest.TestCase):
+  def test_base_usb_before_reader_wrap(self):
+    class Base:
+      def __init__(self, transport, original):
+        self.t = NS(transport=transport)
+        self.telemetry = NS(health=object(), original=original)
+
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    staged_sensor(root)
+    bulk = NS(UsbBulkTransport=Usb)
+    with patch.object(link, 'ADDON', root), patch.object(link, 'trusted'), patch.dict(
+        sys.modules, {'jetlink.transport.usbbulk': bulk}), patch.object(threading.Thread, 'start') as start:
+      cls = link.base_display(Base)
+      original = NS(read=lambda: {'temp_c': 65.3})
+      self.assertIs(cls(object(), original).telemetry.original, original)
+      first = cls(Usb(), original).telemetry.original
+      second = cls(Usb(), original).telemetry.original
+      start.assert_called_once()
+      self.assertIs(first.sensors, second.sensors)
+      first.sensors.snapshot = time.monotonic(), dict(gpu_percent=0, power_w=13.1, fan_rpm=0)
+      row = second.read()
+      self.assertEqual(row['temp_c'], 65.3)
+      self.assertEqual(row['carrot_sensors']['fan_rpm'], 0)
+      self.assertEqual(row['carrot_sensors']['gpu_percent'], 0)
+      self.assertEqual(row['carrot_sensors']['power_w'], 13.1)
+      first.sensors.snapshot = time.monotonic() - 4, dict(fan_rpm=2400)
+      self.assertEqual(second.read()['carrot_sensors'], {})
+
+  def test_untrusted_sampler_keeps_base(self):
+    with patch.object(link, 'trusted', side_effect=ValueError):
+      self.assertIs(link.base_display(Session), Session)
+
+
 class Timing(unittest.TestCase):
   protocol = NS(Msg=Msg, Status=NS(OK=0), unpack_infer_req=struct.Struct('<II').unpack_from,
                 unpack_infer_resp=struct.Struct('<IIIII').unpack_from)
@@ -506,6 +548,7 @@ class Installation(unittest.TestCase):
     self.old.mkdir(parents=True)
     stack.enter_context(patch.multiple(install, ORIGINAL=hashlib.sha256(self.original).hexdigest(),
                                        SERVER=server, BACKUP=addon / 'server.py.original', LEGACY=self.legacy, OLD=self.old,
+                                       SENSOR_SOURCE=staged_sensor(root),
                                        TIMING_SOURCE=Path(__file__).resolve().parents[1] / 'frame_timing.py',
                                        MODULE=addon / 'nx4_px_link.py', link=link))
     stack.enter_context(patch.multiple(link, HOST=root, DATA=root, STORE=self.store, BASE=base, TOOLS=server.parent, ADDON=addon))
@@ -536,6 +579,21 @@ class Installation(unittest.TestCase):
     self.validate.side_effect = ValueError('missing candidate')
     install.install('remove', 1)
     self.assertEqual(self.server.read_bytes(), self.original)
+
+  def test_packaged_sampler_and_installer(self):
+    import runpy
+    import tarfile
+    package = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'package_selector.py'))
+    dest = self.root / 'test.tar'
+    package['build'](dest)
+    with tarfile.open(dest) as archive:
+      source = archive.extractfile('grid8-timing/host_sensors.py').read()
+      self.assertEqual(hashlib.sha256(source).hexdigest(), link.SENSOR_SHA)
+      self.assertEqual(source, install.addon_files()[link.ADDON / 'host_sensors.py'])
+
+  def test_bad_sensor_digest(self):
+    with patch.object(install, 'SENSOR_SOURCE', install.TIMING_SOURCE), self.assertRaisesRegex(ValueError, 'incorrect host_sensors'):
+      install.addon_files()
 
   def test_timing_integrity_before_and_after_install_and_independent_recovery(self):
     old = self.old_entry()

@@ -16,6 +16,7 @@ import tempfile
 from types import SimpleNamespace
 
 SOURCE = Path(__file__).resolve().with_name('nx4_px_link.py')
+SENSOR_SOURCE = SOURCE.with_name('host_sensors.py')
 TIMING_SOURCE = SOURCE.with_name('frame_timing.py')
 link = SimpleNamespace(**runpy.run_path(str(SOURCE)))
 require = link.require
@@ -228,6 +229,10 @@ def addon_files():
   timing = TIMING_SOURCE.read_bytes()
   require(hashlib.sha256(timing).hexdigest() == link.TIMING_SHA, 'incorrect frame_timing.py')
   files = {MODULE: SOURCE.read_bytes(), link.ADDON / 'frame_timing.py': timing}
+  require(SENSOR_SOURCE.is_file() and not SENSOR_SOURCE.is_symlink(), SENSOR_SOURCE)
+  sensors = SENSOR_SOURCE.read_bytes()
+  require(hashlib.sha256(sensors).hexdigest() == link.SENSOR_SHA, 'incorrect host_sensors.py')
+  files[link.ADDON / 'host_sensors.py'] = sensors
   for path, source in files.items():
     compile(source, str(path), 'exec')
   return files

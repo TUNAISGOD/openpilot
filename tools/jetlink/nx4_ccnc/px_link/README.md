@@ -7,7 +7,7 @@
 - 실기 적용 승인을 받은 뒤 주차, P단, 운전 보조 해제, 전원 유지 상태에서 작업하세요. 주차를 확인할 수 없으면 중지합니다. `--parked`는 작업자의 확인입니다. 설치기는 차량 상태를 직접 읽지 않습니다.
 - 기존 3.10.4 실행 중이면 콤마에서 LS2 Nav v2 A0로 돌아오고 V8 부팅 승인과 CCNC 정상을 확인합니다. 3.10.4는 새 전환기에서 선택할 수 없습니다.
 - USB 외의 복구 연결을 확보합니다. 기존 `carrot-jetlink.service`는 `User=jetlink`, `Restart=always`, 원래 USB·공용 캐시·제어 소켓 인자를 유지해야 합니다. `CARROT_ROOT`를 쓰기 가능하게 다시 마운트하지 마세요.
-- 새 `grid8-timing.tar`의 SHA-256을 PC 기록과 대조하고, 별도 루트 소유 디렉터리에 풉니다. `grid8-timing` 안에서 `sha256sum -c SHA256SUMS`로 `install.py`, `nx4_px_link.py`, `prepare_engine.py`, `frame_timing.py`, `README.md`를 확인하고 다음 명령을 실행합니다. `BUNDLES`에는 이미 전송한 두 결합본을 그대로 둡니다. 기존 묶음의 설치기를 실행하거나 서명된 런타임에 파일을 추가하지 마세요. 엔진을 준비하려면 `/run/carrot-data`에 2 GiB 이상 남아 있어야 합니다.
+- 새 `grid8-timing.tar`의 SHA-256을 PC 기록과 대조하고, 별도 루트 소유 디렉터리에 풉니다. `grid8-timing` 안에서 `sha256sum -c SHA256SUMS`로 `install.py`, `nx4_px_link.py`, `prepare_engine.py`, `frame_timing.py`, `host_sensors.py`, `README.md`를 확인하고 다음 명령을 실행합니다. `BUNDLES`에는 이미 전송한 두 결합본을 그대로 둡니다. 기존 묶음의 설치기를 실행하거나 서명된 런타임에 파일을 추가하지 마세요. 엔진을 준비하려면 `/run/carrot-data`에 2 GiB 이상 남아 있어야 합니다.
 
 ## 최초 준비와 연결
 
@@ -76,3 +76,9 @@ sudo -n /usr/bin/python3 -I -B install.py retire-3104 --parked --confirmed-px407
 ```
 
 기존 `nx4-px-3104-1220/candidate`의 3.10.4 런타임·ONNX·주행 엔진·메타데이터를 대조해 제거합니다. 기존 CCNC 자료와 나머지 파일은 `nx4-grid8/retired-3104`에 남깁니다. 저널이 없거나 파일이 바뀌었으면 정리하지 않습니다. PC 모의 시험은 이 디렉터리에서 `python3 -I -B test_px_link.py`로 실행할 수 있습니다.
+
+### 당근웹 젯슨 센서
+
+기본 V8 서버의 USB 연결에도 Grid8 두 모델과 같은 센서 수집기를 연결합니다. 기존 Grid8 묶음에는 수집기가 들어 있어 중복 실행하지 않습니다. 지연 기록을 끄더라도 센서는 동작합니다. 콤마4 329053de의 당근웹 주행 모델 선택 창에서 확인합니다.
+
+주차 후 LS2 Nav에서 GPU 사용률, VDD_IN 입력 전력, 팬 회전수를 확인하고 다른 모델로 전환한 뒤 다시 확인하세요. 첫 측정 전이나 읽기 실패, 연결 끊김, 측정 후 3초 이상 경과 시에는 해당 값이 비어 있을 수 있습니다. 0% 또는 0 rpm은 유효한 측정값입니다. USB 연결 중에도 지속적으로 비면 젯슨 서비스의 센서 접근 권한과 텔레메트리 갱신 간격을 확인하세요.

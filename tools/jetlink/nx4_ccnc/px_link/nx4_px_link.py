@@ -21,6 +21,7 @@ V8 = '84087a5b78118acc40234bfd8ef64235421f1aab'
 BASE = HOST / 'releases' / (V8 + '-memfix')
 TOOLS = BASE / 'tools/jetlink'
 ADDON = TOOLS / 'nx4_grid8_v1'
+SENSOR_SHA = 'aed7d735e767607a202c9e714295e54fe64db63d660c1f51a2a586adffd9a790'
 TIMING_SHA = 'd95b316e042b18d4bdc73ca17f18bbbc40a8691868b3da01262b5dceed231f07'
 DATA = Path('/run/carrot-data')
 STORE = DATA / 'nx4-grid8'
@@ -493,12 +494,37 @@ def serve(server):
     os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), target])
 
 
+def base_display(parent):
+  # Only V8 lacks the USB sampler. Grid8 bundles already attach it in main.
+  try:
+    path = ADDON / 'host_sensors.py'
+    trusted(ADDON)
+    trusted(path)
+    require(digest(path) == SENSOR_SHA, 'sensor module changed')
+    attach_sensors = runpy.run_path(str(path))['attach_sensors']
+  except Exception:
+    print('NX4 USB display sensors unavailable', flush=True)
+    return parent
+
+  class DisplaySession(parent):
+    def __init__(self, transport, *args, **kwargs):
+      super().__init__(transport, *args, **kwargs)
+      # The parent has wrapped self.t in VersionedReader. Keep the raw USB
+      # argument for the sampler's transport check and never wrap host telemetry.
+      try:
+        attach_sensors(self.telemetry, transport)
+      except Exception:
+        print('NX4 USB sensor attachment failed', flush=True)
+
+  return DisplaySession
+
+
 def attach(server, parent, protocol):
   # Called only by the local V8 entry point after its unmodified boot gate.
   from jetlink.transport.usbbulk import UsbBulkTransport
   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and sys.argv[1:] == BASE_ARGS, 'service arguments')
   check_gate()
-  server.Session = session_type(parent, protocol, UsbBulkTransport, 'base', server.LinkError, load_timing())
+  server.Session = session_type(base_display(parent), protocol, UsbBulkTransport, 'base', server.LinkError, load_timing())
   return lambda: serve(server)
 
 
