@@ -1,14 +1,19 @@
 """Offline tests. No Jetson, network, model, systemd or GPU access."""
 import contextlib
+import gc
 import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install
@@ -217,6 +222,7 @@ class Runtime(unittest.TestCase):
     stack.enter_context(patch.object(link.pwd, 'getpwnam', return_value=NS(pw_uid=os.getuid())))
     stack.enter_context(patch.object(link, 'check_gate'))
     stack.enter_context(patch.object(link, 'check_runtime'))
+    stack.enter_context(patch.object(link, 'load_timing', return_value=None))
     self.check = stack.enter_context(patch.object(link, 'validate'))
 
   def test_exec_after_cleanup_and_only_for_grid8(self):
@@ -271,6 +277,195 @@ class Runtime(unittest.TestCase):
         link.grid8(PX)
 
 
+class Timing(unittest.TestCase):
+  protocol = NS(Msg=Msg, Status=NS(OK=0), unpack_infer_req=struct.Struct('<II').unpack_from,
+                unpack_infer_resp=struct.Struct('<IIIII').unpack_from)
+
+  class Reader:
+    def _put(self, item):
+      return item
+
+  class Wire(Session):
+    def __init__(self):
+      super().__init__(Usb())
+      self.t = Timing.Reader()
+      self.t.transport = Usb()
+      self.send_lock = threading.Lock()
+      self.t.send = Mock()
+      self._reset(0)
+
+    def _reset(self, seq):
+      self.request = None
+
+    def _send(self, kind, seq, parts=(), flags=0):
+      with self.send_lock:
+        self.t.send(kind, seq, parts, flags)
+
+    def on_infer(self, req):
+      frame, status = Timing.protocol.unpack_infer_req(req.payload)
+      header = struct.pack('<IIIII', 0 if status else frame, status, 22000, 250, 23000)
+      self._send(Msg.INFER_RESP, req.seq, (header, b'private tensor'), req.flags)
+
+  def setUp(self):
+    stack = contextlib.ExitStack()
+    self.addCleanup(stack.close)
+    stack.enter_context(patch.dict(os.environ, JETLINK_TIMING='1'))
+    stack.enter_context(patch.object(link, 'ADDON', Path(__file__).resolve().parents[1]))
+    stack.enter_context(patch.object(link, 'trusted'))
+    link.load_timing.cache_clear()
+    self.addCleanup(link.load_timing.cache_clear)
+    # Retain real queue semantics without launching a daemon or touching tmpfs.
+    with patch.object(threading.Thread, 'start') as start:
+      self.tm = link.load_timing()
+      self.assertIs(self.tm, link.load_timing())
+      start.assert_called_once()
+    self.tm.begin.__globals__['_enabled'] = False
+    self.queue = self.tm._writer.pending
+
+  def connect(self, mode='base', sha=install.LS2):
+    cls = link.session_type(self.Wire, self.protocol, Usb, mode, LinkError, self.tm)
+    session = cls()
+    session.request = NS(sha256=sha)
+    return session
+
+  def infer(self, s, status=0, flags=0):
+    s.handle(NS(msg_type=Msg.INFER_REQ, seq=73, flags=flags, payload=struct.pack('<II', 145, status) + b'private image'))
+
+  def test_all_models_projection_early_replies_and_session_reuse(self):
+    for mode, sha in [('base', install.LS2), ('base', 'a' * 64), (PX, link.MODEL), (NOO, link.MODEL)]:
+      s = self.connect(mode, sha)
+      for status, flags in ((0, 0), (0, 32), (1, 0), (2, 0)):
+        self.infer(s, status, flags)
+        row = self.queue.get_nowait()
+        self.assertEqual((row['schema'], row['mode'], row['model_sha256']), (2, mode, sha))
+        self.assertEqual((row['frame_id'], row['wire_seq'], row['status']), (145, 73, status))
+        self.assertEqual((row['gpu_us'], row['queue_us'], row['total_us']), (22000, 250, 23000))
+        self.assertEqual(s.t.send.call_args.args[3], flags)
+        self.assertRegex(row['session_id'], '^[0-9a-f]{32}$')
+        self.assertNotIn('private', json.dumps(row))
+        self.assertNotIn('runqueue_wait_ns', row)
+        self.assertNotIn('send_wait_ns', row)
+        self.assertGreaterEqual(row['thread_cpu_ns'], row['send_cpu_ns'])
+        if (status, flags) == (0, 0):
+          first = row['session_id']
+        self.assertEqual(row['session_id'], first)
+      s._reset(1)
+      s._send(Msg.INFER_RESP, 73, (struct.pack('<IIIII', 145, 1, 0, 0, 0),))
+      direct = self.queue.get_nowait()
+      self.assertNotEqual(first, direct['session_id'])
+      self.assertIsNone(direct['model_sha256'])
+      self.assertEqual((direct['frame_id'], direct['wire_seq']), (145, 73))
+      self.assertEqual(s.t.send.call_count, 5)
+      self.assertTrue(self.queue.empty())
+
+  def test_aux_lock_and_transport_intervals_are_distinct(self):
+    s = self.connect()
+    entered, attempt = threading.Event(), threading.Event()
+    points = []
+    mark = self.tm.mark
+
+    def observe(key):
+      mark(key)
+      if key == 'send_lock_start_ns' and getattr(self.tm._local, 'row', None) is not None:
+        attempt.set()
+
+    def send(kind, *args):
+      self.assertTrue(s.send_lock.locked())
+      if kind == Msg.PING:
+        entered.set()
+        attempt.wait(2)
+      points.append(time.monotonic_ns())
+
+    s.t.send.side_effect = send
+    aux = threading.Thread(target=s._send, args=(Msg.PING, 41))
+    with patch.object(self.tm, 'mark', observe):
+      aux.start()
+      self.assertTrue(entered.wait(2))
+      self.infer(s)
+      aux.join(2)
+    row = self.queue.get_nowait()
+    stamps = [row['dispatch_ns'], row['send_start_ns'], row['send_lock_start_ns'], points[0], row['send_lock_ns'],
+              row['usb_send_start_ns'], points[1], row['usb_send_done_ns'], row['send_done_ns']]
+    self.assertEqual(stamps, sorted(stamps))
+    self.assertTrue(self.queue.empty())
+
+  def test_wait_counters_and_send_failure(self):
+    s = self.connect()
+    s.t.send.side_effect = LinkError('simulated USB failure')
+    wait = Mock(side_effect=[10, 12, 21, 24])
+    with patch.dict(self.tm.begin.__globals__, _wait=wait), patch.object(self.tm, '_wait', wait), \
+         self.assertRaisesRegex(LinkError, 'USB failure'):
+      self.infer(s)
+    row = self.queue.get_nowait()
+    self.assertEqual((row['send_failed'], row['send_wait_ns'], row['runqueue_wait_ns']), (1, 9, 14))
+    self.assertFalse(s.send_lock.locked())
+    self.assertIsNone(self.tm._local.row)
+    s.t.send.assert_called_once()
+
+  def test_only_exact_read_ahead_object_gets_enqueue_time(self):
+    class Packet:
+      msg_type, seq, flags, payload = Msg.INFER_REQ, 73, 0, struct.pack('<II', 145, 0)
+
+    s = self.connect()
+    early, later = Packet(), Packet()
+    self.assertIs(s.t._put(later), later)
+    s.handle(early)  # queued before the instrumentation was attached
+    self.assertNotIn('rx_queued_ns', self.queue.get_nowait())
+    s._reset(1)
+    s.handle(later)
+    row = self.queue.get_nowait()
+    self.assertLessEqual(row['rx_queued_ns'], row['dispatch_ns'])
+    ref = weakref.ref(later)
+    del later
+    gc.collect()
+    self.assertIsNone(ref())
+    ambiguous = Packet()
+    s.t._put(ambiguous)
+    s.t._put(ambiguous)
+    s.handle(ambiguous)
+    self.assertNotIn('rx_queued_ns', self.queue.get_nowait())
+
+  def test_slow_retention_boundaries_rotation_and_failure_isolation(self):
+    with tempfile.TemporaryDirectory() as temp:
+      normal = self.tm.Recorder(Path(temp) / 'normal')
+      slow = self.tm.Recorder(Path(temp) / 'slow')
+      link.keep_slow(normal, slow)
+      normal._append(dict(dispatch_ns=10, send_start_ns=40_000_010, send_done_ns=50_000_009))
+      self.assertFalse(slow.path.exists())
+      for fields in (dict(send_start_ns=10, send_done_ns=10_000_010),
+                     dict(rx_queued_ns=1, dispatch_ns=2, send_done_ns=50_000_001),
+                     dict(dispatch_ns=10, send_done_ns=50_000_010), dict(send_failed=1)):
+        normal._append(fields)
+      self.assertEqual(len(slow.path.read_text().splitlines()), 4)
+      slow.limit = slow.path.stat().st_size
+      normal._append(dict(send_failed=1))
+      self.assertEqual(len(slow.path.with_suffix('.1').read_text().splitlines()), 4)
+      with patch.object(slow, '_append', side_effect=OSError('full')):
+        normal._append(dict(send_failed=1))
+      normal._append({})
+      self.assertEqual(json.loads(normal.path.read_text().splitlines()[-1]), {'slow_dropped': 1})
+
+  def test_unavailable_diagnostics_or_full_queue_cannot_stop_replies(self):
+    s = self.connect()
+    with patch.object(link.os, 'urandom', side_effect=OSError('no entropy')):
+      self.infer(s)
+    with patch.object(self.tm, 'begin', side_effect=RuntimeError('diagnostics unavailable')):
+      self.infer(s)
+    self.assertTrue(self.queue.empty())
+    for _ in range(self.queue.maxsize + 1):
+      self.infer(s)
+    self.assertEqual(self.tm._writer.dropped, 1)
+    self.assertEqual(s.t.send.call_count, self.queue.maxsize + 3)
+
+  def test_opt_out_or_untrusted_helper_does_not_load(self):
+    for value in ('0', '1'):
+      link.load_timing.cache_clear()
+      with patch.dict(os.environ, JETLINK_TIMING=value), patch.object(link, 'digest', return_value='corrupt'), \
+           patch.object(link.runpy, 'run_path') as run:
+        self.assertIsNone(link.load_timing())
+        run.assert_not_called()
+
+
 class Maintenance(unittest.TestCase):
   def test_active_restarted_or_wrong_service_refused(self):
     stopped = 'User=jetlink\nRestart=always\nLoadState=loaded\nActiveState=inactive\nInactiveEnterTimestampMonotonic=55\n'
@@ -311,9 +506,13 @@ class Installation(unittest.TestCase):
     self.old.mkdir(parents=True)
     stack.enter_context(patch.multiple(install, ORIGINAL=hashlib.sha256(self.original).hexdigest(),
                                        SERVER=server, BACKUP=addon / 'server.py.original', LEGACY=self.legacy, OLD=self.old,
+                                       TIMING_SOURCE=Path(__file__).resolve().parents[1] / 'frame_timing.py',
                                        MODULE=addon / 'nx4_px_link.py', link=link))
     stack.enter_context(patch.multiple(link, HOST=root, DATA=root, STORE=self.store, BASE=base, TOOLS=server.parent, ADDON=addon))
     stack.enter_context(patch.object(install, 'trusted'))
+    trusted = link.trusted
+    stack.enter_context(patch.object(link, 'trusted', side_effect=lambda path: path.lstat()
+                                     if path == addon or path.parent == addon else trusted(path)))
     stack.enter_context(patch.object(link, 'check_gate'))
     self.stopped = stack.enter_context(patch.object(install, 'stopped'))
     self.validate = stack.enter_context(patch.object(link, 'validate'))
@@ -332,9 +531,31 @@ class Installation(unittest.TestCase):
     install.install('install', 1)
     install.install('install', 1)
     self.assertEqual(install.BACKUP.read_bytes(), self.original)
+    self.assertEqual((link.ADDON / 'frame_timing.py').read_bytes(), install.TIMING_SOURCE.read_bytes())
     self.assertEqual(self.server.read_bytes(), install.patched(self.original))
     self.validate.side_effect = ValueError('missing candidate')
     install.install('remove', 1)
+    self.assertEqual(self.server.read_bytes(), self.original)
+
+  def test_timing_integrity_before_and_after_install_and_independent_recovery(self):
+    old = self.old_entry()
+    invalid = self.root / 'invalid.py'
+    invalid.write_bytes(b'pass\n')
+    with patch.object(install, 'TIMING_SOURCE', invalid), self.assertRaisesRegex(ValueError, 'incorrect frame_timing'):
+      install.install('install', 1)
+    self.assertEqual(self.server.read_bytes(), old)
+    self.assertFalse(link.ADDON.exists())
+    install.install('install', 1)
+    module = link.ADDON / 'frame_timing.py'
+    module.write_bytes(invalid.read_bytes())
+    for action in ('check', 'install'):
+      with self.assertRaisesRegex(ValueError, 'extension differs'):
+        install.install(action, 1)
+    with self.assertRaisesRegex(ValueError, 'extension differs'):
+      install.retire(1)
+    module.unlink()
+    with patch.object(install, 'TIMING_SOURCE', module):
+      install.install('remove', 1)
     self.assertEqual(self.server.read_bytes(), self.original)
 
   def test_post_install_failure_restores_exact_previous_hook(self):

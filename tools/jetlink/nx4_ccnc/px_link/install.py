@@ -16,6 +16,7 @@ import tempfile
 from types import SimpleNamespace
 
 SOURCE = Path(__file__).resolve().with_name('nx4_px_link.py')
+TIMING_SOURCE = SOURCE.with_name('frame_timing.py')
 link = SimpleNamespace(**runpy.run_path(str(SOURCE)))
 require = link.require
 SERVER = link.TOOLS / 'server.py'
@@ -222,6 +223,23 @@ def entrypoint():
   return current, original, changed
 
 
+def addon_files():
+  require(TIMING_SOURCE.is_file() and not TIMING_SOURCE.is_symlink(), TIMING_SOURCE)
+  timing = TIMING_SOURCE.read_bytes()
+  require(hashlib.sha256(timing).hexdigest() == link.TIMING_SHA, 'incorrect frame_timing.py')
+  files = {MODULE: SOURCE.read_bytes(), link.ADDON / 'frame_timing.py': timing}
+  for path, source in files.items():
+    compile(source, str(path), 'exec')
+  return files
+
+
+def verify_addon(files):
+  link.trusted(link.ADDON)
+  for path, source in files.items():
+    link.trusted(path)
+    require(path.read_bytes() == source, 'installed extension differs; remove before reinstalling: ' + path.name)
+
+
 def install(action, stamp):
   current, original, changed = entrypoint()
   if action == 'remove':
@@ -233,15 +251,14 @@ def install(action, stamp):
     require(link.digest(SERVER) == ORIGINAL, 'V8 recovery failed')
     print('Original V8 restored. Data and backups retained. Service unchanged.')
     return
+  files = addon_files()
   verify_profiles(link.STORE)
-  source = SOURCE.read_bytes()
-  compile(source, str(MODULE), 'exec')
   installed = current == changed
-  for p in (link.ADDON, BACKUP, MODULE):
+  for p in (link.ADDON, BACKUP, *files):
     if os.path.lexists(p):
       trusted(p)
   if installed:
-    require(MODULE.read_bytes() == source, 'installed selector differs; remove before reinstalling')
+    verify_addon(files)
   elif action == 'install':
     link.ADDON.mkdir(mode=0o755, exist_ok=True)
     trusted(link.ADDON)
@@ -250,14 +267,16 @@ def install(action, stamp):
       require(BACKUP.read_bytes() == original, 'different backup exists')
     else:
       write(BACKUP, original, 0o600)
-    write(MODULE, source)
+    for path, source in files.items():
+      write(path, source)
     stopped(stamp)
     link.check_gate()
-    require(SERVER.read_bytes() == current and BACKUP.read_bytes() == original and MODULE.read_bytes() == source,
-            'concurrent update')
+    require(SERVER.read_bytes() == current and BACKUP.read_bytes() == original, 'concurrent update')
+    verify_addon(files)
     try:
       write(SERVER, changed)
       require(SERVER.read_bytes() == changed, 'post-install mismatch')
+      verify_addon(files)
       stopped(stamp)
       for mode in link.WIRE:
         link.validate(mode)
@@ -322,8 +341,8 @@ def legacy_files(root):
 
 def retire(stamp):
   current, _, changed = entrypoint()
-  trusted(MODULE)
-  require(current == changed and MODULE.read_bytes() == SOURCE.read_bytes(), 'install Grid8 first')
+  require(current == changed, 'install Grid8 first')
+  verify_addon(addon_files())
   link.validate(link.PX, full=True)
   confirm_return()
   require(OLD.resolve(strict=True) == OLD and OLD.is_dir() and not OLD.is_mount(), OLD)
@@ -370,6 +389,7 @@ def main():
     if args.action == 'prepare':
       link.check_gate()
       entrypoint()
+      addon_files()
       prepare(args.bundles, args.model.absolute(), stamp)
     elif args.action == 'retire-3104':
       retire(stamp)

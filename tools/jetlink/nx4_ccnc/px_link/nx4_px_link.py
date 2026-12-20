@@ -1,20 +1,27 @@
 """USB v2 Grid8 selector for the protected NX4 memfix release only."""
+from collections import deque
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import pwd
+import re
 import runpy
 import signal
 import stat
 import sys
+import time
+from types import SimpleNamespace
+import weakref
 
 HOST = Path('/opt/carrot-jetlink')
 V8 = '84087a5b78118acc40234bfd8ef64235421f1aab'
 BASE = HOST / 'releases' / (V8 + '-memfix')
 TOOLS = BASE / 'tools/jetlink'
 ADDON = TOOLS / 'nx4_grid8_v1'
+TIMING_SHA = 'd95b316e042b18d4bdc73ca17f18bbbc40a8691868b3da01262b5dceed231f07'
 DATA = Path('/run/carrot-data')
 STORE = DATA / 'nx4-grid8'
 MODEL = '74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9'
@@ -172,7 +179,178 @@ def request(msg):
   return {}
 
 
-def session_type(parent, protocol, usb_type, mode, link_error):
+def keep_slow(writer, slow):
+  # Both files are written by the same background worker. A slow-log failure
+  # must not put the main writer into its one-second error backoff.
+  primary = writer._append
+
+  def append(row):
+    if slow.dropped:
+      row['slow_dropped'] = slow.dropped
+    primary(row)
+    try:
+      end = row.get('send_done_ns', 0)
+      start = row.get('rx_queued_ns', row.get('dispatch_ns', end))
+      if row.get('send_failed') or end - row.get('send_start_ns', end) >= 10_000_000 or end - start >= 50_000_000:
+        slow._append(row)
+    except Exception:
+      slow.dropped += 1
+
+  writer._append = append
+
+
+@cache
+def load_timing():
+  # frame_timing starts its own bounded writer at import. Load only once, after
+  # the boot gate, never in the installer or while probing the engine.
+  if os.environ.get('JETLINK_TIMING') == '0':
+    return None
+  try:
+    path = ADDON / 'frame_timing.py'
+    trusted(ADDON)
+    trusted(path)
+    require(digest(path) == TIMING_SHA, 'timing module changed')
+    timing = SimpleNamespace(**runpy.run_path(str(path)))
+    require(timing._writer is not None, 'writer unavailable')
+    slow = timing._writer.path.with_name('jetlink-timing-slow-%d.jsonl' % os.geteuid())
+    keep_slow(timing._writer, timing.Recorder(slow, limit=1 << 20))
+    return timing
+  except Exception as exc:
+    print('NX4 timing disabled:', exc, flush=True)
+    return None
+
+
+def observe_reader(reader, infer, stamps):
+  # The read-ahead worker may have started before we attach. Match only the
+  # same logical Message object (after chunk assembly), never just its seq.
+  put = weakref.WeakMethod(reader._put)
+
+  def enqueue(item):
+    try:
+      if item.msg_type == infer:
+        stamps.append((weakref.ref(item), item.seq, time.monotonic_ns()))
+    except Exception:
+      pass
+    return put()(item)
+
+  reader._put = enqueue
+
+
+def timed_session(parent, protocol, mode, timing):
+  # All three Session._send implementations have exactly one statement
+  # inside this lock: self.t.send(kind, seq, parts, flags). Bracket that call
+  # without replacing the transport or skipping the Carrot/CCNC wrappers.
+  class SendLock:
+    def __init__(self, lock):
+      self.lock = lock
+
+    def __getattr__(self, name):
+      return getattr(self.lock, name)
+
+    def __enter__(self):
+      timing.mark('send_lock_start_ns')
+      result = self.lock.__enter__()
+      try:
+        timing.mark('send_lock_ns')
+        timing.mark('usb_send_start_ns')
+        return result
+      except BaseException:
+        self.lock.release()
+        raise
+
+    def __exit__(self, *args):
+      try:
+        timing.mark('usb_send_done_ns')
+      finally:
+        self.lock.__exit__(*args)
+
+  class Timed(parent):
+    def __init__(self, *args, **kwargs):
+      super().__init__(*args, **kwargs)
+      self.send_lock = SendLock(self.send_lock)
+      self._rx = deque(maxlen=4)  # two queued, one dispatching, one waiting for room
+      try:
+        observe_reader(self.t, protocol.Msg.INFER_REQ, self._rx)
+      except Exception:
+        pass
+
+    def _reset(self, seq):
+      super()._reset(seq)
+      # A HELLO may recycle both frame and wire numbers without a reconnect.
+      self._timing_session = None
+
+    def _begin_timing(self, seq):
+      try:
+        timing.begin(self.t, seq)
+        row = timing._local.row
+        if row is not None:
+          if not getattr(self, '_timing_session', None):
+            self._timing_session = os.urandom(16).hex()
+          sha = getattr(getattr(self, 'request', None), 'sha256', None)
+          row.update(schema=2, mode=mode, session_id=self._timing_session,
+                     model_sha256=sha.lower() if isinstance(sha, str) and re.fullmatch('[a-fA-F0-9]{64}', sha) else None)
+        return row
+      except Exception:
+        timing._local.row = None
+        return None
+
+    def on_infer(self, packet):
+      row = self._begin_timing(packet.seq)
+      try:
+        stamps = [ns for ref, seq, ns in tuple(self._rx) if ref() is packet and seq == packet.seq]
+        if row is not None and len(stamps) == 1 and stamps[0] <= row['dispatch_ns']:
+          row['rx_queued_ns'] = stamps[0]
+        # NOT_READY and BAD_SHAPE can reply with frame 0 even for valid headers.
+        timing.identify(protocol.unpack_infer_req(packet.payload)[0])
+      except Exception:
+        pass
+      try:
+        return super().on_infer(packet)
+      finally:
+        timing.finish()
+
+    def _send(self, kind, seq, parts=(), flags=0):
+      if kind != protocol.Msg.INFER_RESP:
+        return super()._send(kind, seq, parts, flags)
+      row = getattr(timing._local, 'row', None)
+      direct = row is None
+      if direct:
+        row = self._begin_timing(seq)
+      if row is None:
+        return super()._send(kind, seq, parts, flags)
+      cpu = wait = None
+      try:
+        frame, status, gpu, queue, total = protocol.unpack_infer_resp(parts[0])
+        row.setdefault('frame_id', frame)
+        row.update(wire_seq=seq, status=status, gpu_us=gpu, queue_us=queue, total_us=total)
+        wait = timing._wait()
+        cpu = time.thread_time_ns()
+      except Exception:
+        pass
+      timing.mark('send_start_ns')
+      try:
+        return super()._send(kind, seq, parts, flags)
+      except BaseException:
+        row['send_failed'] = 1
+        raise
+      finally:
+        timing.mark('send_done_ns')
+        try:
+          if cpu is not None:
+            row['send_cpu_ns'] = time.thread_time_ns() - cpu
+          if wait is not None:
+            end = timing._wait()
+            if end is not None and end >= wait:
+              row['send_wait_ns'] = end - wait
+        except Exception:
+          pass
+        if direct:
+          timing.finish()
+
+  return Timed
+
+
+def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
   msg = protocol.Msg
   grid = mode in WIRE
   require(grid or mode == 'base', 'unexpected runtime')
@@ -299,7 +477,7 @@ def session_type(parent, protocol, usb_type, mode, link_error):
         return self._error(packet.seq, 'nx4_px_prebuilt_only')
       return super().handle(packet)
 
-  return Selector
+  return Selector if timing is None else timed_session(Selector, protocol, mode, timing)
 
 
 def serve(server):
@@ -320,7 +498,7 @@ def attach(server, parent, protocol):
   from jetlink.transport.usbbulk import UsbBulkTransport
   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and sys.argv[1:] == BASE_ARGS, 'service arguments')
   check_gate()
-  server.Session = session_type(parent, protocol, UsbBulkTransport, 'base', server.LinkError)
+  server.Session = session_type(parent, protocol, UsbBulkTransport, 'base', server.LinkError, load_timing())
   return lambda: serve(server)
 
 
@@ -342,7 +520,7 @@ def grid8(mode):
   from jetlink.transport.usbbulk import UsbBulkTransport
   require(px.CAPABILITY == WIRE[mode] and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
   server = ns['server']
-  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError)
+  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())
 
   class PrebuiltHost(server.EngineHost):
     def _load_engine(self, artifact):
