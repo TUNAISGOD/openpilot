@@ -170,7 +170,7 @@ fn real_secondary_or_cutin_still_veto_with_three_horizons() {
 
 #[test]
 fn stop_with_far_car_visible_and_bad_frames_are_stock_immediately() {
-    for case in 0..8 {
+    for case in 0..11 {
         let (mut stock, mut trial, mut gate) = prime(1);
         let (mut input, ns) = sample(6, 0.3);
         let mut stamp = Some(ns);
@@ -195,6 +195,9 @@ fn stop_with_far_car_visible_and_bad_frames_are_stock_immediately() {
             4 => input.points[0].measured = false,
             5 => input.points[0].y_rel = f64::NAN,
             6 => input.points.push(input.points[0].clone()),
+            7 => input.points[0].a_lead = f64::NAN,
+            8 => input.points[0].a_rel = f64::NAN,
+            9 => input.points[0].j_lead = f64::INFINITY,
             _ => input.points[0].track_id = TrackId(39),
         }
         let a = stock.update(&input).unwrap();

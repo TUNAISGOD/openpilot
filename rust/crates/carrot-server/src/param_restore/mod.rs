@@ -137,6 +137,13 @@ impl<'a> Restore<'a> {
                 status = Status::Skipped;
                 reason = "excluded from backup restore".into();
                 can_apply = false;
+            } else if name.as_deref() == Some("TunaRadarGroup1")
+                && !crate::params::group1_choice(raw)
+            {
+                // Validate before Kind::Int rounds a fractional backup into an opt-in.
+                status = Status::Invalid;
+                reason = "TunaRadarGroup1 requires 0 or 1".into();
+                can_apply = false;
             } else {
                 match kind {
                     Kind::Unknown => {

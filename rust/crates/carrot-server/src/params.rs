@@ -16,9 +16,9 @@ pub fn internal_session(name: &str) -> bool {
 }
 
 pub(crate) fn group1_choice(value: &Value) -> bool {
-    value.number_eq(0)
-        || value.number_eq(1)
-        || matches!(value, Value::Text(_) if value.string().is_ok_and(|v| matches!(v.as_str(), "0" | "1")))
+    (matches!(value, Value::Integer(_)) && (value.number_eq(0) || value.number_eq(1)))
+        || value.text_eq("0")
+        || value.text_eq("1")
 }
 
 pub fn backup_excluded(name: &str) -> bool {
@@ -129,6 +129,10 @@ impl Backend {
                 .map_or_else(|| default.clone(), |value| Value::text(value));
         };
         if let Some(info) = metadata(name) {
+            // Match radard's exact byte check, including on corrupt storage.
+            if name == "TunaRadarGroup1" {
+                return self.typed_value(name, false).unwrap_or(Value::integer(0));
+            }
             let bytes = params.get(name).ok().flatten().unwrap_or_default();
             if info.kind == 1 {
                 return Value::Bool(bytes == b"1");
@@ -384,12 +388,46 @@ mod group1_tests {
                 v.as_bytes()
             );
         }
-        for v in ["2", "-1", "0.8", "null"] {
+        for v in ["2", "-1", "0.8", "null", "true", "1.0"] {
             assert!(backend.put(name, &Value::parse(v).unwrap(), None).is_err());
         }
         assert_eq!(
             backend.native_params().unwrap().get(name).unwrap().unwrap(),
             b"0"
         );
+        for raw in ["01", "1\n", "invalid", "2"] {
+            backend
+                .native_params()
+                .unwrap()
+                .put(name, raw.as_bytes())
+                .unwrap();
+            assert!(backend.get(name, &Value::Null).number_eq(0));
+            assert!(backend.typed_value(name, false).unwrap().number_eq(0));
+        }
+    }
+
+    #[test]
+    fn group1_restore_does_not_round_into_an_opt_in() {
+        use crate::{
+            param_changes::{History, Paths},
+            param_restore::Restore,
+            settings::Catalog,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(root.path(), "params").unwrap();
+        let mut backend = Backend::native(params, root.path().to_owned());
+        let catalog = Catalog::from_data(Value::parse("{}").unwrap()).unwrap();
+        let history = History::new(Paths {
+            log: root.path().join("changes.jsonl"),
+            baseline: root.path().join("baseline.json"),
+        });
+        let values = Value::object([("TunaRadarGroup1", Value::Float(0.8))]);
+        let result = Restore::new(&mut backend, &catalog, &history)
+            .apply(&values, &Value::Null, &Value::text("restore"))
+            .unwrap();
+        let summary = result.get("preview").get("summary");
+        assert!(summary.get("invalid").number_eq(1));
+        assert!(summary.get("selected").number_eq(0));
+        assert!(backend.get("TunaRadarGroup1", &Value::Null).number_eq(0));
     }
 }

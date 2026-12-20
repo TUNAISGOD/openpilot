@@ -205,6 +205,15 @@ impl Group1 {
             }
             _ => return None,
         };
+        // Point::aligned substitutes zero for missing dynamics. A continuity
+        // fill must not promote a corrupt measurement into a control lead.
+        let measured = unique_front(&input.points, id)?;
+        if ![measured.a_lead, measured.a_rel, measured.j_lead]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
         let points = controller.points_at_model_time(
             &input.points,
             input.v_ego,

@@ -4,6 +4,9 @@ use openpilot_params::{metadata, KeyInfo, KEYS};
 pub type BackupSchema = (Vec<String>, Vec<(String, u8)>);
 
 fn convert(info: &KeyInfo, bytes: &[u8]) -> Option<Value> {
+    if info.name == "TunaRadarGroup1" {
+        return Some(Value::integer(u8::from(bytes == b"1")));
+    }
     if info.kind == 1 {
         return Some(Value::Bool(bytes == b"1"));
     }
