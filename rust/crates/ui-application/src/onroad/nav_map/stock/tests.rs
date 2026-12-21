@@ -160,6 +160,88 @@ fn last_fix_freezes_the_display_and_return_preserves_position_interpolation() {
     assert!((middle.bearing - shown).abs() <= 4.5);
 }
 
+fn slow_return(map: &mut NavMap, t: f64, rate: f32) -> f64 {
+    let state = inputs(
+        t,
+        rate,
+        |mut car| {
+            car.set_v_ego(4.);
+            car.get_vehicle_gps().unwrap().set_heading_deg(171.);
+        },
+        |_| {},
+    );
+    map.frame = Some(frame(t, 171.));
+    map.pose(&state, t).unwrap().bearing
+}
+
+#[test]
+fn moving_last_fix_expires_the_anchor_and_reacquires_below_correction_speed() {
+    // At 15 ticks the outage crosses 0.75 s on the first live draw.
+    for ticks in [15, 20, 49] {
+        let (mut map, shown) = turning();
+        for i in 1..=ticks {
+            let t = 10. + i as f64 / 20.;
+            let mut held = frame(t, 90.);
+            held.status = "last_fix".into();
+            if i == 10 {
+                held.valid_until = t;
+            }
+            map.frame = Some(held);
+            let state = inputs(
+                t,
+                30.,
+                |mut car| {
+                    car.set_v_ego(4.);
+                    car.get_vehicle_gps().unwrap().set_valid(false);
+                },
+                |_| {},
+            );
+            let bearing = map.pose(&state, t).map(|p| p.bearing);
+            assert_eq!(bearing, (i != 10).then_some(shown));
+        }
+        // 51.5 degrees of the turn were missed. No 5 m/s straight follows.
+        let mut previous = shown;
+        for i in 1..=60 {
+            let t = 10. + (ticks + i) as f64 / 20.;
+            let bearing = slow_return(&mut map, t, 0.);
+            let step = heading::difference(bearing, previous);
+            assert!((0. ..=1.201).contains(&step), "step {step} at {t}");
+            previous = bearing;
+        }
+        assert!((171. - previous).abs() < 4., "still at {previous}");
+        let turned = slow_return(&mut map, 10. + (ticks + 61) as f64 / 20., 20.);
+        assert!((turned - previous - 0.5).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn last_fix_without_verified_forward_motion_preserves_the_anchor() {
+    for case in 0..5 {
+        let (mut map, shown) = turning();
+        let mut held = frame(10.05, 90.);
+        held.status = "last_fix".into();
+        map.frame = Some(held);
+        for i in 1..=25 {
+            let t = 10. + i as f64 / 20.;
+            let state = inputs(
+                t,
+                30.,
+                |mut car| match case {
+                    0 => car.set_standstill(true),
+                    1 => car.set_gear_shifter(GearShifter::Park),
+                    2 => car.set_gear_shifter(GearShifter::Reverse),
+                    3 => car.set_v_ego(0.1),
+                    _ => car.set_can_valid(false),
+                },
+                |_| {},
+            );
+            assert_eq!(map.pose(&state, t).unwrap().bearing, shown);
+        }
+        assert_eq!(slow_return(&mut map, 11.30, 0.), shown);
+        assert!((slow_return(&mut map, 11.35, 20.) - shown - 0.5).abs() < 1e-5);
+    }
+}
+
 #[test]
 fn a_short_poll_gap_hides_the_dot_without_seeding_or_integrating_on_return() {
     let (mut map, shown) = turning();

@@ -145,8 +145,7 @@ impl Camera {
             .zip(messages::car_state(state).ok())
             .filter(|(_, car)| {
                 let nav = car.get_vehicle_navi_display_route();
-                frame.status != "last_fix"
-                    && frame.observed_at <= now
+                frame.observed_at <= now
                     && nav.get_display_start_mono_time() == frame.epoch
                     && matches!(nav.get_display_status(), 1 | 2 | 4)
                     && car.get_can_valid()
@@ -154,16 +153,14 @@ impl Camera {
                     && car.get_gear_shifter() == Ok(GearShifter::Drive)
                     && !car.get_standstill()
             });
-        let (course, motion, yaw) = if let Some((stamp, car)) = moving {
-            let motion = (stamp as f64 / 1e9, f64::from(car.get_v_ego()));
-            (
-                self.course(car, bearing, now),
-                Some(motion),
-                self.yaw(state, now),
-            )
+        // A last fix freezes rotation, but a moving car can still turn during
+        // the hold. Keep motion so the usual yaw outage expires the anchor.
+        let held = frame.status == "last_fix";
+        let motion = moving.map(|(stamp, car)| (stamp as f64 / 1e9, f64::from(car.get_v_ego())));
+        let (course, yaw) = if let Some((_, car)) = moving.filter(|_| !held) {
+            (self.course(car, bearing, now), self.yaw(state, now))
         } else {
-            // A visible last fix retains the displayed bearing in this epoch.
-            (None, None, None)
+            (None, None)
         };
         let dot = frame.points.is_empty()
             && matches!(frame.status.as_str(), "location" | "route_wait")
@@ -175,8 +172,8 @@ impl Camera {
             }
         }
         self.initial_dot = dot && (self.last.is_none() || self.initial_dot);
-        if dot && self.fix_time != 0 {
-            // Losing the heading flag does not mean the car turned north.
+        if held || (dot && self.fix_time != 0) {
+            // Neither the held camera nor a north-up dot supplies a new course.
             if let Some((_, previous, _)) = self.last {
                 pose.bearing = previous.bearing;
             }
