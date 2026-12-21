@@ -8,10 +8,14 @@
 //! frame then only places up to 16 textures, the route and the car on the
 //! GPU, and reads a parameter, the demand file and the route file at most
 //! once a second.
+mod heading;
+mod stock;
+
 use crate::{context::Context, paint::color, params::Read, state::messages};
 use openpilot_mapsd::display::{
     self, RouteFrame, Style, DEFAULT_VIEW_METERS, EGO_FRACTION, TILE_PIXELS, ZOOM,
 };
+use openpilot_messaging::state::State;
 use openpilot_startup_ui::renderer::DecodedImage;
 use openpilot_ui_framework::{
     draw::{Draw, ImageDraw, PixelBuffer, TextDraw, TextureResource},
@@ -83,11 +87,11 @@ struct Pose {
 impl Pose {
     fn blend(self, next: Self, t: f64) -> Self {
         let t = t.clamp(0., 1.);
-        let delta = (next.bearing - self.bearing + 180.).rem_euclid(360.) - 180.;
+        let delta = heading::difference(next.bearing, self.bearing);
         Self {
             longitude: self.longitude + (next.longitude - self.longitude) * t,
             latitude: self.latitude + (next.latitude - self.latitude) * t,
-            bearing: (self.bearing + delta * t).rem_euclid(360.),
+            bearing: heading::normalize(self.bearing + delta * t),
             speed: 0.,
         }
     }
@@ -148,7 +152,7 @@ pub struct NavMap {
     tiles: HashMap<Key, Tile>,
     decoder: Option<Decoder>,
     raw: Option<(Pose, f64)>,
-    follow: Option<(u64, Pose, Pose, f64)>,
+    stock: stock::Camera,
     displayed_view: Option<f64>,
 }
 
@@ -167,8 +171,23 @@ impl NavMap {
             tiles: HashMap::new(),
             decoder: None,
             raw: None,
-            follow: None,
+            stock: stock::Camera::default(),
             displayed_view: None,
+        }
+    }
+
+    fn set_style(&mut self, style: Option<Style>) {
+        if style != self.style {
+            self.style = style;
+            // Another style, other images: the textures go; the decoder
+            // thread stops with the panel.
+            self.tiles.clear();
+            self.route_stamp = None;
+            self.decoder = None;
+            self.route.clear();
+            self.frame = None;
+            self.displayed_view = None;
+            self.stock.reset();
         }
     }
 
@@ -177,18 +196,7 @@ impl NavMap {
             self.next_param = now + PARAM_EVERY;
             let style =
                 Style::from_mode(i64::from(context.params.integer("ShowNavMap").unwrap_or(0)));
-            if style != self.style {
-                self.style = style;
-                // Another style, other images: the textures go; the decoder
-                // thread stops with the panel.
-                self.tiles.clear();
-                self.route_stamp = None;
-                self.decoder = None;
-                self.route.clear();
-                self.frame = None;
-                self.displayed_view = None;
-                self.follow = None;
-            }
+            self.set_style(style);
             self.has_token = context
                 .params
                 .bytes("MapboxPublicKey")
@@ -227,55 +235,15 @@ impl NavMap {
         }
     }
 
-    /// carrot's own position (carrotMan), moved on along the heading between
-    /// its updates so the map glides instead of stepping.
-    fn pose(&mut self, context: &Context, now: f64) -> Option<Pose> {
+    fn pose(&mut self, state: &State, now: f64) -> Option<Pose> {
         if let Some(frame) = &self.frame {
             self.raw = None;
-            let camera = frame.camera.filter(|&[lon, lat, bearing]| {
-                now < frame.valid_until
-                    && lon.abs() <= 180.
-                    && lat.abs() < 85.
-                    && bearing.is_finite()
-                    && (lon != 0. || lat != 0.)
-            });
-            let Some([longitude, latitude, bearing]) = camera else {
-                self.follow = None;
-                return None;
-            };
-            let to = Pose {
-                longitude,
-                latitude,
-                bearing,
-                speed: 0.,
-            };
-            if matches!(
-                frame.status.as_str(),
-                "location" | "last_fix" | "route_wait"
-            ) && frame.points.is_empty()
-            {
-                self.follow = None;
-                return Some(to);
-            }
-            let (epoch, from, previous, at) = self.follow.unwrap_or((frame.epoch, to, to, now));
-            let current = from.blend(previous, (now - at) / ROUTE_EVERY);
-            let meters = ((previous.longitude - longitude) * latitude.to_radians().cos())
-                .hypot(previous.latitude - latitude)
-                * 111_320.;
-            // Never interpolate across route changes, GPS jumps or stale frames.
-            if epoch != frame.epoch || !(0. ..0.75).contains(&(now - at)) || meters >= 45. {
-                self.follow = Some((frame.epoch, to, to, now));
-                return Some(to);
-            }
-            if self.follow.is_none() || to != previous {
-                self.follow = Some((frame.epoch, current, to, now));
-            }
-            return Some(current);
+            return self.stock.pose(frame, state, now);
         }
-        self.follow = None;
+        // The external panel keeps carrotMan's original heading and motion.
+        self.stock.reset();
         {
-            let messages = context.messages.borrow();
-            let carrot = messages::carrot_man(&messages.state).ok()?;
+            let carrot = messages::carrot_man(state).ok()?;
             let pose = Pose {
                 latitude: f64::from(carrot.get_x_pos_lat()),
                 longitude: f64::from(carrot.get_x_pos_lon()),
@@ -400,7 +368,7 @@ impl NavMap {
         let rect = panel(area);
         draw.scissor(Some(rect))?;
         draw.rounded(rect, 0.0, color(18, 22, 30, 235))?;
-        let pose = self.pose(context, now);
+        let pose = self.pose(&context.messages.borrow().state, now);
         let frame = self.frame.as_ref().filter(|frame| now < frame.valid_until);
         let view = frame.map_or(DEFAULT_VIEW_METERS, |frame| frame.view_meters);
         let draw_route = self.frame.is_none() || frame.is_some();

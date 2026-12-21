@@ -1,8 +1,8 @@
-//! Typed cereal extraction from the final-source 30-service SubMaster boundary.
+//! Typed cereal extraction from the UI's SubMaster.
 use super::{ControlState, Input, Panda};
 use crate::Error;
 use openpilot_messaging::state::State;
-pub const SERVICES: [&str; 31] = [
+pub const SERVICES: [&str; 32] = [
     "modelV2",
     "controlsState",
     "onroadEvents",
@@ -34,6 +34,7 @@ pub const SERVICES: [&str; 31] = [
     "customReservedRawData0",
     "customReservedRawData1",
     openpilot_carrot_state::lane_marking::SERVICE,
+    "livePose",
 ];
 #[derive(Clone, Copy)]
 pub struct Clock {
@@ -148,6 +149,12 @@ reader!(
     "carState",
     CarState,
     openpilot_cereal::car_capnp::car_state::Reader<'_>
+);
+reader!(
+    live_pose,
+    "livePose",
+    LivePose,
+    openpilot_cereal::log_capnp::live_pose::Reader<'_>
 );
 reader!(
     model,
