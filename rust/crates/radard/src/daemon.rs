@@ -41,7 +41,13 @@ impl Radar {
         let output = if let Some(gate) = &mut self.group1 {
             // Optional checks cannot turn a usable stock tick into a daemon error.
             let sample = views.group1_sample(valid, now, model_ns, car_ns, errors);
-            gate.update(&mut self.controller, &input, sample)?
+            let pitch = views.pose().ok().and_then(|pose| {
+                let orientation = pose.get_orientation_n_e_d().ok()?;
+                orientation
+                    .get_valid()
+                    .then(|| f64::from(orientation.get_y()))
+            });
+            gate.update_with_pitch(&mut self.controller, &input, sample, pitch)?
         } else {
             self.controller.update(&input)?
         };

@@ -1,7 +1,6 @@
-//! NX4 Group 1 continuity for a brief dip in model confidence. A stationary
-//! reflector and a real stopped car can have identical observations. Never
-//! withhold a stock match, even for one sample. The experimental #648 blocker
-//! stays in the offline matcher. Only the moving-track evidence is shared.
+//! Opt-in NX4 Group 1 moving-lead continuity and uphill stopping-hold check.
+//! The experimental #648 stationary blocker stays in the offline matcher.
+mod uphill;
 use super::{Controller, Input, Output};
 use crate::{
     path::Path,
@@ -98,6 +97,7 @@ impl Lead {
 #[derive(Default)]
 pub struct Group1 {
     lead: Option<Lead>,
+    uphill: Option<uphill::Track>,
     pub filled: bool,
 }
 
@@ -106,17 +106,34 @@ impl Group1 {
         self.lead.as_ref().is_some_and(Lead::confirmed)
     }
 
-    /// None means an unhealthy frame. Never feed our output back into stock
-    /// state. The stock controller remains current even during a fill.
+    /// Without a valid pitch measurement only the continuity fill is available.
     pub fn update(
         &mut self,
         controller: &mut Controller,
         input: &Input,
         radar_ns: Option<u64>,
     ) -> Result<Output, Error> {
+        self.update_with_pitch(controller, input, radar_ns, None)
+    }
+
+    pub fn update_with_pitch(
+        &mut self,
+        controller: &mut Controller,
+        input: &Input,
+        radar_ns: Option<u64>,
+        pitch_rad: Option<f64>,
+    ) -> Result<Output, Error> {
         self.filled = false;
         let previous = self.lead.take();
-        let mut output = controller.update(input)?;
+        let sample = radar_ns.zip(pitch_rad);
+        let uphill = self
+            .uphill
+            .take()
+            .and_then(|track| track.advance(controller, input, sample?));
+        let skip = uphill.as_ref().and_then(uphill::Track::skip);
+        let mut output = controller.update_with_group1(input, skip)?;
+        self.uphill = sample
+            .and_then(|sample| uphill::Track::observe(uphill, controller, input, sample, &output));
         if let Some(ns) = radar_ns {
             self.lead = Self::observe(controller, input, ns, &output, previous);
             if output.lead_one.is_none() {

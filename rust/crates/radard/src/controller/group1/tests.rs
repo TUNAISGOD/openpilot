@@ -246,3 +246,202 @@ fn group1_changes_published_lead_only_on_first_missing_frame() {
         }
     }
 }
+
+// 20 Hz, empty vision, 10 m/s uphill. Range initially closes faster than
+// Doppler suggests. The two measurements after the last moving return shorten
+// the range by an extra 0.4 m. Confirm only if that discrepancy keeps growing.
+fn uphill_sample(tick: u64, collapse: u64, drift: f64) -> (Input, u64) {
+    let (mut input, ns) = sample(tick, 0.);
+    input.v_ego = 10.;
+    input.model.velocity[0] = input.v_ego;
+    let p = &mut input.points[0];
+    let low = tick.saturating_sub(collapse);
+    p.d_rel =
+        50. - 0.5 * tick as f64 - 0.2 * low.min(2) as f64 - drift * low.saturating_sub(2) as f64;
+    p.v_lead = match low {
+        0 => 5.,
+        1 => 2.,
+        2 => 0.8,
+        _ => -0.4,
+    };
+    p.v_rel = p.v_lead - input.v_ego;
+    input.model.leads[0].x = Some(vec![p.d_rel + 1.52]);
+    (input, ns)
+}
+
+fn production(mode: i32) -> Controller {
+    Controller::new(Options {
+        enable_radar_tracks: mode,
+        production_live_tracks: true,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn uphill_only_withholds_a_fresh_uncorroborated_stopping_hold() {
+    for mode in [1, 3] {
+        for (collapse, drift, pitch, expected) in [
+            (7, 0.08, Some(0.14), true),
+            (7, 0.00, Some(0.14), false),  // range correction settles
+            (7, 0.02, Some(0.14), false),  // coherent 0.4 m/s rollback
+            (24, 0.08, Some(0.14), false), // established moving car
+            (7, 0.08, Some(0.), false),
+            (7, 0.08, None, false),
+        ] {
+            let (mut base, mut trial) = (production(mode), production(mode));
+            let mut gate = Group1::default();
+            for tick in 0..=collapse + 5 {
+                let (input, ns) = uphill_sample(tick, collapse, drift);
+                let stock = base.update(&input).unwrap();
+                let out = gate
+                    .update_with_pitch(&mut trial, &input, Some(ns), pitch)
+                    .unwrap();
+                assert!(!gate.filled);
+                if expected && tick >= collapse + 3 {
+                    assert_eq!(stock.lead_one.unwrap().radar_track_id, 38);
+                    assert!(out.lead_one.is_none());
+                    assert_eq!(
+                        trial.primary_matcher.radar_only_moving_identity,
+                        Some(input.points[0].identity())
+                    );
+                } else {
+                    assert_eq!(
+                        serde_json::to_vec(&stock).unwrap(),
+                        serde_json::to_vec(&out).unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn uphill_hands_a_closer_reused_slot_back_to_stock_on_the_same_tick() {
+    for mode in [1, 3] {
+        for reuse in [10, 11] {
+            let (mut base, mut trial) = (production(mode), production(mode));
+            let mut gate = Group1::default();
+            for tick in 0..=reuse + 3 {
+                let (mut input, ns) = uphill_sample(tick, 7, 0.08);
+                if tick >= reuse {
+                    // At the first confirmation or one tick into suppression,
+                    // slot 38 switches to a stopped car 1 m closer than
+                    // stationary travel predicts, within stock's 2.5 m gate.
+                    let p = &mut input.points[0];
+                    p.d_rel = 49.6 - 0.5 * tick as f64 - 0.08 * (reuse - 10) as f64 - 1.;
+                    p.v_lead = 0.;
+                    p.v_rel = -input.v_ego;
+                    input.model.leads[0].x = Some(vec![p.d_rel + 1.52]);
+                }
+                let stock = base.update(&input).unwrap();
+                let out = gate
+                    .update_with_pitch(&mut trial, &input, Some(ns), Some(0.14))
+                    .unwrap();
+                if tick >= 10 {
+                    assert_eq!(stock.lead_one.unwrap().radar_track_id, 38);
+                    if tick < reuse {
+                        assert!(out.lead_one.is_none());
+                    } else {
+                        assert_eq!(out.lead_one.unwrap().radar_track_id, 38);
+                        assert!(gate.uphill.is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn uphill_delayed_doppler_does_not_delay_acquisition_or_interrupt_braking() {
+    let (mut base, mut trial) = (production(3), production(3));
+    let mut gate = Group1::default();
+    let mut range = 48.;
+    let speed = |t: f64| (6. - 9. * (t - 0.38).max(0.)).max(0.);
+    for tick in 0..40 {
+        let (mut input, ns) = sample(tick, 0.);
+        let t = tick as f64 * 0.05;
+        input.v_ego = 12.5;
+        input.model.velocity[0] = input.v_ego;
+        if tick > 0 {
+            range += (0.5 * (speed(t - 0.05) + speed(t)) - input.v_ego) * 0.05;
+        }
+        let p = &mut input.points[0];
+        p.d_rel = range;
+        p.v_lead = speed(t - 0.16) + (3.3 - 3.8 * t).max(0.);
+        p.v_rel = p.v_lead - input.v_ego;
+        let a = base.update(&input).unwrap();
+        let b = gate
+            .update_with_pitch(&mut trial, &input, Some(ns), Some(0.14))
+            .unwrap();
+        assert_eq!(a.lead_one.is_some(), tick >= 5);
+        assert_eq!(
+            serde_json::to_vec(&a).unwrap(),
+            serde_json::to_vec(&b).unwrap()
+        );
+    }
+}
+
+#[test]
+fn uphill_never_forgets_support_seen_only_during_acquisition() {
+    for tick_with_support in [0, 3, 5, 7] {
+        let (mut base, mut trial) = (production(3), production(3));
+        let mut gate = Group1::default();
+        for tick in 0..=14 {
+            let (mut input, ns) = uphill_sample(tick, 7, 0.08);
+            if tick == tick_with_support {
+                input.model.leads[0].probability = 0.26;
+            }
+            let a = base.update(&input).unwrap();
+            let b = gate
+                .update_with_pitch(&mut trial, &input, Some(ns), Some(0.14))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_vec(&a).unwrap(),
+                serde_json::to_vec(&b).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn uphill_releases_to_stock_on_the_first_supported_or_unhealthy_frame() {
+    for case in 0..8 {
+        let mut trial = production(3);
+        let mut gate = Group1::default();
+        for tick in 0..=12 {
+            let (mut input, ns) = uphill_sample(tick, 7, 0.08);
+            let mut sample_ns = Some(ns);
+            if tick == 11 {
+                match case {
+                    0 => input.model.leads[0].probability = 0.26,
+                    1 | 2 => {
+                        let mut p = input.points[0].clone();
+                        (p.source, p.track_id) = if case == 1 {
+                            ("scc".into(), TrackId(0))
+                        } else {
+                            ("corner235".into(), TrackId(235))
+                        };
+                        input.points.push(p);
+                    }
+                    3 => sample_ns = None,
+                    4 => input.points[0].j_lead = f64::NAN,
+                    5 => input.points.push(input.points[0].clone()),
+                    6 => input.model.leads[0].probability = f64::NAN,
+                    _ => input.points[0].v_rel = -8.,
+                }
+            }
+            let out = gate
+                .update_with_pitch(&mut trial, &input, sample_ns, Some(0.14))
+                .unwrap();
+            if tick == 10 {
+                assert!(out.lead_one.is_none());
+            } else if tick >= 5 {
+                assert_eq!(
+                    out.lead_one.unwrap().radar_track_id,
+                    38,
+                    "case {case}, tick {tick}"
+                );
+            }
+        }
+    }
+}

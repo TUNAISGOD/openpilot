@@ -79,6 +79,14 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
         Ok(result)
     }
     pub fn update(&mut self, input: &Input) -> Result<Output, Error> {
+        self.update_with_group1(input, None)
+    }
+
+    pub(super) fn update_with_group1(
+        &mut self,
+        input: &Input,
+        skip_stopping_front: Option<TrackId>,
+    ) -> Result<Output, Error> {
         let Input {
             time_s: time,
             v_ego,
@@ -114,7 +122,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
         } else {
             HashSet::from(["frontRadar".to_owned()])
         };
-        let mut matched = self.primary_matcher.update(
+        let mut matched = self.primary_matcher.update_with_group1(
             &primary::Frame {
                 vision: model.primary_vision(),
                 points: &selected,
@@ -126,6 +134,7 @@ impl<P: crate::predictor::CutOutPredictor> Controller<P> {
                 allowed_output_sources: Some(&allowed),
             },
             Some(stationary),
+            skip_stopping_front,
         );
         let vision = self.primary_matcher._vision_fallback;
         if matches!(self.enable_radar_tracks, -1 | 0) {

@@ -8,6 +8,15 @@ impl Matcher {
         frame: &Frame<'_>,
         stationary_points: Option<&[Point]>,
     ) -> Option<VisionMatch> {
+        self.update_with_group1(frame, stationary_points, None)
+    }
+
+    pub(crate) fn update_with_group1(
+        &mut self,
+        frame: &Frame<'_>,
+        stationary_points: Option<&[Point]>,
+        skip_stopping_front: Option<crate::point::TrackId>,
+    ) -> Option<VisionMatch> {
         self.update_vision_fallback(frame.vision);
         #[cfg(any(test, all(feature = "radar-648-replay", target_arch = "x86_64")))]
         self._fresh_stationary
@@ -173,7 +182,15 @@ impl Matcher {
         } else {
             stationary.or_else(|| moving.clone())
         };
-        let radar_moving = self.match_radar_moving(&outputs, frame.path, frame.time);
+        // Keep the moving history live for immediate recovery. Only withhold
+        // its stopping hold, never a new acquisition or a corroborated match.
+        let radar_moving = self
+            .match_radar_moving(&outputs, frame.path, frame.time)
+            .filter(|m| {
+                !(skip_stopping_front == Some(m.point.track_id)
+                    && m.point.source == "frontRadar"
+                    && m.point.v_lead <= RADAR_ONLY_MOVING_MIN_VLEAD_MPS)
+            });
         if let Some(regular) = regular {
             if let Some((_, radar)) = moving
                 .as_ref()

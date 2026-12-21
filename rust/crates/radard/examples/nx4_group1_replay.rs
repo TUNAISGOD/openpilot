@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut ego, mut yaw, mut radar_time, mut points) = (None, 0., 0_u64, Vec::new());
     let mut delay = None;
     let mut pose_ns = 0;
+    let mut pitch_rad = None;
     let mut warning = false;
     let mut inputs = Vec::new();
     let mut skipped = 0;
@@ -68,6 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(event::LivePose(x)) => {
                 let p = x?;
+                pitch_rad = p
+                    .get_orientation_n_e_d()
+                    .ok()
+                    .and_then(|o| (ev.get_valid() && o.get_valid()).then(|| f64::from(o.get_y())));
                 let a = p.get_angular_velocity_device()?;
                 pose_ns = if ev.get_valid()
                     && p.get_inputs_o_k()
@@ -127,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inputs.push((
                     std::mem::take(&mut restart),
                     radar_time,
+                    pitch_rad,
                     !warning
                         && !model.get_meta()?.get_hard_brake_predicted()
                         && [car_time, pose_ns, radar_time]
@@ -167,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fcw_changes = 0_u32;
     let mut stopped_frames = 0_u32;
     let mut fast_closing_frames = 0_u32;
-    for (restart, ts, healthy, input) in &inputs {
+    for (restart, ts, pitch_rad, healthy, input) in &inputs {
         if *restart {
             base = Controller::new(opts);
             trial = Controller::new(opts);
@@ -188,7 +194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(not(feature = "radar-648-replay"))]
             unreachable!()
         } else {
-            let output = gate.update(&mut trial, input, healthy.then_some(*ts))?;
+            let output =
+                gate.update_with_pitch(&mut trial, input, healthy.then_some(*ts), *pitch_rad)?;
             fills += u32::from(gate.filled);
             (output, (gate.trusted(), false, false))
         };
