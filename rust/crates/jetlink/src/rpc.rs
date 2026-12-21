@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn grid8_proxy_rejects_ambiguous_or_mismatched_owner_identity() {
         use crate::px420_wire::{
-            Profile::{NooV8, Px420},
+            Profile::{NooV8, Px421},
             MODEL_SHA, SPEC_SHA,
         };
         let hello = Hello {
@@ -379,9 +379,9 @@ mod tests {
             spec: serde_json::to_value(crate::parallax::spec().unwrap()).unwrap(),
             identity: [
                 ("artifact_sha256", MODEL_SHA),
-                ("grid8_profile", Px420.id()),
-                ("grid8_source", Px420.source()),
-                (Px420.capability(), SPEC_SHA),
+                ("grid8_profile", Px421.id()),
+                ("grid8_source", Px421.source()),
+                (Px421.capability(), SPEC_SHA),
             ]
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
@@ -401,12 +401,12 @@ mod tests {
             .unwrap();
             ProxyClient::from_stream(client)
         };
-        assert_eq!(connect(&hello).unwrap().session.grid8, Some(Px420));
+        assert_eq!(connect(&hello).unwrap().session.grid8, Some(Px421));
         for key in [
             "grid8_profile",
             "grid8_source",
             "artifact_sha256",
-            Px420.capability(),
+            Px421.capability(),
         ] {
             let mut bad = hello.clone();
             bad.identity.remove(key);
@@ -417,7 +417,7 @@ mod tests {
             ("grid8_source", NooV8.source()),
             (NooV8.capability(), SPEC_SHA),
             ("carrot_parallax_v3104", SPEC_SHA),
-            (Px420.capability(), MODEL_SHA),
+            (Px421.capability(), MODEL_SHA),
         ] {
             let mut bad = hello.clone();
             bad.identity.insert(key.into(), value.into());

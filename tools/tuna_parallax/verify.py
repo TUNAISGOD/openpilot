@@ -11,10 +11,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 DATA = Path(__file__).resolve().parents[2] / 'rust/crates/jetlink/data'
 SOURCE = 'c335f5e14a242a2ea9f72f8769b19626d6877173'
-PX420 = Path(__file__).resolve().parents[1] / 'jetlink/nx4_ccnc/px420'
-SOURCES = {'parallax': '6d4f9e6f251c6a53c878c83699210269f408e822', 'noo': '8259e3e08d88c8cd92d128e48feec5351acb3869'}
+NX4 = Path(__file__).resolve().parents[1] / 'jetlink/nx4_ccnc'
+SOURCES = {
+  '420': {'parallax': '6d4f9e6f251c6a53c878c83699210269f408e822', 'noo': '8259e3e08d88c8cd92d128e48feec5351acb3869'},
+  '421': {'parallax': 'a13462183fecceab35199ae8169fa4d896ede6a1'},
+}
 WEIGHTS = 'openpilot/selfdrive/modeld/parallax/heads/parallax_v4.npz'
-WEIGHTS_SHA = '9a9f503c6e0e12f3a30549aeb10092e571b8e739652fe8c544e85c93e970d248'
+WEIGHTS_SHA = {'420': '9a9f503c6e0e12f3a30549aeb10092e571b8e739652fe8c544e85c93e970d248',
+               '421': '1a6d35942efb7add6a7ada28188f8328379e4dd79c9313d71a7515affcdf6ee5'}
 LIB = 'third_party/jetlink/jetlink/'
 PLANS = {'turn.plan': '08ab0ace378b356ce5be641ebb69d8a49d21daac6ded7f6a01b7378487c95d17',
          'curb.plan': 'bd124ad673fd65e27f062a288253e376b1b76881077120119097f21ee0711aad'}
@@ -47,10 +51,16 @@ def verify_asset(path, pin):
       raise ValueError(f'{path}: SHA-256 mismatch')
 
 
-def verify_inputs(profile, bundle, onnx):
+def profile_source(profile, version):
+  if profile == 'noo' and version != '420':
+    raise ValueError('NX4 keeps the split Springbock NOO v8 runtime with --version 420')
+  return SOURCES[version][profile]
+
+
+def verify_inputs(profile, bundle, onnx, version='420'):
   legacy = profile == '3104'
-  source = SOURCE if legacy else SOURCES[profile]
-  manifest = DATA / 'parallax-release.json' if legacy else PX420 / (profile + '-release.json')
+  source = SOURCE if legacy else profile_source(profile, version)
+  manifest = DATA / 'parallax-release.json' if legacy else NX4 / ('px' + version) / (profile + '-release.json')
   release = json.loads(manifest.read_bytes())
   spec = json.loads((DATA / 'parallax.json').read_bytes())
   verify_pins(release, spec, source)
@@ -62,7 +72,7 @@ def verify_inputs(profile, bundle, onnx):
     if commit != source or graph != spec:
       raise ValueError('Bundled Jetson source or graph does not match the signed profile')
     if not legacy:
-      files = {WEIGHTS: WEIGHTS_SHA}
+      files = {WEIGHTS: WEIGHTS_SHA[version]}
       plans = {name for name in archive.getnames() if name.endswith('.plan')}
       if profile == 'noo':
         files.update({LIB + name: sha for name, sha in PLANS.items()})
@@ -78,10 +88,13 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('bundle', type=Path)
   parser.add_argument('onnx', type=Path)
-  parser.add_argument('--profile', choices=('3104', *SOURCES), default='3104')
+  parser.add_argument('--profile', choices=('3104', 'parallax', 'noo'), default='3104')
+  parser.add_argument('--version', choices=SOURCES, help='Grid8 release, default 420')
   args = parser.parse_args()
+  if args.profile == '3104' and args.version:
+    parser.error('--version requires --profile parallax or noo')
   try:
-    release, _ = verify_inputs(args.profile, args.bundle, args.onnx)
+    release, _ = verify_inputs(args.profile, args.bundle, args.onnx, args.version or '420')
   except InvalidSignature:
     parser.error('Invalid Jetson release signature')
   except (KeyError, TypeError, OSError, ValueError, tarfile.TarError) as error:

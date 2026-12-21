@@ -61,9 +61,11 @@ def exercise(root, cache_root, selector=False):
     assert (actual, token) == (kind, seq), (actual, token, kind, seq)
     return data
 
-  def hello(*, jetson=True, contract=px.SPEC_SHA, capability=px.CAPABILITY):
+  def hello(*, jetson=True, contract=px.SPEC_SHA, capability=px.CAPABILITY, old_client=False):
     client = {'name': 'jetlinkd-rs', 'nonce': '00ffff00', capability: contract, output_projection.CAPABILITY: output_projection.descriptor(),
               deferred_map.CAPABILITY: deferred_map.descriptor()}
+    if selector and not old_client:
+      client[link.READY] = True
     is_file = Path.is_file
     with patch.object(Path, 'is_file', lambda p: jetson if str(p) == '/etc/nv_tegra_release' else is_file(p)):
       send(P.Msg.HELLO_REQ, 1, json.dumps({'client': client}).encode())
@@ -108,7 +110,8 @@ def exercise(root, cache_root, selector=False):
     sys.path.insert(0, str(HERE.parent))
     with patch.dict(os.environ, JETLINK_TIMING='1'), patch.object(threading.Thread, 'start'):
       import frame_timing
-    cls = link.session_type(cls, P, UsbBulkTransport, mode, LinkError, frame_timing)
+    with patch.object(link, 'activation', return_value='1:123'):
+      cls = link.session_type(cls, P, UsbBulkTransport, mode, LinkError, frame_timing)
   session = connect(usb, cls)
   release = threading.Event()
   try:
@@ -120,6 +123,13 @@ def exercise(root, cache_root, selector=False):
       with patch.object(host_sensors, 'sensor_worker', return_value=NS(read=lambda: {'gpu_percent': 0, 'fan_rpm': 0})):
         host_sensors.attach_sensors(session.telemetry, usb)
     with patch.object(link, 'validate'):
+      if selector and px.V8:
+        original = hello(old_client=True)
+        assert original[link.READY_420] == [link.NOO] and link.READY not in original
+        assert original['carrot_springbock_noo_v8_px420_bsd'] == link.SPEC
+        standard = hello(capability='carrot_parallax_v420_bsd', old_client=True)
+        assert not any(key.startswith(link.POLICY_PREFIXES) for key in standard)
+        assert not session._parallax_negotiated
       info = hello()
       if selector:
         assert info[link.CAP] == mode and set(info[link.READY]) == set(link.WIRE)
@@ -206,7 +216,7 @@ def exercise(root, cache_root, selector=False):
     head, data = aux.decode(receive(aux.RESPONSE, 4))
     assert head['id'] == 70 and head['ok'] and head['outputs_dtype'] == 'f16'
     assert len(data) == 170 and np.all(np.frombuffer(data, '<f2') == 1.) and session.last_seq == 6
-    if selector and not px.V8:
+    if selector:
       assert session._lane_ok and not session._observed
       row = np.zeros(px.REPLY, np.float32)
       row[px.PREFIX] = 2
@@ -214,7 +224,7 @@ def exercise(root, cache_root, selector=False):
       with patch('builtins.print') as marker:
         session._send(P.Msg.INFER_RESP, 6, parts)
         receive(P.Msg.INFER_RESP, 6)
-        marker.assert_called_once_with('NX4_GRID8_PX420_CCNC_OK', flush=True)
+        marker.assert_called_once_with(link.PROBES[mode], '1:123', flush=True)
     print('Lane and Parallax replies precede a blocked detector response and keep their own sequences')
 
     send(aux.LOAD, 7, load)
@@ -266,7 +276,7 @@ def exercise(root, cache_root, selector=False):
         assert not session._parallax_negotiated
         try:
           send(P.Msg.HELLO_REQ, 2, json.dumps({'client': {'name': 'jetlinkd-rs', 'nonce': '00ffff00',
-                                                         link.WIRE[target]: link.SPEC},
+                                                         link.READY: True, link.WIRE[target]: link.SPEC},
                                               link.SELECT: target, link.PARKED: True}).encode())
         except LinkError as error:
           assert 'fresh USB' in str(error)

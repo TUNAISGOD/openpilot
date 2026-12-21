@@ -19,6 +19,10 @@ def manifest(folder, serial, version):
     with p.open('rb') as f:
       digest = hashlib.file_digest(f, 'sha256').hexdigest()
     files.append(dict(name=name, size=size, sha256=digest))
+  # Both transport names require the same suffix, but this release only
+  # updates standalone Parallax. Reject a different NOO before signing.
+  if version == '421' and files[2]['sha256'] != '76bbe36376fd6ecd370e4f13d885beda7e23e0f8e9abc6d7d27b652eb6d100f1':
+    raise ValueError('PX421 requires the original split NOO v8 archive from PX420')
   return json.dumps(dict(target='nx4-jetson-grid8-v2', serial=serial, files=files), separators=(',', ':')).encode('ascii')
 
 

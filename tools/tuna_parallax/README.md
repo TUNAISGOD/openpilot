@@ -1,13 +1,13 @@
-# Parallax 4.2.0과 Springbock NOO v8 서명 검증
+# Parallax 4.2.1과 Springbock NOO v8 서명 검증
 
-저장소 루트에서 Python 3.12와 cryptography로 [두 공식 배포 명세](../jetlink/nx4_ccnc/px420/README.md)의 Ed25519 서명, 런타임 커밋, 공통 ONNX와 그래프 규격, 4.2.0 가중치 및 NOO 전용 엔진을 확인합니다. 검증은 PC에서만 실행하며 파일을 설치하지 않습니다.
+저장소 루트에서 Python 3.12와 cryptography로 [두 공식 배포 명세](../jetlink/nx4_ccnc/px421/README.md)의 Ed25519 서명, 런타임 커밋, 공통 ONNX와 그래프 규격, 일반 Parallax 4.2.1 가중치와 NOO의 기존 4.2.0 가중치·전용 엔진을 확인합니다. 검증은 PC에서만 실행하며 파일을 설치하지 않습니다.
 
 ```sh
-python3 -I -B tools/tuna_parallax/verify.py --profile parallax "$ASSETS/parallax.tar.gz" "$MODEL"
-python3 -I -B tools/tuna_parallax/verify.py --profile noo "$ASSETS/noo.tar.gz" "$MODEL"
+python3 -I -B tools/tuna_parallax/verify.py --version 421 --profile parallax "$ASSETS/parallax.tar.gz" "$MODEL"
+python3 -I -B tools/tuna_parallax/verify.py --version 420 --profile noo "$ASSETS/noo.tar.gz" "$MODEL"
 ```
 
-검증 뒤 [NX4 CCNC 결합본 준비](../jetlink/nx4_ccnc/px420/README.md)와 [주차 전환기 설치·복구](../jetlink/nx4_ccnc/px_link/README.md)를 따르세요. 4.0.7에서 이전할 때는 기존 엔진을 검증해 별도 경로로 복사할 수 있습니다.
+검증 뒤 [NX4 CCNC 결합본 준비](../jetlink/nx4_ccnc/px421/README.md)와 [주차 전환기 설치·복구](../jetlink/nx4_ccnc/px_link/README.md)를 따르세요. 기존 4.2.0 원본 검증에는 `--version 420`을 지정합니다. 4.2.0 또는 4.0.7에서 이전할 때는 기존 엔진을 검증해 별도 경로로 복사할 수 있습니다.
 
 ## 이전 Parallax Personal 3.10.4
 

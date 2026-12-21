@@ -64,15 +64,15 @@ const SPRINGBOK_PREFERENCE: &str = "springbok-1-0:";
 pub const PARALLAX_ID: &str = "parallax-personal-v3104";
 pub const PARALLAX_NAME: &str = "Parallax Personal 3.10.4";
 pub const PARALLAX_SHA: &str = crate::px420_wire::MODEL_SHA;
-pub const PARALLAX420_ID: &str = crate::px420_wire::Profile::Px420.id();
-pub const PARALLAX420_NAME: &str = "Parallax 4.2.0";
+pub const PARALLAX421_ID: &str = crate::px420_wire::Profile::Px421.id();
+pub const PARALLAX421_NAME: &str = "Parallax 4.2.1";
 pub const NOO_V8_ID: &str = crate::px420_wire::Profile::NooV8.id();
 pub const NOO_V8_NAME: &str = "Springbock NOO v8";
 
 impl crate::px420_wire::Profile {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Px420 => PARALLAX420_NAME,
+            Self::Px421 => PARALLAX421_NAME,
             Self::NooV8 => NOO_V8_NAME,
         }
     }

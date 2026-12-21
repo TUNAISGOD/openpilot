@@ -1,5 +1,5 @@
 //! The shared Grid8 camera graph and NX4's parked model preference.
-//! See ajouatom/openpilot 97bd415b, jetlink/parallax_wire.py and parallax/vision/side.py.
+//! See ajouatom/openpilot 23e807d05, jetlink/parallax_wire.py and parallax/vision/side.py.
 use crate::{
     jetson_pick::PARALLAX_SHA, model_spec::ModelSpec, px420_wire::Profile as Grid8, Error,
 };
@@ -521,12 +521,12 @@ mod tests {
     }
 
     #[test]
-    fn grid8_connects_only_to_the_two_pinned_420_release_sources() {
+    fn grid8_connects_only_to_pinned_px421_and_original_noo420() {
         for (policy, data, sha) in [
             (
-                Grid8::Px420,
-                include_str!("../../../../tools/jetlink/nx4_ccnc/px420/parallax-release.json"),
-                "a098d631246aba2c54c57962ac26dbbc3aa80dd81c84871b678454b08cc5e626",
+                Grid8::Px421,
+                include_str!("../../../../tools/jetlink/nx4_ccnc/px421/parallax-release.json"),
+                "5d9a78502cf57effa31e17814e08aa63e3f4da45d361ced3661d6ef55d071633",
             ),
             (
                 Grid8::NooV8,
@@ -562,7 +562,39 @@ mod tests {
     }
 
     #[test]
-    fn persisted_407_noo_choice_and_warmed_state_cannot_approve_420() {
+    fn saved_420_choice_and_warmup_keep_split_noo_but_never_authorize_px421() {
+        for old in [
+            "carrot_parallax_v420_bsd",
+            "carrot_springbock_noo_v8_px420_bsd",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path();
+            let mut state = LocalBoot::read(cache).unwrap();
+            state.active = true;
+            state.active_grid8 = Some(old.into());
+            store_json(cache, LocalBoot::FILE, &state).unwrap();
+            let choice = Choice {
+                boot: state.boot,
+                current: true,
+                requested: true,
+                local: true,
+                grid8: Some(old.into()),
+            };
+            store_json(cache, FILE, &choice).unwrap();
+            if old == Grid8::NooV8.capability() {
+                assert_eq!(boot_profile(cache).requested_id, Some(Grid8::NooV8.id()));
+                assert_eq!(profile(cache).current_id, Some(Grid8::NooV8.id()));
+                assert!(local_request(cache).unwrap().to_px);
+            } else {
+                assert_eq!(boot_profile(cache), Profile::default());
+                assert_eq!(profile(cache), Profile::default());
+                assert!(!local_request(cache).unwrap().to_px);
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_407_noo_choice_and_warmed_state_cannot_approve_421() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         let old_id = Grid8::NooV8.id();
@@ -614,18 +646,18 @@ mod tests {
         assert_eq!(profile(cache), Profile::default());
         assert!(save(cache, true, true).is_err());
         assert!(save_grid8(cache, jetson_pick::PARALLAX_ID, true).is_err());
-        assert!(save_grid8(cache, Grid8::Px420.id(), false).is_err());
-        save_grid8(cache, Grid8::Px420.id(), true).unwrap();
-        assert_eq!(profile(cache).requested_id, Some(Grid8::Px420.id()));
+        assert!(save_grid8(cache, Grid8::Px421.id(), false).is_err());
+        save_grid8(cache, Grid8::Px421.id(), true).unwrap();
+        assert_eq!(profile(cache).requested_id, Some(Grid8::Px421.id()));
         assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
-        LocalBoot::set_active(cache, Some(Grid8::Px420)).unwrap();
+        LocalBoot::set_active(cache, Some(Grid8::Px421)).unwrap();
         save_grid8(cache, Grid8::NooV8.id(), true).unwrap();
         assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8.id()));
-        assert_eq!(profile(cache).current_id, Some(Grid8::Px420.id()));
-        assert_eq!(jetson_pick::read(cache).unwrap(), Grid8::Px420.id());
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px421.id()));
+        assert_eq!(jetson_pick::read(cache).unwrap(), Grid8::Px421.id());
         save(cache, false, true).unwrap();
         assert_eq!(profile(cache).requested_id, None);
-        assert_eq!(profile(cache).current_id, Some(Grid8::Px420.id()));
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px421.id()));
         LocalBoot::set_active(cache, None).unwrap();
         assert_eq!(profile(cache), Profile::default());
         assert_eq!(fs::read_to_string(cache.join("orin-model")).unwrap(), old);
@@ -635,7 +667,7 @@ mod tests {
     fn rejection_is_scoped_to_this_boot_and_exact_saved_request() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
-        save_grid8(cache, Grid8::Px420.id(), true).unwrap();
+        save_grid8(cache, Grid8::Px421.id(), true).unwrap();
         let request = local_request(cache).unwrap();
         LocalBoot::reject(cache, request).unwrap();
         assert!(profile(cache).failed);

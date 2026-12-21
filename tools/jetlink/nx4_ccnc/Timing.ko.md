@@ -10,7 +10,7 @@
 
 ## Grid8 주차 전환기와 함께 쓰는 송신 진단 (schema 2)
 
-2026년 12월 21일 준비본입니다. 기존 V8 서버를 사용하는 LS2 Nav, N16 계열, Springbok 등과 별도 Parallax 4.2.0, Springbock NOO v8의 공통 추론 응답을 기록합니다. 모델 이름이나 가중치 해시로 기록 여부를 결정하지 않습니다. 이 전환기를 거치지 않는 별도 서버, 콤마4 내장 모델, eGPU에는 적용되지 않습니다.
+2026년 12월 21일 준비본입니다. 기존 V8 서버를 사용하는 LS2 Nav, N16 계열, Springbok 등과 별도 Parallax 4.2.1, Springbock NOO v8의 공통 추론 응답을 기록합니다. 모델 이름이나 가중치 해시로 기록 여부를 결정하지 않습니다. 이 전환기를 거치지 않는 별도 서버, 콤마4 내장 모델, eGPU에는 적용되지 않습니다.
 
 ### 설치 준비
 
@@ -20,7 +20,7 @@
 python3 -B tools/jetlink/nx4_ccnc/package_selector.py grid8-timing.tar > grid8-timing.tar.sha256
 ```
 
-4.0.7에서 이전할 때는 [4.2.0 결합본 두 개](px420/README.md)를 새로 준비합니다. 설치 전 별도 루트 소유 폴더에서 PC에 기록한 아카이브 SHA-256과 대조하고 압축을 푼 뒤, `grid8-timing` 안에서 `sha256sum -c SHA256SUMS`를 확인합니다. 이 폴더의 새 설치기로 [주차 확인·설치·복구 절차](px_link/README.md)를 따릅니다. 아래의 구형 소스 치환 도구는 함께 실행하지 않습니다.
+4.0.7 또는 4.2.0에서 이전할 때는 [일반 Parallax 4.2.1과 기존 NOO v8 결합본](px421/README.md)을 준비합니다. 설치 전 별도 루트 소유 폴더에서 PC에 기록한 아카이브 SHA-256과 대조하고 압축을 푼 뒤, `grid8-timing` 안에서 `sha256sum -c SHA256SUMS`를 확인합니다. 이 폴더의 새 설치기로 [주차 확인·설치·복구 절차](px_link/README.md)를 따릅니다. 아래의 구형 소스 치환 도구는 함께 실행하지 않습니다.
 
 ### 기록 수집과 비교
 

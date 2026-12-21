@@ -133,7 +133,7 @@ fn metric(value: Option<f64>, limit: f64, prefix: &str, suffix: &str) -> (String
     }
 }
 
-const GRID8_PX_LABEL: &str = "PX 4.2.0";
+const GRID8_PX_LABEL: &str = "PX 4.2.1";
 const GRID8_NOO_LABEL: &str = "SB NOO v8";
 
 // The weights are shared. Only identify the policy after the live USB handshake.
@@ -144,7 +144,7 @@ fn live_policy(context: &Context, now: f64) -> Option<&'static str> {
         return None;
     }
     match openpilot_messaging::parallax::Session::read(messages::model(&sm.state).ok()?)?.profile {
-        Grid8Profile::Parallax420 => Some(jetson_pick::PARALLAX420_ID),
+        Grid8Profile::Parallax420 => Some(jetson_pick::PARALLAX421_ID),
         Grid8Profile::SpringbockNooV8Px420 => Some(jetson_pick::NOO_V8_ID),
         Grid8Profile::None | Grid8Profile::Parallax407 | Grid8Profile::SpringbockNooV8 => None,
     }
@@ -167,7 +167,7 @@ fn grid8_label(link: &Value, model: &Value, policy: Option<&str>) -> Option<&'st
         return None;
     }
     match link["grid8_profile"].as_str()? {
-        jetson_pick::PARALLAX420_ID => Some(GRID8_PX_LABEL),
+        jetson_pick::PARALLAX421_ID => Some(GRID8_PX_LABEL),
         jetson_pick::NOO_V8_ID => Some(GRID8_NOO_LABEL),
         _ => None,
     }
@@ -486,13 +486,13 @@ mod tests {
 
     #[test]
     fn grid8_requires_verified_profile_instead_of_shared_weights() {
-        let mut link = json!({"transport":"usb","peer":{"carrot_host":"jetson"},"orin_nx4_mode":"parallax420"});
-        let mut model = json!({"active":true,"validated":true,"grid8_profile":"parallax420","sha256":jetson_pick::PARALLAX_SHA});
-        let px = Some(jetson_pick::PARALLAX420_ID);
+        let mut link = json!({"transport":"usb","peer":{"carrot_host":"jetson"},"orin_nx4_mode":"parallax421"});
+        let mut model = json!({"active":true,"validated":true,"grid8_profile":"parallax421","sha256":jetson_pick::PARALLAX_SHA});
+        let px = Some(jetson_pick::PARALLAX421_ID);
         let noo = Some(jetson_pick::NOO_V8_ID);
         assert_eq!(grid8_label(&link, &model, px), None);
-        link["grid8_profile"] = "parallax420".into();
-        assert_eq!(grid8_label(&link, &model, px), Some("PX 4.2.0"));
+        link["grid8_profile"] = "parallax421".into();
+        assert_eq!(grid8_label(&link, &model, px), Some("PX 4.2.1"));
         assert_eq!(grid8_label(&link, &model, None), None);
         assert_eq!(grid8_label(&link, &model, noo), None);
         link["grid8_profile"] = "springbock_noo_v8".into();

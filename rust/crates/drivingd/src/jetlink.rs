@@ -78,7 +78,9 @@ pub fn policy_session(
     match (selected, receipt) {
         (Some(expected), Some((profile, connection))) if profile == expected && connection != 0 => {
             let profile = match profile {
-                Profile::Px420 => Grid8Profile::Parallax420,
+                // The 4.2.1 retrain keeps the 4.2.0 cereal payload and control gates.
+                // Only the version-pinned Jetlink handshake selects a policy.
+                Profile::Px421 => Grid8Profile::Parallax420,
                 Profile::NooV8 => Grid8Profile::SpringbockNooV8Px420,
             };
             Some(Session {
@@ -597,7 +599,7 @@ mod tests {
             (PARALLAX_SHA, None, None),
             (PARALLAX_SHA, None, receipt),
             (PARALLAX_SHA, Some(Profile::NooV8), None),
-            (PARALLAX_SHA, Some(Profile::Px420), receipt),
+            (PARALLAX_SHA, Some(Profile::Px421), receipt),
             (
                 PARALLAX_SHA,
                 Some(Profile::NooV8),
@@ -611,8 +613,8 @@ mod tests {
         assert_eq!(session.profile as u8, 4);
         let px = policy_session(
             PARALLAX_SHA,
-            Some(Profile::Px420),
-            Some((Profile::Px420, 8)),
+            Some(Profile::Px421),
+            Some((Profile::Px421, 8)),
         )
         .unwrap();
         assert_eq!(px.profile, Grid8Profile::Parallax420);

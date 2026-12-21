@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc};
 
 use crate::px420_wire::{
     self as grid,
-    Profile::{NooV8, Px420},
+    Profile::{NooV8, Px421},
 };
 
 fn hello() -> Value {
@@ -56,12 +56,12 @@ fn usb(cache: &Path, hello: Value, spec: Value, count: usize, parked: bool) -> C
 
 #[test]
 fn grid8_requires_single_pinned_policy_and_current_parked_approval() {
-    for policy in [Px420, NooV8] {
+    for policy in [Px421, NooV8] {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         px::save_grid8(cache, policy.id(), true).unwrap();
         let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
-        let other = if policy == Px420 { NooV8 } else { Px420 };
+        let other = if policy == Px421 { NooV8 } else { Px421 };
         for (key, changed) in [
             ("stateful_v2", json!(false)),
             ("device", json!("other")),
@@ -114,6 +114,7 @@ fn grid8_requires_single_pinned_policy_and_current_parked_approval() {
             let sent = &client.transport.sent;
             let greeting = packet(&sent[0]).1;
             assert_eq!(greeting["client"][policy.capability()], grid::SPEC_SHA);
+            assert_eq!(greeting["client"][NX4_GRID8], true);
             assert!(greeting["client"].get(px::CAPABILITY).is_none());
             assert!(greeting["client"].get(other.capability()).is_none());
             assert_eq!(
@@ -127,7 +128,7 @@ fn grid8_requires_single_pinned_policy_and_current_parked_approval() {
             assert_eq!(client.session_contract().spec.reply_count().unwrap(), 2214);
             assert_eq!(sent.len(), if parked { 39 } else { 3 });
             let reset = sent.last().unwrap();
-            let n = if policy == Px420 {
+            let n = if policy == Px421 {
                 grid::SPEED
             } else {
                 grid::PIXELS
@@ -179,7 +180,7 @@ fn legacy_boot_gate_can_only_restore_v8_and_requires_park_to_change() {
 
 #[test]
 fn grid8_compact_response_crosses_real_owner_proxy_socket() {
-    for policy in [Px420, NooV8] {
+    for policy in [Px421, NooV8] {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         px::save_grid8(cache, policy.id(), true).unwrap();
@@ -259,7 +260,7 @@ fn nx4_peer(mode: &str) -> Value {
     peer["carrot_aux_v2"] = json!(true);
     peer["carrot_boot_update_installed"] = json!(true);
     if mode != "parallax" {
-        peer[NX4_GRID8] = json!([Px420.id(), NooV8.id()]);
+        peer[NX4_GRID8] = json!([Px421.id(), NooV8.id()]);
         peer.as_object_mut().unwrap().remove(px::CAPABILITY);
     }
     if let Some(profile) = Grid8::from_id(mode) {
@@ -277,7 +278,7 @@ fn nx4_peer(mode: &str) -> Value {
 }
 
 fn local_choice(cache: &Path) {
-    px::save_grid8(cache, Px420.id(), true).unwrap();
+    px::save_grid8(cache, Px421.id(), true).unwrap();
 }
 
 fn legacy_grid8_peer(mode: &str) -> Value {
@@ -378,6 +379,72 @@ fn legacy_grid8_only_returns_to_ls2_and_allows_a_fresh_parked_retry() {
 }
 
 #[test]
+fn px420_selector_keeps_original_noo_selectable_after_a_failed_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+    let mut peer = nx4_peer("base");
+    peer[NX4_GRID8_420] = json!(["parallax420", NooV8.id()]);
+    assert_eq!(grid8_inventory(&peer), None);
+    peer.as_object_mut().unwrap().remove(NX4_GRID8);
+    assert_eq!(grid8_inventory(&peer), Some(vec![NooV8.id()]));
+    for bad in [
+        json!([Px421.id()]),
+        json!([NooV8.id(), NooV8.id()]),
+        json!(null),
+    ] {
+        let mut bad_peer = peer.clone();
+        bad_peer[NX4_GRID8_420] = bad;
+        assert_eq!(grid8_inventory(&bad_peer), None);
+    }
+    assert!(px::save_grid8(cache, "parallax420", true).is_err());
+    px::save_grid8(cache, Px421.id(), true).unwrap();
+    let mut base = v8_ls2(cache, peer.clone(), true);
+    assert_eq!(
+        base.connect().unwrap()["artifact_sha256"],
+        jetson_pick::LS2_SHA
+    );
+    assert_eq!(
+        base.status.lock().unwrap()["orin_grid8_ready"],
+        json!([NooV8.id()])
+    );
+    px::save_grid8(cache, NooV8.id(), true).unwrap();
+    let mut switch = usb(cache, peer, Value::Null, 0, true);
+    assert!(matches!(switch.connect(), Err(Error::Closed)));
+    let request = packet(&switch.transport.sent[1]).1;
+    assert_eq!(request["tuna_nx4_select_v1"], NooV8.id());
+    assert_eq!(request["client"][NooV8.capability()], grid::SPEC_SHA);
+    let mut active = nx4_peer(NooV8.id());
+    active.as_object_mut().unwrap().remove(NX4_GRID8);
+    active[NX4_GRID8_420] = json!([NooV8.id()]);
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    let mut client = usb(cache, active, spec, grid::REPLY, true);
+    assert_eq!(client.connect().unwrap()["grid8_profile"], NooV8.id());
+}
+
+#[test]
+fn standalone_px420_only_returns_to_base_and_retrained_noo_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    px::save_grid8(cache, NooV8.id(), true).unwrap();
+    let mut peer = nx4_peer(NooV8.id());
+    peer["carrot_source_commit"] = json!("851bd3db96405ffc7fe025e4f2d510568cf3bafa");
+    assert_eq!(nx4_mode(&peer), None);
+    peer[NX4_LINK] = json!("parallax420");
+    peer["carrot_source_commit"] = json!(grid::PX420_SOURCE);
+    peer.as_object_mut().unwrap().remove(NX4_GRID8);
+    peer[NX4_GRID8_420] = json!(["parallax420", NooV8.id()]);
+    assert_eq!(nx4_mode(&peer), Some("legacy_grid8"));
+    let mut client = usb(cache, peer, Value::Null, 0, true);
+    assert!(matches!(client.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&client.transport.sent[1]).1["tuna_nx4_select_v1"],
+        "base"
+    );
+    assert_eq!(client.status.lock().unwrap()["orin_grid8_ready"], json!([]));
+}
+
+#[test]
 fn same_noo_id_does_not_authorize_a_407_or_mixed_inventory() {
     for mixed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -410,7 +477,7 @@ fn same_noo_id_does_not_authorize_a_407_or_mixed_inventory() {
 
 #[test]
 fn grid8_ready_peer_and_telemetry_keep_only_the_current_verified_id() {
-    for profile in [Px420, NooV8] {
+    for profile in [Px421, NooV8] {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         px::save_grid8(cache, profile.id(), true).unwrap();
@@ -451,7 +518,7 @@ fn grid8_ready_peer_and_telemetry_keep_only_the_current_verified_id() {
         );
         assert_eq!(identity(&link, cutoff), (None, None));
         link["grid8_profile"] = json!(if profile == NooV8 {
-            Px420.id()
+            Px421.id()
         } else {
             NooV8.id()
         });
@@ -470,7 +537,7 @@ fn grid8_no_forecast_or_uncleared_warmup_returns_to_base_until_explicit_retry() 
         let peer = nx4_peer(NooV8.id());
         let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
         let mut bad = usb(cache, peer.clone(), spec.clone(), grid::REPLY, true);
-        px::LocalBoot::set_active(cache, Some(Px420)).unwrap();
+        px::LocalBoot::set_active(cache, Some(Px421)).unwrap();
         if stale {
             let mut row = vec![0.; grid::REPLY];
             row[grid::REPLY - 1] = 1.;
@@ -558,9 +625,9 @@ fn legacy_host_recovery_reoffers_only_the_old_key_then_requests_base() {
         .map(|p| packet(p).1)
         .collect::<Vec<_>>();
     let nonce = &requests[0]["client"]["nonce"];
-    assert_eq!(requests[0]["client"][Px420.capability()], grid::SPEC_SHA);
+    assert_eq!(requests[0]["client"][Px421.capability()], grid::SPEC_SHA);
     assert_eq!(requests[1]["client"][px::CAPABILITY], grid::SPEC_SHA);
-    assert!(requests[1]["client"].get(Px420.capability()).is_none());
+    assert!(requests[1]["client"].get(Px421.capability()).is_none());
     assert_eq!(requests[2]["tuna_nx4_select_v1"], "base");
     assert!(requests.iter().all(|r| &r["client"]["nonce"] == nonce));
 }
@@ -677,7 +744,7 @@ fn nx4_declined_switch_is_bounded_across_clients_and_falls_back_to_v8() {
         assert_eq!(client.transport.sent.len(), 2);
         let (kind, select) = packet(&client.transport.sent[1]);
         assert_eq!(kind, 1);
-        assert_eq!(select["tuna_nx4_select_v1"], Px420.id());
+        assert_eq!(select["tuna_nx4_select_v1"], Px421.id());
         assert!(!px::profile(cache).current);
     }
     let mut client = v8_ls2(cache, peer.clone(), true);
@@ -689,13 +756,13 @@ fn nx4_declined_switch_is_bounded_across_clients_and_falls_back_to_v8() {
     assert!(!px::profile(cache).current);
     assert!(px::profile(cache).failed);
     assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
-    px::save_grid8(cache, Px420.id(), true).unwrap();
+    px::save_grid8(cache, Px421.id(), true).unwrap();
     assert!(client.app.as_ref().unwrap().orin_changed());
     let mut retry = v8_ls2(cache, peer, true);
     assert!(matches!(retry.connect(), Err(Error::Closed)));
     assert_eq!(
         packet(&retry.transport.sent[1]).1["tuna_nx4_select_v1"],
-        Px420.id()
+        Px421.id()
     );
 }
 
@@ -712,8 +779,8 @@ fn nx4_live_ls2_to_px_and_back_preserves_only_display_inventory_across_sessions(
     let mut ls2 = v8_ls2(cache, base.clone(), true);
     assert_eq!(ls2.connect().unwrap()["artifact_sha256"], LS2_SHA);
     assert!(!ls2.app.as_ref().unwrap().orin_changed());
-    assert!(px::save_grid8(cache, Px420.id(), false).is_err());
-    px::save_grid8(cache, Px420.id(), true).unwrap();
+    assert!(px::save_grid8(cache, Px421.id(), false).is_err());
+    px::save_grid8(cache, Px421.id(), true).unwrap();
     assert!(!px::profile(cache).current);
     ls2.idle_at = 0;
     assert!(matches!(
@@ -728,10 +795,10 @@ fn nx4_live_ls2_to_px_and_back_preserves_only_display_inventory_across_sessions(
     assert!(matches!(switch.connect(), Err(Error::Closed)));
     assert_eq!(
         packet(&switch.transport.sent[1]).1["tuna_nx4_select_v1"],
-        Px420.id()
+        Px421.id()
     );
     let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
-    let mut px_client = usb(cache, nx4_peer(Px420.id()), spec, px::REPLY, true);
+    let mut px_client = usb(cache, nx4_peer(Px421.id()), spec, px::REPLY, true);
     assert_eq!(
         px_client.connect().unwrap()["artifact_sha256"],
         PARALLAX_SHA
@@ -753,7 +820,7 @@ fn nx4_live_ls2_to_px_and_back_preserves_only_display_inventory_across_sessions(
     px::save(cache, false, true).unwrap();
     assert!(px::profile(cache).current);
     assert!(px_client.app.as_ref().unwrap().orin_changed());
-    let mut restore = usb(cache, nx4_peer(Px420.id()), Value::Null, 0, true);
+    let mut restore = usb(cache, nx4_peer(Px421.id()), Value::Null, 0, true);
     assert!(matches!(restore.connect(), Err(Error::Closed)));
     assert_eq!(
         packet(&restore.transport.sent[1]).1["tuna_nx4_select_v1"],
@@ -775,7 +842,7 @@ fn nx4_shift_out_of_park_or_cancel_before_second_hello_never_sends_switch() {
     for cancel in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().to_owned();
-        px::save_grid8(&cache, Px420.id(), true).unwrap();
+        px::save_grid8(&cache, Px421.id(), true).unwrap();
         let mut client = v8_ls2(&cache, nx4_peer("base"), true);
         let first = std::sync::atomic::AtomicBool::new(true);
         client.app.as_mut().unwrap().parked = Arc::new(move || {
@@ -799,7 +866,7 @@ fn nx4_active_px_rejoins_through_transient_health_only_with_an_exact_engine() {
     let cache = dir.path();
     local_choice(cache);
     let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
-    let mut peer = nx4_peer(Px420.id());
+    let mut peer = nx4_peer(Px421.id());
     peer["severity"] = json!("error");
     assert!(usb(cache, peer.clone(), spec.clone(), px::REPLY, false)
         .connect()
@@ -808,7 +875,7 @@ fn nx4_active_px_rejoins_through_transient_health_only_with_an_exact_engine() {
         let mut client = usb(cache, peer.clone(), spec.clone(), px::REPLY, parked);
         assert_eq!(client.connect().unwrap()["artifact_sha256"], PARALLAX_SHA);
         assert!(px::profile(cache).current);
-        assert_eq!(jetson_pick::read(cache).unwrap(), Px420.id());
+        assert_eq!(jetson_pick::read(cache).unwrap(), Px421.id());
         assert_eq!(client.status.lock().unwrap()["orin_hello_error"], true);
     }
     for (key, value) in [
@@ -830,7 +897,7 @@ fn nx4_restore_never_drives_px_after_two_unconfirmed_switches() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();
     for attempt in 0..3 {
-        let mut client = usb(cache, nx4_peer(Px420.id()), Value::Null, 0, true);
+        let mut client = usb(cache, nx4_peer(Px421.id()), Value::Null, 0, true);
         client.transport.replies.truncate(1);
         assert!(matches!(client.connect(), Err(Error::Closed)));
         assert_eq!(client.transport.sent.len(), 2);
@@ -853,7 +920,7 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
     parallax_inventory(&mut link, &base);
     assert_eq!(link["orin_nx4_local"], true);
     assert_eq!(
-        jetson_pick::grid8_blocked_reason(&link, true, Px420.id()),
+        jetson_pick::grid8_blocked_reason(&link, true, Px421.id()),
         None
     );
     let mut disabled = base.clone();
@@ -864,7 +931,7 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
     parallax_inventory(&mut link, &disabled);
     assert_eq!(link["orin_grid8_ready"], json!([]));
     assert_eq!(
-        jetson_pick::grid8_blocked_reason(&link, true, Px420.id()),
+        jetson_pick::grid8_blocked_reason(&link, true, Px421.id()),
         Some("nx4_link_required")
     );
     for key in [
@@ -880,7 +947,7 @@ fn nx4_separate_cache_requires_explicit_host_and_both_aux_contracts() {
         parallax_inventory(&mut link, &peer);
         assert_eq!(link["orin_nx4_local"], false, "{key}");
         assert_eq!(
-            jetson_pick::grid8_blocked_reason(&link, true, Px420.id()),
+            jetson_pick::grid8_blocked_reason(&link, true, Px421.id()),
             Some("nx4_link_required")
         );
     }
@@ -891,7 +958,7 @@ fn nx4_cancel_clears_active_px_even_when_base_omits_selector() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();
     local_choice(cache);
-    px::LocalBoot::set_active(cache, Some(Px420)).unwrap();
+    px::LocalBoot::set_active(cache, Some(Px421)).unwrap();
     px::save(cache, false, true).unwrap();
     assert!(px::profile(cache).current);
     std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
@@ -933,11 +1000,11 @@ fn nx4_cancel_during_v8_fallback_must_not_switch_on_a_later_parked_hello() {
 #[test]
 fn nx4_parked_switch_requires_a_new_connection_in_both_directions() {
     for (from, to) in [
-        ("base", Px420.id()),
+        ("base", Px421.id()),
         ("parallax", "base"),
         ("base", NooV8.id()),
-        (Px420.id(), NooV8.id()),
-        (NooV8.id(), Px420.id()),
+        (Px421.id(), NooV8.id()),
+        (NooV8.id(), Px421.id()),
         (NooV8.id(), "base"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -988,17 +1055,17 @@ fn nx4_local_never_uses_official_px_or_a_host_without_ccnc() {
         NX4_LINK,
         "carrot_aux_v1",
         "carrot_aux_v2",
-        Px420.capability(),
+        Px421.capability(),
     ] {
         local_choice(cache);
-        let mut peer = nx4_peer(Px420.id());
+        let mut peer = nx4_peer(Px421.id());
         peer.as_object_mut().unwrap().remove(key);
         let mut client = usb(cache, peer, spec.clone(), px::REPLY, true);
         assert!(client.connect().is_err());
         assert_eq!(client.transport.sent.len(), 1);
     }
     local_choice(cache);
-    let mut client = usb(cache, nx4_peer(Px420.id()), spec, px::REPLY, true);
+    let mut client = usb(cache, nx4_peer(Px421.id()), spec, px::REPLY, true);
     assert_eq!(client.connect().unwrap()["artifact_sha256"], PARALLAX_SHA);
     px::save(cache, false, true).unwrap();
     assert!(px::profile(cache).local);

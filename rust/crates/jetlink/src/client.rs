@@ -29,7 +29,7 @@ fn route_delivery(
     sent: bool,
 ) -> &'static str {
     match profile {
-        Some(Grid8::Px420) => "unsupported",
+        Some(Grid8::Px421) => "unsupported",
         Some(Grid8::NooV8) => {
             if packed
                 .get(px::ROUTE..px::COMMAND)
@@ -65,7 +65,7 @@ fn route_transport_separates_blanks_cached_images_and_grid8() {
         "sent"
     );
     assert_eq!(
-        route_delivery(Some(Grid8::Px420), &row, None, false),
+        route_delivery(Some(Grid8::Px421), &row, None, false),
         "unsupported"
     );
 }
@@ -322,6 +322,9 @@ impl<T: Transport> Client<T> {
                 .and_then(Grid8::from_id)
                 .map_or(crate::parallax::CAPABILITY, Grid8::capability);
             hello["client"][capability] = json!(px::SPEC_SHA);
+            // Ask for the new inventory even on LS2. An older selector
+            // ignores this field and can still serve its original NOO v8.
+            hello["client"][NX4_GRID8] = json!(true);
         }
         let pick = self
             .app
@@ -1386,6 +1389,7 @@ impl<T: Transport> Client<T> {
                     // return to base must also work with the old selector.
                     if let Some(policy) = Grid8::from_id(target) {
                         switch["client"][policy.capability()] = json!(px::SPEC_SHA);
+                        switch["client"][NX4_GRID8] = json!(true);
                     }
                     // The retry record is durable now. Check park again before sending.
                     if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request {
@@ -2425,13 +2429,16 @@ impl<T: Transport> Backend for Client<T> {
 
 use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
-const NX4_GRID8: &str = "tuna_nx4_grid8_v420_bsd";
+const NX4_GRID8: &str = "tuna_nx4_grid8_v421_bsd";
+const NX4_GRID8_420: &str = "tuna_nx4_grid8_v420_bsd";
 const NX4_GRID8_407: &str = "tuna_nx4_grid8_v1";
 
+fn legacy_grid8_source(source: &Value) -> bool {
+    source == px::PX407_SOURCE || source == px::NOO407_SOURCE || source == px::PX420_SOURCE
+}
+
 fn grid8_source(source: &Value) -> bool {
-    source == px::PX407_SOURCE
-        || source == px::NOO407_SOURCE
-        || Grid8::ALL.iter().any(|p| source == p.source())
+    legacy_grid8_source(source) || Grid8::ALL.iter().any(|p| source == p.source())
 }
 
 fn warmup_motion(packed: &mut [f32], frame: u32) {
@@ -2473,23 +2480,33 @@ fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> 
 }
 
 fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
-    // A 407 inventory may contain only the same NOO id. It is never
-    // evidence for a 420 switch, even if both inventory keys are present.
+    // Only the split NOO v8 is shared with the 4.2.0 selector. A failed
+    // update or rollback must leave it selectable with its original key.
     if hello.get(NX4_GRID8_407).is_some() {
         return None;
     }
-    let offers = hello[NX4_GRID8].as_array()?;
+    let (offers, old) = match (hello.get(NX4_GRID8), hello.get(NX4_GRID8_420)) {
+        (Some(current), None) => (current.as_array()?, false),
+        (None, Some(previous)) => (previous.as_array()?, true),
+        _ => return None,
+    };
     if offers.len() > 2 {
         return None;
     }
     let mut ids = Vec::new();
     for value in offers {
-        let id = Grid8::from_id(value.as_str()?)?.id();
+        let id = match (old, value.as_str()?) {
+            (true, "parallax420") => "parallax420",
+            (true, crate::jetson_pick::NOO_V8_ID) => Grid8::NooV8.id(),
+            (true, _) => return None,
+            (false, id) => Grid8::from_id(id)?.id(),
+        };
         if ids.contains(&id) {
             return None;
         }
         ids.push(id);
     }
+    ids.retain(|id| *id != "parallax420");
     Some(ids)
 }
 
@@ -2497,13 +2514,13 @@ fn legacy_official(hello: &Value) -> bool {
     hello["protocol"] == 2
         && hello["carrot_host"] == "jetson"
         && (hello["carrot_source_commit"] == crate::parallax::SOURCE
-            || hello["carrot_source_commit"] == px::PX407_SOURCE
-            || hello["carrot_source_commit"] == px::NOO407_SOURCE)
+            || legacy_grid8_source(&hello["carrot_source_commit"]))
         && hello["carrot_boot_update_v1"] != true
         && crate::physical::legacy_usb_peer(hello)
         && [
             NX4_LINK,
             NX4_GRID8,
+            NX4_GRID8_420,
             NX4_GRID8_407,
             crate::aux::CAPABILITY,
             crate::aux::CAPABILITY_V2,
@@ -2524,8 +2541,9 @@ fn nx4_mode(hello: &Value) -> Option<&str> {
     match hello[NX4_LINK].as_str()? {
         "base" if hello["carrot_source_commit"] == NX4_BASE => Some("base"),
         "parallax" if hello["carrot_source_commit"] == crate::parallax::SOURCE => Some("parallax"),
-        // Both old variants are return-only, including the reused NOO id.
+        // Old standalone variants and 4.0.7 NOO are return-only.
         "parallax407" if hello["carrot_source_commit"] == px::PX407_SOURCE => Some("legacy_grid8"),
+        "parallax420" if hello["carrot_source_commit"] == px::PX420_SOURCE => Some("legacy_grid8"),
         crate::jetson_pick::NOO_V8_ID if hello["carrot_source_commit"] == px::NOO407_SOURCE => {
             Some("legacy_grid8")
         }
@@ -2635,7 +2653,7 @@ fn nx4_transition(
             return Ok(Nx4Action::Switch(policy.id()));
         }
     }
-    // A legacy 3.10.4 or 407 session, mismatched policy or failed warmup can
+    // A legacy session, mismatched policy or failed warmup can
     // return only to V8. Never bind this host's shared ONNX as a fallback.
     let until_park = !app.parked();
     if !until_park && LocalBoot::claim(&app.cache, request, true)? {
@@ -2648,6 +2666,7 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
     let nx4 = nx4_available(hello);
     let protected = hello.get(NX4_LINK).is_some()
         || hello.get(NX4_GRID8).is_some()
+        || hello.get(NX4_GRID8_420).is_some()
         || hello.get(NX4_GRID8_407).is_some()
         || (hello["carrot_source_commit"] == NX4_BASE
             && (hello.get(crate::aux::CAPABILITY).is_some()

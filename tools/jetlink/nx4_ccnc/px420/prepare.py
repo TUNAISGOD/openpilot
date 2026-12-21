@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / 'tools/tuna_parallax'))
-from verify import SOURCES, verify_inputs
+from verify import SOURCES, profile_source, verify_inputs
 
 
 SERVER = 'third_party/jetlink/jetlink/server'
@@ -63,9 +63,9 @@ def extend(tree):
   main.write_text(text.replace(anchor, hook + anchor))
 
 
-def build(profile, bundle, model, output):
-  source = SOURCES[profile]
-  variant = 'nx4-ccnc-' + profile + '-4.2.0-bsd'
+def build(profile, bundle, model, output, version='420'):
+  source = profile_source(profile, version)
+  variant = 'nx4-ccnc-' + profile + '-' + '.'.join(version) + '-bsd'
   if output.exists() or output.is_symlink():
     raise FileExistsError(output)
   if bundle.is_symlink() or not bundle.is_file():
@@ -80,7 +80,7 @@ def build(profile, bundle, model, output):
     tree.mkdir(parents=True)
     snapshot = Path(work) / 'upstream.tar.gz'
     shutil.copyfile(bundle, snapshot)
-    release, spec = verify_inputs(profile, snapshot, model)
+    release, spec = verify_inputs(profile, snapshot, model, version)
     with tarfile.open(snapshot, 'r:gz') as archive:
       archive.extractall(tree, filter='data')
     if (tree / 'SOURCE_COMMIT').read_text().strip() != source or json.loads((tree / GRAPH).read_bytes()) != spec:
@@ -120,8 +120,9 @@ def build(profile, bundle, model, output):
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("profile", choices=SOURCES)
+  parser.add_argument("profile", choices=('parallax', 'noo'))
+  parser.add_argument('--version', choices=SOURCES, default='420')
   for arg in ('bundle', 'model', 'output'):
     parser.add_argument(arg, type=Path)
   args = parser.parse_args()
-  build(args.profile, args.bundle, args.model, args.output)
+  build(args.profile, args.bundle, args.model, args.output, args.version)

@@ -548,7 +548,7 @@ mod freshness_tests {
         }
         for (id, enabled) in [
             (crate::jetson_pick::NOO_V8_ID, true),
-            (crate::jetson_pick::PARALLAX420_ID, false),
+            (crate::jetson_pick::PARALLAX421_ID, false),
             (crate::jetson_pick::PARALLAX_ID, false),
         ] {
             super::write(

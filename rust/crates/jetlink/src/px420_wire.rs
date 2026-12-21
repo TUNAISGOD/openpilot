@@ -1,12 +1,13 @@
 //! Jetlink v2 Grid8 codec. Both policies use the same camera graph.
-//! Reference: 97bd415b, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
+//! Standalone PX 4.2.1 (23e807d05) and the original split NOO v8 (97bd415b4).
 //! Run independently with rustc --edition=2021 --test px420_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
 pub const SPEC_SHA: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
-// These two sources are recognized only for parked recovery to the base host.
+// Older sources are recognized only for parked recovery to the base host.
 pub(crate) const PX407_SOURCE: &str = "4118bbfde0cc1e13729d9d25672e9e75acd39d21";
 pub(crate) const NOO407_SOURCE: &str = "70aafcf42002c02c6d75364876b08ebaa63cc92a";
+pub(crate) const PX420_SOURCE: &str = "6d4f9e6f251c6a53c878c83699210269f408e822";
 pub const BASE: usize = 12;
 pub const MOTION: usize = 10 + 1 + 6400 + 16 * 128 + 16;
 pub const SPEED: usize = BASE + MOTION;
@@ -21,16 +22,16 @@ pub const LEAD_SECONDS: [u8; 6] = [0, 2, 4, 6, 8, 10];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    Px420,
+    Px421,
     NooV8,
 }
 
 impl Profile {
-    pub const ALL: [Self; 2] = [Self::Px420, Self::NooV8];
+    pub const ALL: [Self; 2] = [Self::Px421, Self::NooV8];
 
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Px420 => "parallax420",
+            Self::Px421 => "parallax421",
             Self::NooV8 => "springbock_noo_v8",
         }
     }
@@ -41,21 +42,21 @@ impl Profile {
 
     pub const fn source(self) -> &'static str {
         match self {
-            Self::Px420 => "6d4f9e6f251c6a53c878c83699210269f408e822",
+            Self::Px421 => "a13462183fecceab35199ae8169fa4d896ede6a1",
             Self::NooV8 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
         }
     }
 
     pub const fn capability(self) -> &'static str {
         match self {
-            Self::Px420 => "carrot_parallax_v420_bsd",
+            Self::Px421 => "carrot_parallax_v421_bsd",
             Self::NooV8 => "carrot_springbock_noo_v8_px420_bsd",
         }
     }
 
     pub fn packed_count(self) -> usize {
         match self {
-            Self::Px420 => SPEED,
+            Self::Px421 => SPEED,
             Self::NooV8 => PIXELS + 32768,
         }
     }
@@ -238,7 +239,7 @@ impl Session {
             return None;
         }
         let (scalars, map) = match self.profile {
-            Profile::Px420 => (packed, &[][..]),
+            Profile::Px421 => (packed, &[][..]),
             Profile::NooV8 => {
                 let (head, map) = packed.split_at(PIXELS);
                 let route = &head[ROUTE..COMMAND];
@@ -351,7 +352,7 @@ mod tests {
     }
 
     fn input(frame: u32, mode: u8) -> Vec<f32> {
-        let mut p = vec![0.; Px420.packed_count()];
+        let mut p = vec![0.; Px421.packed_count()];
         p[8] = 1.;
         p[BASE] = mode.into();
         p[BASE + 1] = 6.;
@@ -390,7 +391,7 @@ mod tests {
             (SPEED, PIXELS, NooV8.packed_count(), REPLY),
             (8487, 8539, 41307, 2214)
         );
-        for (a, b) in [(Px420, NooV8), (NooV8, Px420)] {
+        for (a, b) in [(Px421, NooV8), (NooV8, Px421)] {
             let hello = [(a.capability(), SPEC_SHA)];
             for (ver, state, model, spec) in [
                 (3, true, MODEL_SHA, SPEC_SHA),
@@ -406,6 +407,8 @@ mod tests {
                 ("carrot_parallax_v407", SPEC_SHA),
                 ("carrot_parallax_v407_grid8", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_grid8", SPEC_SHA),
+                ("carrot_parallax_v420_bsd", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px421_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_3", SPEC_SHA),
                 (a.capability(), "wrong"),
             ] {
@@ -463,13 +466,15 @@ mod tests {
     }
 
     #[test]
-    fn v420_bsd_signal_word_survives_both_policies_and_map_transitions() {
-        assert_eq!(Px420.id(), "parallax420");
+    fn bsd_signal_word_survives_px421_and_original_noo_map_transitions() {
+        assert_eq!(Px421.id(), "parallax421");
         assert_eq!(NooV8.id(), "springbock_noo_v8");
-        assert_eq!(Px420.capability(), "carrot_parallax_v420_bsd");
+        assert_eq!(Px421.capability(), "carrot_parallax_v421_bsd");
         assert_eq!(NooV8.capability(), "carrot_springbock_noo_v8_px420_bsd");
         assert!(Profile::from_id("parallax407").is_none());
-        assert_ne!(Px420.source(), PX407_SOURCE);
+        assert!(Profile::from_id("parallax420").is_none());
+        assert_ne!(Px421.source(), PX420_SOURCE);
+        assert_ne!(Px421.source(), PX407_SOURCE);
         assert_ne!(NooV8.source(), NOO407_SOURCE);
         let mut tx = Vec::with_capacity(100_000);
         let ptr = tx.as_ptr();
@@ -513,8 +518,8 @@ mod tests {
     fn motion_flags_and_sensor_masks_are_strict() {
         let frame = 0x1234_abcd;
         let p = input(frame, 2);
-        assert_eq!(session(Px420).prepare(frame, &p).unwrap().nbytes(), 33948);
-        assert!(session(Px420).prepare(frame + 1, &p).is_none());
+        assert_eq!(session(Px421).prepare(frame, &p).unwrap().nbytes(), 33948);
+        assert!(session(Px421).prepare(frame + 1, &p).is_none());
         for (i, x) in [
             (0, 3.),
             (1, -1.),
@@ -530,19 +535,19 @@ mod tests {
         ] {
             let mut bad = p.clone();
             bad[BASE + i] = x;
-            assert!(session(Px420).prepare(frame, &bad).is_none());
+            assert!(session(Px421).prepare(frame, &bad).is_none());
         }
         let mut p = p;
         for i in [10, 11, 6411, 8459] {
             p[BASE + i] = 1.;
         }
-        assert!(session(Px420).prepare(frame, &p).is_some());
+        assert!(session(Px421).prepare(frame, &p).is_some());
         p[BASE + 11] = 1.5;
-        assert!(session(Px420).prepare(frame, &p).is_none());
+        assert!(session(Px421).prepare(frame, &p).is_none());
     }
 
     fn warm() -> Session {
-        let mut s = session(Px420);
+        let mut s = session(Px421);
         let r = response();
         for frame in 0..30 {
             s.prepare(frame, &input(frame, 2)).unwrap();

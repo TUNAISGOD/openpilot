@@ -16,7 +16,9 @@ use tokio::{
 
 const ROOT: &str = "/data/jetson-pull";
 const SPEC: &str = "tools/jetlink/nx4_ccnc/jetson-release.json";
-const V1: &str = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
+// The original unsigned set is immutable even when SPEC advances to a signed release.
+const V1: &str =
+    include_str!("../../../../../tools/jetlink/nx4_ccnc/pull_update/initial-release.json");
 const PARK: &str = "젯슨 보류 · P단 정차 및 주행 보조 해제를 확인한 뒤 Git Pull을 다시 실행하세요.";
 const BASE: &str =
     "젯슨 보류 · LS2 Nav v2 A0와 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
@@ -76,6 +78,15 @@ fn parse(raw: &str) -> Check<Release> {
         || r.files[2].name != format!("nx4-noo-px{version}.tar.gz")
     {
         return Err(INVALID);
+    }
+    if version == "421" {
+        // The deployed receiver requires matching suffixes. Only standalone
+        // Parallax changes, even if a different NOO archive was signed.
+        let initial: Release = serde_json::from_str(V1).map_err(|_| INVALID)?;
+        if r.files[2].size != initial.files[2].size || r.files[2].sha256 != initial.files[2].sha256
+        {
+            return Err(INVALID);
+        }
     }
     for (file, max) in r.files.iter().zip([2, 512, 512]) {
         if file.size == 0
@@ -505,6 +516,18 @@ mod tests {
     fn paired_release_rejects_substitutions_and_unsafe_paths() {
         let v1 = V1.trim();
         assert_eq!(parse(v1).unwrap().serial, 1);
+        let candidate = include_str!(
+            "../../../../../tools/jetlink/nx4_ccnc/px421/jetson-release.unsigned.json"
+        );
+        let release = parse(candidate.trim()).unwrap();
+        assert_eq!(release.serial, 2);
+        assert_eq!(release.files[1].name, "nx4-parallax-px421.tar.gz");
+        assert_eq!(release.files[2].name, "nx4-noo-px421.tar.gz");
+        let initial_noo = &parse(v1).unwrap().files[2];
+        assert_eq!(release.files[2].size, initial_noo.size);
+        assert_eq!(release.files[2].sha256, initial_noo.sha256);
+        assert!(parse(&candidate.replace(&initial_noo.sha256, &"a".repeat(64))).is_err());
+        assert!(parse(&candidate.trim().replace("\"serial\":2", "\"serial\":1")).is_err());
         assert!(parse(&v1.replace("81920", "128")).is_err());
         let v2 = v1.replace("\"serial\":1", "\"serial\":2");
         assert_eq!(parse(&v2).unwrap().serial, 2);

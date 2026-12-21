@@ -26,6 +26,8 @@ import packages as pkg
 import provision
 import receiver as rx
 
+CANDIDATE = HERE.parent / 'px421/jetson-release.unsigned.json'
+
 
 def release_bytes(release):
   return json.dumps(release, separators=(',', ':')).encode()
@@ -58,16 +60,39 @@ class Temporary(unittest.TestCase):
 
 
 class Packages(Temporary):
-  def test_pinned_selector_from_repo(self):
+  def test_421_refuses_replacing_split_noo_before_signing(self):
+    manifest = runpy.run_path(str(HERE.parent / 'comma_pull/sign_release.py'))['manifest']
+    for asset in json.loads(CANDIDATE.read_bytes())['files']:
+      (self.root / asset['name']).write_bytes(b'unapproved runtime')
+    with self.assertRaisesRegex(ValueError, 'original split NOO'):
+      manifest(self.root, 2, '421')
+
+  def test_initial_pin_is_immutable_and_421_needs_a_signature(self):
+    self.assertEqual(json.loads((HERE / 'initial-release.json').read_bytes()), pkg.INITIAL)
     path = self.root / pkg.SELECTOR
     with redirect_stdout(io.StringIO()):
       runpy.run_path(str(HERE.parent / 'package_selector.py'))['build'](path)
     archive = path.read_bytes()
-    api = pkg.installer(archive, pkg.INITIAL, self.root / 'installer')
+    with self.assertRaisesRegex(pkg.Refused, 'selector'):
+      pkg.installer(archive, pkg.INITIAL, self.root / 'wrong-version')
+    raw = CANDIDATE.read_bytes()
+    release = pkg.signed(raw, self.signer()(raw), self.root)
+    api = pkg.installer(archive, release, self.root / 'installer')
+    self.assertEqual(api.link.PX, 'parallax421')
+    # The deployed receiver insists on paired release filenames. The NOO
+    # contents and USB contract must stay identical to the first release.
+    noo = release['files'][2]
+    self.assertEqual(noo, {**pkg.INITIAL['files'][2], 'name': 'nx4-noo-px421.tar.gz'})
+    self.assertEqual(api.link.WIRE[api.link.NOO], 'carrot_springbock_noo_v8_px420_bsd')
+    self.assertEqual((api.link.SOURCES[api.link.NOO], api.link.MANIFESTS[api.link.NOO]), api.PX420_PROFILES[api.link.NOO])
+    self.assertEqual(api.link.STORE, pkg.DATA / 'nx4-grid8-px421')
+    self.assertEqual(api.PX420_STORE, pkg.DATA / 'nx4-grid8-px420')
+    self.assertNotEqual(api.link.ADDON, api.PX420_ADDON)
+    self.assertEqual(api.px420_hook(api.HOOK), api.HOOK.replace(b'v421_bsd', b'v420_bsd'))
     self.assertEqual(api.LS2, rx.LS2)
     self.assertEqual(api.link.TIMING_SHA, hashlib.sha256((self.root / 'installer/frame_timing.py').read_bytes()).hexdigest())
     with self.assertRaisesRegex(pkg.Refused, 'selector'):
-      pkg.installer(archive[:-1] + b'x', pkg.INITIAL, self.root / 'tampered')
+      pkg.installer(archive[:-1] + b'x', release, self.root / 'tampered')
     self.assertFalse((self.root / 'tampered').exists())
 
   def test_signature_round_trip_and_wrong_key(self):
@@ -122,6 +147,9 @@ class Admission(Temporary):
     path = self.root / pkg.SELECTOR
     with redirect_stdout(io.StringIO()):
       runpy.run_path(str(HERE.parent / 'package_selector.py'))['build'](path)
+    # This test exercises access modes with a local fixture. Production
+    # provisioning remains restricted to the original 4.2.0 installer.
+    self.replace(pkg, 'INITIAL', json.loads(CANDIDATE.read_bytes()))
     api = pkg.installer(path.read_bytes(), pkg.INITIAL, self.root / 'api')
     api.maintenance, api.entrypoint, api.link.check_gate = nullcontext, Mock(), Mock()
     self.replace(pkg, 'installer', return_value=api)

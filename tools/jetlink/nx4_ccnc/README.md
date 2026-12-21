@@ -2,9 +2,9 @@
 
 [TUNA-RUST 기능 설명](../../../docs/TUNA-RUST/Jetson.md) · [T6w5 엔진 준비](../n16_kr_t6w5/README.md)
 
-Parallax 4.2.0과 Springbock NOO v8(PX 4.2.0)은 [공식 원본 검증과 NX4 결합본 준비](px420/README.md), [주차 전환기 설치·4.0.7 이전과 복구](px_link/README.md)를 함께 확인하세요. 기존 V8과 LS2 복귀 경로를 유지합니다.
+Parallax 4.2.1과 기존 Springbock NOO v8(PX 4.2.0)은 [공식 원본 검증과 NX4 결합본 준비](px421/README.md), [주차 전환기 설치·4.2.0 이전과 복구](px_link/README.md)를 함께 확인하세요. 기존 V8과 LS2 복귀 경로를 유지합니다.
 
-Jetson의 Jetlink 서버가 CCNC 차선·주변 차량 표시 요청을 처리할 때 쓰는 배포 소스입니다. 콤마에서 Git Pull을 해도 Jetson의 서비스나 실행 파일은 변경되지 않습니다.
+Jetson의 Jetlink 서버가 CCNC 차선·주변 차량 표시 요청을 처리할 때 쓰는 배포 소스입니다. 젯슨까지 함께 업데이트하려면 [주차 중 수동 Git Pull 연동](pull_update/README.md)과 별도 서명된 배포가 필요합니다.
 
 - [server.patch](server.patch)는 **V8 설치 패키지의 `patched.py`** 를 작업용 복사본의 `tools/jetlink/server.py`에 둔 상태에서 적용합니다. 이 저장소의 일반 `tools/jetlink/server.py`는 패치 대상과 버전이 다릅니다.
 - [ccnc_lane_aux.py](ccnc_lane_aux.py)는 차선과 물체 인식을 별도의 CPU 작업으로 처리합니다. NX4 서버는 이 파일을 서버 스크립트와 같은 디렉터리에서 불러옵니다.

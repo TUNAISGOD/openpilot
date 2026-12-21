@@ -1250,7 +1250,7 @@ mod tests {
         use crate::px420_wire as px;
         use openpilot_mapsd::output::{Map, MAP_BYTES};
         for (mode, fail, wrong_route) in [
-            (Grid8::Px420, false, false),
+            (Grid8::Px421, false, false),
             (Grid8::NooV8, true, false),
             (Grid8::NooV8, false, false),
             (Grid8::NooV8, false, true),
@@ -1354,8 +1354,8 @@ mod tests {
             let runtime = &mut test.runtime;
             runtime.jetson_peer = true;
             runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
-            runtime.grid8 = Some((Grid8::Px420, 123));
-            model.client.session.grid8 = Some(Grid8::Px420);
+            runtime.grid8 = Some((Grid8::Px421, 123));
+            model.client.session.grid8 = Some(Grid8::Px421);
             runtime.status.validated = valid;
             runtime.started = Instant::now();
             if !same {

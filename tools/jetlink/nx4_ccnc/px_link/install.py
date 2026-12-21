@@ -26,14 +26,21 @@ MODULE = link.ADDON / SOURCE.name
 LEGACY = link.TOOLS / 'nx4_px_v1'
 PREVIOUS = link.TOOLS / 'nx4_grid8_v1'
 PREVIOUS_STORE = link.DATA / 'nx4-grid8'
+PX420_ADDON = link.TOOLS / 'nx4_grid8_v420_bsd'
+PX420_STORE = link.DATA / 'nx4-grid8-px420'
+PX420_PROFILES = {
+  'parallax420': ('6d4f9e6f251c6a53c878c83699210269f408e822', 'b557247c03c1d9c3bbd44827bb2c2862992cb73de251eb136dd4db1f6dc7a616'),
+  link.NOO: ('8259e3e08d88c8cd92d128e48feec5351acb3869', 'e5dfad6da4e1fba022519d6355a945ddb5b50b6f241807a18c67f6ad921be0be'),
+}
 PREVIOUS_PROFILES = {
   'parallax407': ('4118bbfde0cc1e13729d9d25672e9e75acd39d21', 'c94ce55290902f3b5b6a596ff3c8193bf4b80d75328d5c380507a7c15c99400c'),
   link.NOO: ('70aafcf42002c02c6d75364876b08ebaa63cc92a', '282f41f6f8eec97faa605a09c078c1e5c50983cf5d9d78f0822ed602305c4562'),
 }
-# Released 4.0.7 selectors and their required helper modules. Never import
+# Released selectors and their required helper modules. Never import
 # an older selector into this root process, even during rollback.
 TIMING = {'frame_timing.py': link.TIMING_SHA}
 DISPLAY = {**TIMING, 'host_sensors.py': link.SENSOR_SHA}
+PX420_SELECTORS = {'e8d5790cbb45669c0c15220fb75db131760f906bd89a9e2daca5c04acc30f3ce': DISPLAY}
 PREVIOUS_SELECTORS = {
   '9b704e3a5f43d82e2f83330c03b4ce208345ef891888e2cf2d2f1bd2c56c5165': {},
   'c77b5ff9eefe14fcafadbb9019a84c1d7606713498eeffbc552f88add315bc71': TIMING,
@@ -42,16 +49,18 @@ PREVIOUS_SELECTORS = {
 }
 OLD = link.DATA / 'nx4-px-3104-1220/candidate'
 OLD_MODEL = Path('cache/models') / (link.MODEL[:16] + '.onnx')
-LS2 = '27760d1f4b506c4003d8e9a3b802b5c7eb755762c723b09056dbf0f9ad4cc9f7'
+LS2 = link.LS2
 ORIGINAL = '66b592164ad898588e3ac69c653eda2af19523748750a129249ed723e1e4cda5'
-BUNDLES = {link.PX: ('nx4-parallax-px420.tar.gz', '18acc527b92b4de5805bfb46e48a90c29cdbcf80d5e4956cb8c5eef8c25465f5'),
-           link.NOO: ('nx4-noo-px420.tar.gz', '76bbe36376fd6ecd370e4f13d885beda7e23e0f8e9abc6d7d27b652eb6d100f1')}
+# The installed Pull receiver requires matching filename suffixes. The NOO
+# archive itself must remain byte-for-byte identical to the original v8/420.
+BUNDLES = {link.PX: ('nx4-parallax-px421.tar.gz', 'b9651d829998b9fb840984b03fb2ddbb1ddb232dd316a95d0a3c31f7bbc72684'),
+           link.NOO: ('nx4-noo-px421.tar.gz', '76bbe36376fd6ecd370e4f13d885beda7e23e0f8e9abc6d7d27b652eb6d100f1')}
 END = b'  server.Session = CarrotSession\n  raise SystemExit(server.main())\n'
 HOOK = b"""  server.Session = CarrotSession
   run = server.main
   try:
     import runpy
-    run = runpy.run_path(str(ROOT / 'tools/jetlink/nx4_grid8_v420_bsd/nx4_px_link.py'))['attach'](server, CarrotSession, P)
+    run = runpy.run_path(str(ROOT / 'tools/jetlink/nx4_grid8_v421_bsd/nx4_px_link.py'))['attach'](server, CarrotSession, P)
   except Exception as exc:
     print('NX4 extension disabled:', exc, flush=True)
   raise SystemExit(run())
@@ -159,24 +168,24 @@ def worker(root, action, mode, model, account):
                  user=account.pw_uid, group=account.pw_gid, extra_groups=os.getgrouplist('jetlink', account.pw_gid))
 
 
-def publish_cache(root, account, *, migrate=False):
+def publish_cache(root, account, *, previous=None):
   # Move out of the worker's scratch area. Neither policy can replace the
   # engine, edit metadata or rebuild at runtime. No ONNX in the serving cache.
   for name in ('cache', 'cache/models', 'cache/engines'):
     (root / name).mkdir()
   for relative in (link.ENGINE, link.ENGINE.with_suffix('.json')):
-    src = PREVIOUS_STORE / relative if migrate else root / 'scratch/engines' / relative.name
+    src = previous / relative if previous is not None else root / 'scratch/engines' / relative.name
     dst = root / relative
     require(src.resolve(strict=True) == src, src)
-    if migrate:
+    if previous is not None:
       # A rename or hardlink would invalidate the old inode/ctime proof.
       link.trusted(src)
       shutil.copyfile(src, dst)
-      require(link.digest(dst) == link.digest(src), '4.0.7 cache copy changed')
+      require(link.digest(dst) == link.digest(src), 'Grid8 cache copy changed')
     else:
       src.rename(dst)
-    st = link.trusted(dst) if migrate else dst.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and (migrate or st.st_uid == account.pw_uid) and st.st_size > 0, dst)
+    st = link.trusted(dst) if previous is not None else dst.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and (previous is not None or st.st_uid == account.pw_uid) and st.st_size > 0, dst)
     os.chown(dst, 0, 0)
     dst.chmod(0o644)
   write(root / 'cache/last-loaded.json', json.dumps({'sha256': link.MODEL, 'frame_skip': 4, 'backend': 'trt'}).encode())
@@ -187,18 +196,33 @@ def verify_profiles(root):
     link.validate(mode, full=True, root=root)
 
 
-def verify_previous():
+def migration_store():
+  # The deployed Pull receiver calls verify_previous() and prepare(..., None, stamp).
+  # Never fall back silently to an older plan when 4.2.0 is present but damaged.
+  if os.path.lexists(PX420_STORE) or b'/nx4_grid8_v420_bsd/' in SERVER.read_bytes():
+    return PX420_STORE
+  return PREVIOUS_STORE
+
+
+def verify_previous(store=None):
   link.check_gate()
-  for mode, (source, manifest) in PREVIOUS_PROFILES.items():
-    link.verify_tree(PREVIOUS_STORE, mode, source, manifest)
-    link.check_cache(PREVIOUS_STORE, mode, full=True)
+  if store is None:
+    store = migration_store()
+  require(store in (PX420_STORE, PREVIOUS_STORE), 'unknown Grid8 migration source')
+  profiles = PX420_PROFILES if store == PX420_STORE else PREVIOUS_PROFILES
+  for mode, (source, manifest) in profiles.items():
+    link.verify_tree(store, mode, source, manifest)
+    link.check_cache(store, mode, full=True)
 
 
-def prepare(bundles, model, stamp):
+def prepare(bundles, model, stamp, *, previous=None):
   require(not os.path.lexists(link.STORE), 'Grid8 directory already exists; check it or preserve it before a fresh build')
   if model is None:
-    verify_previous()
+    if previous is None:
+      previous = migration_store()
+    verify_previous(previous)
   else:
+    require(previous is None, 'choose migration or a new build')
     require(model.resolve(strict=True) == model and model.is_file() and model.stat().st_size == link.SIZE, model)
     require(link.digest(model) == link.MODEL, 'incorrect driving ONNX')
   require(shutil.disk_usage(link.DATA).free >= (2 << 30), 'need 2 GiB free on protected DATA after bundle transfer')
@@ -219,10 +243,10 @@ def prepare(bundles, model, stamp):
       worker(root, 'build', link.PX, model, account)
       stopped(stamp)
       require(link.digest(model) == link.MODEL, 'driving ONNX changed during build')
-    publish_cache(root, account, migrate=model is None)
-    if model is None:
-      proof = json.loads((PREVIOUS_STORE / 'prepared.json').read_bytes())
-      require(link.digest(root / link.ENGINE) == proof['sha256'], '4.0.7 plan changed during migration')
+    publish_cache(root, account, previous=previous)
+    if previous is not None:
+      proof = json.loads((previous / 'prepared.json').read_bytes())
+      require(link.digest(root / link.ENGINE) == proof['sha256'], 'Grid8 plan changed during migration')
     profiles = {}
     for mode in link.WIRE:
       link.check_gate()
@@ -250,33 +274,39 @@ def entrypoint():
   if hashlib.sha256(current).hexdigest() == ORIGINAL:
     original = current
   else:
-    folder = LEGACY if b'/nx4_px_v1/' in current else PREVIOUS if b'/nx4_grid8_v1/' in current else link.ADDON
+    folder = next((directory for directory in (LEGACY, PREVIOUS, PX420_ADDON)
+                   if b'/' + directory.name.encode() + b'/' in current), link.ADDON)
     backup = folder / BACKUP.name
     trusted(backup.parent)
     trusted(backup)
     original = backup.read_bytes()
   changed = patched(original)
-  legacy = changed.replace(b'/nx4_grid8_v420_bsd/', b'/nx4_px_v1/')
-  require(current in (original, changed, legacy, previous_hook(changed)), 'unknown server edits; refusing replacement')
+  legacy = changed.replace(b'/nx4_grid8_v421_bsd/', b'/nx4_px_v1/')
+  require(current in (original, changed, legacy, previous_hook(changed), px420_hook(changed)), 'unknown server edits; refusing replacement')
   return current, original, changed
 
 
 def previous_hook(changed):
-  return changed.replace(b'/nx4_grid8_v420_bsd/', b'/nx4_grid8_v1/')
+  return changed.replace(b'/nx4_grid8_v421_bsd/', b'/nx4_grid8_v1/')
 
 
-def verify_previous_addon(original):
-  link.trusted(PREVIOUS)
-  backup, module = PREVIOUS / BACKUP.name, PREVIOUS / SOURCE.name
+def px420_hook(changed):
+  return changed.replace(b'/nx4_grid8_v421_bsd/', b'/nx4_grid8_v420_bsd/')
+
+
+def verify_previous_addon(original, *, px420=False):
+  folder, selectors, version = (PX420_ADDON, PX420_SELECTORS, '4.2.0') if px420 else (PREVIOUS, PREVIOUS_SELECTORS, '4.0.7')
+  link.trusted(folder)
+  backup, module = folder / BACKUP.name, folder / SOURCE.name
   trusted(backup)
-  require(backup.read_bytes() == original, 'different 4.0.7 backup')
+  require(backup.read_bytes() == original, f'different {version} backup')
   link.trusted(module)
-  helpers = PREVIOUS_SELECTORS.get(link.digest(module))
-  require(helpers is not None, 'unknown 4.0.7 selector')
+  helpers = selectors.get(link.digest(module))
+  require(helpers is not None, f'unknown {version} selector')
   for name, expected in helpers.items():
-    path = PREVIOUS / name
+    path = folder / name
     link.trusted(path)
-    require(link.digest(path) == expected, 'incorrect 4.0.7 ' + name)
+    require(link.digest(path) == expected, f'incorrect {version} ' + name)
 
 
 def addon_files():
@@ -328,15 +358,20 @@ def install(action, stamp):
     require(link.digest(SERVER) == ORIGINAL, 'V8 recovery failed')
     print('Original V8 restored. Data and backups retained. Service unchanged.')
     return
-  if action == 'rollback-407':
+  if action in ('rollback-407', 'rollback-420'):
     # Do not depend on the new runtime or its helpers for recovery.
-    require(current in (changed, original, previous_hook(changed)), 'not a Grid8 installation')
-    verify_previous_addon(original)
-    verify_previous()
-    if current != previous_hook(changed):
-      activate(stamp, current, previous_hook(changed), lambda: verify_previous_addon(original))
-    print('4.0.7 selector restored. Both Grid8 stores retained. Service unchanged.')
+    px420 = action == 'rollback-420'
+    target = px420_hook(changed) if px420 else previous_hook(changed)
+    require(current in (changed, original, target), 'not a Grid8 installation')
+    verify_previous_addon(original, px420=px420)
+    verify_previous(PX420_STORE if px420 else PREVIOUS_STORE)
+    if current != target:
+      activate(stamp, current, target, lambda: verify_previous_addon(original, px420=px420))
+    print(action, 'selector restored. Grid8 stores retained. Service unchanged.')
     return
+  if current == px420_hook(changed):
+    verify_previous_addon(original, px420=True)
+    verify_previous(PX420_STORE)
   files = addon_files()
   verify_profiles(link.STORE)
   installed = current == changed
@@ -368,20 +403,24 @@ def install(action, stamp):
   print('Grid8 verified, installed =', installed, 'server SHA256 =', link.digest(SERVER), 'service unchanged')
 
 
-def confirm_return():
+def confirm_return(*, both=False):
   last = link.HOST / 'cache/last-loaded.json'
   require(not last.is_symlink() and json.loads(last.read_bytes()).get('sha256') == LS2, 'LS2 must be the last V8 engine')
-  # Only entries from the real service in *this boot*, in order. The online
-  # marker requires a successful auxiliary reply and a PX prediction on USB.
-  lines = subprocess.check_output(['journalctl', '--no-pager', '-o', 'cat', '-b', '-u', 'carrot-jetlink.service',
-                                   '--grep=^(NX4_GRID8_PX420_CCNC_OK|ORIN_USB_FRAME_OK )'], text=True, timeout=20)
-  observed = False
+  # Use the trusted unit field and this server inode. A successful boot,
+  # synthetic preparation, or an earlier activation is not sufficient.
+  generation = link.activation()
+  lines = subprocess.check_output(['journalctl', '--no-pager', '-o', 'cat', '-b', '_SYSTEMD_UNIT=carrot-jetlink.service',
+                                   '--grep=^NX4_GRID8_.*PX421_.*_OK ' + generation + '$'], text=True, timeout=20)
+  needed = {link.PROBES[link.PX]}
+  if both:
+    needed.add(link.PROBES[link.NOO])
+  returned = False
   for line in lines.splitlines():
-    if line == 'NX4_GRID8_PX420_CCNC_OK':
-      observed = True
-    elif observed and line.startswith('ORIN_USB_FRAME_OK ' + LS2 + ' '):
-      return
-  raise ValueError('this boot needs a real PX420 + CCNC frame followed by an LS2 USB frame')
+    event, _, stamp = line.partition(' ')
+    if stamp == generation and event in link.PROBES.values():
+      needed.discard(event)
+      returned = event == link.PROBES['base']
+  require(not needed and returned, 'this boot needs verified 4.2.1 + CCNC followed by an LS2 USB frame')
 
 
 def legacy_files(root):
@@ -450,28 +489,69 @@ def retire(stamp):
   print('Retired 3.10.4 driving files. Old CCNC data and remaining files preserved at', detached)
 
 
+def retire_420(stamp):
+  # Deliberately unreachable from prepare/install and the Git Pull receiver.
+  # Only the old standalone PX profile belongs to this cleanup. The NOO
+  # runtime, shared plan, CCNC data, selector and backups stay where they are.
+  current, original, target = entrypoint()
+  require(current == target, 'install 4.2.1 first')
+  generation = link.activation()
+  verify_addon(addon_files())
+  verify_profiles(link.STORE)
+  verify_previous_addon(original, px420=True)
+  verify_previous(PX420_STORE)
+  old = PX420_STORE / 'parallax420'
+  manifest = old / 'nx4-manifest.json'
+  files = {old / 'runtime' / name for name in json.loads(manifest.read_bytes())['files']}
+  files.add(manifest)
+  folders = {p for path in files for p in path.parents if p == old or old in p.parents}
+  require(set(old.rglob('*')) | {old} == files | folders, 'unknown 4.2.0 files or directories')
+  for folder in folders:
+    require(stat.S_ISDIR(link.trusted(folder).st_mode) and not folder.is_mount(), folder)
+  for path in files:
+    st = path.lstat()
+    require((stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and st.st_nlink == 1, path)
+  confirm_return(both=True)
+  stopped(stamp)
+  link.check_gate()
+  require(SERVER.read_bytes() == target and link.activation() == generation, 'activation changed during cleanup')
+  # Every path above is under a root-owned directory and comes from the
+  # pinned 4.2.0 manifest. Never follow symlinks or recurse into new entries.
+  for path in files:
+    path.unlink()
+  for folder in sorted(folders, key=lambda p: len(p.parts), reverse=True):
+    folder.rmdir()
+  sync(PX420_STORE)
+  print('Removed only the verified 4.2.0 Parallax profile. NOO, CCNC and shared caches retained.')
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   commands = parser.add_subparsers(dest='action', required=True)
-  for name in ('check', 'prepare', 'migrate-407', 'install', 'rollback-407', 'remove', 'retire-3104'):
+  migrations = {'migrate-407': PREVIOUS_STORE, 'migrate-420': PX420_STORE}
+  for name in ('check', 'prepare', *migrations, 'install', 'rollback-407', 'rollback-420', 'remove', 'retire-3104', 'retire-420'):
     cmd = commands.add_parser(name)
     cmd.add_argument('--parked', action='store_true', required=True, help='confirm Park and assistance off')
-    if name in ('prepare', 'migrate-407'):
+    if name == 'prepare' or name in migrations:
       cmd.add_argument('bundles', type=Path)
     if name == 'prepare':
       cmd.add_argument('--model', type=Path, default=OLD / OLD_MODEL)
-    elif name == 'retire-3104':
-      cmd.add_argument('--confirmed-px420-ccnc', action='store_true', required=True)
+    elif name in ('retire-3104', 'retire-420'):
+      cmd.add_argument('--confirmed-px421-ccnc', action='store_true', required=True)
       cmd.add_argument('--confirmed-ls2', action='store_true', required=True)
+      if name == 'retire-420':
+        cmd.add_argument('--confirmed-noo-ccnc', action='store_true', required=True)
   args = parser.parse_args()
   with maintenance():
     os.umask(0o022)
     stamp = stopped()
-    if args.action in ('prepare', 'migrate-407'):
+    if args.action == 'prepare' or args.action in migrations:
       link.check_gate()
       entrypoint()
       addon_files()
-      prepare(args.bundles, args.model.absolute() if args.action == 'prepare' else None, stamp)
+      prepare(args.bundles, args.model.absolute() if args.action == 'prepare' else None, stamp, previous=migrations.get(args.action))
+    elif args.action == 'retire-420':
+      retire_420(stamp)
     elif args.action == 'retire-3104':
       retire(stamp)
     else:
