@@ -1,0 +1,48 @@
+{
+  "checkpoint": "f22e06e5-3b3f-48d2-a6b9-2f32dc20e707/56320/96459b27-133d-440c-9c50-3eb0f95bcb58/32768",
+  "frame_skip": 4,
+  "input_shapes": {
+    "action_t": [1, 2],
+    "desire": [8],
+    "nav_map": [1, 1, 256, 256],
+    "navigation": [1, 47],
+    "new_img": [2, 6, 128, 256],
+    "state_desire_q": [132, 1, 8],
+    "state_feat_q": [128, 1, 16384],
+    "state_img_q": [2, 5, 6, 128, 256],
+    "state_map_features_q": [128, 1, 64],
+    "state_navigation_features_q": [128, 1, 64],
+    "traffic_convention": [1, 2]
+  },
+  "nbytes": 840876396,
+  "output_shapes": {
+    "next_state_desire_q": [132, 1, 8],
+    "next_state_feat_q": [128, 1, 16384],
+    "next_state_img_q": [2, 5, 6, 128, 256],
+    "next_state_map_features_q": [128, 1, 64],
+    "next_state_navigation_features_q": [128, 1, 64],
+    "outputs": [1, 22240]
+  },
+  "output_slices": {
+    "action": [2062, 2066],
+    "desire_pred": [855, 887],
+    "desire_state": [2054, 2062],
+    "hidden_state": [2066, 18450],
+    "lane_lines": [0, 528],
+    "lane_lines_prob": [528, 536],
+    "lead": [1907, 2051],
+    "lead_prob": [2051, 2054],
+    "meta": [800, 855],
+    "noo_curb": [22207, 22240],
+    "noo_lateral": [22040, 22206],
+    "noo_steer": [22206, 22207],
+    "pad": [18450, 18452],
+    "parallax_vision": [18452, 22040],
+    "plan": [917, 1907],
+    "pose": [887, 899],
+    "road_edges": [536, 800],
+    "road_transform": [905, 917],
+    "wide_from_device_euler": [899, 905]
+  },
+  "sha256": "8481d32731445ff8e06e2190c3ceab00dae52e4d57557ca78e0c3c950a768e97"
+}
