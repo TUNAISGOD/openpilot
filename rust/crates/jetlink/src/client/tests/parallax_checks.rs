@@ -384,6 +384,8 @@ fn px420_selector_keeps_original_noo_selectable_after_a_failed_update() {
     let cache = dir.path();
     std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
     let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
     peer[NX4_GRID8_420] = json!(["parallax420", NooV8.id()]);
     assert_eq!(grid8_inventory(&peer), None);
     peer.as_object_mut().unwrap().remove(NX4_GRID8);
