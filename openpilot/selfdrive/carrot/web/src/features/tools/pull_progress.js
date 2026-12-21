@@ -3,7 +3,7 @@ const labels = {
   running: ["업데이트 진행 중", "Updating devices", "正在更新设备"],
   finished: ["업데이트 결과", "Update results", "更新结果"],
   attention: ["확인이 필요합니다", "Check update status", "请检查更新状态"],
-  comma: ["콤마4", "comma 4", "comma 4"], jetson: ["젯슨", "Jetson", "Jetson"],
+  comma: ["COMMA4", "COMMA4", "COMMA4"], jetson: ["JetSON", "JetSON", "JetSON"],
   checking: ["버전 확인 중", "Checking version", "正在检查版本"],
   waiting: ["대기 중", "Waiting", "等待中"],
   downloading: ["다운로드 중", "Downloading", "正在下载"],
@@ -23,7 +23,7 @@ const labels = {
   resume: ["업데이트 현황 보기", "View update progress", "查看更新进度"],
   offline: ["연결이 끊겼습니다. 도구에서 업데이트 상태를 다시 확인하세요.", "Connection lost. Check the update in Tools.", "连接中断，请在工具中检查更新状态。"],
   details: ["도구의 상세 로그에서 원인을 확인하세요.", "See the Tools log for details.", "请查看工具日志。"],
-  parked: ["주차 상태에서 재부팅하면 콤마4에 적용됩니다.", "Reboot while parked to apply the comma update.", "停车后重启以应用更新。"],
+  parked: ["주차 상태에서 재부팅하면 COMMA4에 적용됩니다.", "Reboot while parked to apply the COMMA4 update.", "停车后重启以应用更新。"],
 };
 const completed = new Set(["current", "staged", "done"]);
 const issues = new Set(["deferred", "failed", "unknown"]);

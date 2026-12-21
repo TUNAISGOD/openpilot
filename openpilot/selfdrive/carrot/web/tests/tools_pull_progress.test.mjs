@@ -6,6 +6,7 @@ const staged = { phase: "staged", percent: 100 };
 test("manual Pull begins with two independent progress bars", () => {
   assert.equal(pullMarkup().match(/role="progressbar"/g).length, 2);
   assert.deepEqual(pullView({}).devices.map(d => d.phase), ["checking", "waiting"]);
+  for (const lang of ["ko","en","zh"]) assert.deepEqual(pullView({}, lang).devices.map(d => d.name), ["COMMA4", "JetSON"]);
 });
 test("staging is distinct from activation and byte counts are per device", () => {
   const view = pullView({ comma_update: staged, jetson_progress: {
