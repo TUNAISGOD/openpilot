@@ -76,9 +76,8 @@ fn px_mode(
         return None;
     }
     match state {
-        2 => Some(("PX OFF", color(255, 165, 0, 230))),
-        6 => Some(("PX READY", WHITE)),
-        1 | 3..=5 if active && section == state => Some(("PX AUTO", GREEN)),
+        1 | 3..=5 if active && section == state => Some(("Carrot", GREEN)),
+        1 | 3..=6 => Some(("Carrot", color(180, 180, 180, 230))),
         _ => None,
     }
 }
@@ -88,11 +87,15 @@ fn px_mode(
 fn px_status_requires_live_connection_and_matching_active_section() {
     assert!(px_mode(6, 0, 0, 0, false).is_none());
     assert!(px_mode(2, 1, 2, 0, false).is_none());
-    assert_eq!(px_mode(6, 1, 1, 0, false), Some(("PX READY", WHITE)));
+    let standby = Some(("Carrot", color(180, 180, 180, 230)));
+    assert!(px_mode(2, 1, 1, 2, true).is_none());
+    assert!(px_mode(1, 1, 2, 1, true).is_none());
+    assert_eq!(px_mode(6, 1, 1, 0, false), standby);
+    assert_eq!(px_mode(6, 1, 1, 6, true), standby);
     for state in [1, 3, 4, 5] {
-        assert_eq!(px_mode(state, 1, 1, state, true), Some(("PX AUTO", GREEN)));
-        assert!(px_mode(state, 1, 1, 0, true).is_none());
-        assert!(px_mode(state, 1, 1, state, false).is_none());
+        assert_eq!(px_mode(state, 1, 1, state, true), Some(("Carrot", GREEN)));
+        assert_eq!(px_mode(state, 1, 1, 0, true), standby);
+        assert_eq!(px_mode(state, 1, 1, state, false), standby);
     }
 }
 
@@ -105,34 +108,40 @@ pub fn driving_mode(context: &Context) -> Result<(String, u32), crate::Error> {
         ("brake hold", color(255, 0, 0, 230))
     } else if car.get_soft_hold_active() != 0 {
         ("soft hold", color(255, 165, 0, 230))
-    } else if let Some((label, tint)) = (|| {
-        if auto == 0
-            || !messages.state.topic("carState").ok()?.fresh(now, 0.15)
-            || !messages.state.topic("modelV2").ok()?.fresh(now, 0.15)
-        {
-            return None;
-        }
-        let model = messages::model(&messages.state).ok()?;
-        let session = openpilot_messaging::parallax::Session::read(model)?;
-        let active = messages
+    } else if auto == 2
+        || !messages
             .state
-            .topic("carControl")
+            .topic("carState")
             .is_ok_and(|t| t.fresh(now, 0.15))
-            && messages::car_control(&messages.state)
-                .ok()
-                .and_then(|c| c.get_actuators().ok())
-                .is_some_and(|a| a.get_parallax_active());
-        px_mode(
-            auto,
-            car.get_parallax_connection(),
-            session.connection,
-            model.get_action().ok()?.get_parallax_section(),
-            active,
-        )
-    })() {
+    {
+        return Ok((String::new(), 0));
+    } else if auto != 0 {
+        let status = (|| {
+            if !messages.state.topic("modelV2").ok()?.fresh(now, 0.15) {
+                return None;
+            }
+            let model = messages::model(&messages.state).ok()?;
+            let session = openpilot_messaging::parallax::Session::read(model)?;
+            let active = messages
+                .state
+                .topic("carControl")
+                .is_ok_and(|t| t.fresh(now, 0.15))
+                && messages::car_control(&messages.state)
+                    .ok()
+                    .and_then(|c| c.get_actuators().ok())
+                    .is_some_and(|a| a.get_parallax_active());
+            px_mode(
+                auto,
+                car.get_parallax_connection(),
+                session.connection,
+                model.get_action().ok()?.get_parallax_section(),
+                active,
+            )
+        })();
+        let (label, tint) = status.unwrap_or(("", 0));
         return Ok((label.into(), tint));
     } else if car.get_carrot_cruise() != 0 {
-        ("carrot", GREEN)
+        return Ok(("CRUISE".into(), GREEN));
     } else {
         match messages::longitudinal_plan(&messages.state)?.get_my_driving_mode() {
             1 => ("eco", color(0, 255, 0, 200)),

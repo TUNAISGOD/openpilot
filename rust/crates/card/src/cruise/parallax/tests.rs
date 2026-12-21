@@ -301,13 +301,13 @@ fn live_link(
     link.set_execution_ms(31.);
     link.set_frame_id(frame);
     if connection != 0 {
-        link.set_grid8_profile(Grid8Profile::Parallax407);
+        link.set_grid8_profile(Grid8Profile::Parallax420);
         link.set_grid8_connection(connection);
     }
 }
 
 #[test]
-fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
+fn px420_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
     use openpilot_cereal::log_capnp::jetlink_frame_status::{Grid8Profile, Source};
     let frame = |now, id, connection, fault| {
         let mut sm = scene(now - 0.01, 0, 1, true);
@@ -331,13 +331,15 @@ fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
                     10 => link.set_phase("READY"),
                     11 => link.set_execution_ms(50.),
                     12 => link.set_execution_ms(f32::NAN),
-                    13 => link.set_grid8_profile(Grid8Profile::SpringbockNooV8),
+                    13 => link.set_grid8_profile(Grid8Profile::SpringbockNooV8Px420),
                     14 => link.set_execution_ms(0.),
                     15 => link.set_execution_ms(-1.),
                     16 => {
                         link.set_grid8_connection(0);
                         link.set_grid8_profile(Grid8Profile::None);
                     }
+                    17 => link.set_grid8_profile(Grid8Profile::Parallax407),
+                    18 => link.set_grid8_profile(Grid8Profile::SpringbockNooV8),
                     _ => {}
                 }
             })],
@@ -351,7 +353,7 @@ fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
         assert_eq!((s.mode, s.connection(), s.state()), (0, 3, 0));
         assert!(!s.manual() && !s.automatic());
         let mut s = Selection::default();
-        for fault in (1..=12).chain(14..=16) {
+        for fault in (1..=12).chain(14..=18) {
             s.configure(mode, &frame(10., 7, 1, fault), 10., 1);
             assert_eq!((s.mode, s.connection()), (0, 0));
         }
@@ -369,14 +371,14 @@ fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
         assert!(!s.configure(mode, &sm, 10.07, 1));
         assert_eq!((s.connection(), s.profile()), (0, 0));
         assert!(s.configure(mode, &frame(10.08, 8, 1, 0), 10.08, 1));
-        assert_eq!(s.profile(), Grid8Profile::Parallax407 as u8);
+        assert_eq!(s.profile(), Grid8Profile::Parallax420 as u8);
         let conflict = frame(10.09, 9, 1, 13);
         assert!(s.configure(mode, &conflict, 10.09, 1));
         assert!(!s.configure(mode, &conflict, 10.10, 1));
         assert!(!s.configure(mode, &frame(10.11, 10, 1, 0), 10.11, 1));
         assert_eq!(s.mode, 0);
         assert!(s.configure(mode, &frame(10.12, 1, 2, 13), 10.12, 1));
-        assert_eq!(s.profile(), Grid8Profile::SpringbockNooV8 as u8);
+        assert_eq!(s.profile(), Grid8Profile::SpringbockNooV8Px420 as u8);
         assert_eq!(s.connection(), 2);
         assert!(s.configure(mode, &frame(10.14, 11, 1, 0), 10.14, 1));
         assert!(!s.configure(mode, &frame(10.15, 12, 1, 0), 10.15, 1));
@@ -391,7 +393,7 @@ fn px407_requires_a_current_matching_receipt_and_never_inherits_a_selection() {
 }
 
 #[test]
-fn px407_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect() {
+fn px420_uses_live_curve_and_section_inputs_and_drops_on_can_loss_or_reconnect() {
     let mut msg = Builder::new_default();
     let mut car = msg.init_root::<car_state::Builder>();
     car.set_can_valid(true);

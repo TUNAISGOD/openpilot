@@ -1018,6 +1018,9 @@ struct JetlinkFrameStatus {
     none @0;
     parallax407 @1;
     springbockNooV8 @2;
+    # V4.2.0 adds blindspot flags. Never infer policy from the shared model SHA.
+    parallax420 @3;
+    springbockNooV8Px420 @4;
   }
   enum Source {
     native @0;

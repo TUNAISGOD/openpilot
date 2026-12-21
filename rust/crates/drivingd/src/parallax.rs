@@ -126,6 +126,8 @@ fn sample(
         curvature,
         left: cs.get_left_blinker(),
         right: cs.get_right_blinker(),
+        left_blindspot: cs.get_left_blindspot(),
+        right_blindspot: cs.get_right_blindspot(),
         frame: main.frame_id,
         eof: main.timestamp_eof,
     })
@@ -135,6 +137,37 @@ fn sample(
 mod tests {
     use super::*;
     use capnp::message::Builder;
+
+    #[test]
+    fn validated_car_state_passes_both_blindspots_independently_of_blinkers() {
+        let mut car = Builder::new_default();
+        let mut control = Builder::new_default();
+        let mut cs = car.init_root::<car_state::Builder>();
+        let cc = control.init_root::<car_control::Builder>();
+        cs.set_gear_shifter(car_state::GearShifter::Drive);
+        cs.set_can_valid(true);
+        for bits in 0u8..16 {
+            cs.set_left_blinker(bits & 1 != 0);
+            cs.set_right_blinker(bits & 2 != 0);
+            cs.set_left_blindspot(bits & 4 != 0);
+            cs.set_right_blindspot(bits & 8 != 0);
+            let m = sample(
+                cs.reborrow_as_reader(),
+                cc.reborrow_as_reader(),
+                FrameMeta::default(),
+                2,
+            )
+            .unwrap();
+            assert_eq!((m.left, m.right), (bits & 1 != 0, bits & 2 != 0));
+            assert_eq!(
+                (m.left_blindspot, m.right_blindspot),
+                (bits & 4 != 0, bits & 8 != 0)
+            );
+            assert_eq!(m.mode, 0);
+        }
+        cs.set_can_timeout(true);
+        assert!(sample(cs.into_reader(), cc.into_reader(), FrameMeta::default(), 2).is_none());
+    }
 
     #[test]
     fn grid8_sends_the_actual_wire_mode_and_keeps_the_requesting_section() {

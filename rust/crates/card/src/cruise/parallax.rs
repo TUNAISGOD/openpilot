@@ -9,7 +9,7 @@ use openpilot_messaging::state::State;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 mod adapter;
-mod px407;
+mod selector;
 
 fn fresh<'a>(sm: &'a State, name: &str, now: f64, age: f64) -> Option<event::Reader<'a>> {
     let topic = sm.topic(name).ok()?;

@@ -232,6 +232,11 @@ impl Writer {
             packed_count,
         })
     }
+    /// The producer owns the slot exclusively until it hands off the token.
+    pub(crate) fn camera_mut(&mut self) -> &mut [u8] {
+        &mut self.mapping.bytes_mut()[..contract::WARPED_BYTES]
+    }
+
     /// Writes one frame into the slot and returns the token that names it.
     pub fn token(
         &mut self,
@@ -246,9 +251,24 @@ impl Writer {
         {
             return Err(Error::Contract("shared input does not fit this frame"));
         }
+        self.camera_mut().copy_from_slice(warped);
+        self.token_from_warp(header, packed, source_sof)
+    }
+
+    pub(crate) fn token_from_warp(
+        &mut self,
+        header: &[u8],
+        packed: &[f32],
+        source_sof: u64,
+    ) -> Result<Vec<u8>, Error> {
+        if header.len() != rpc::REQUEST_BYTES || packed.len() != self.packed_count {
+            return Err(Error::Contract("shared input does not fit this frame"));
+        }
         let slot = self.mapping.bytes_mut();
-        slot[..warped.len()].copy_from_slice(warped);
-        for (chunk, value) in slot[warped.len()..].chunks_exact_mut(4).zip(packed) {
+        for (chunk, value) in slot[contract::WARPED_BYTES..]
+            .chunks_exact_mut(4)
+            .zip(packed)
+        {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         self.sequence = self.sequence.wrapping_add(1);
@@ -292,6 +312,15 @@ mod tests {
         assert_eq!(reader.read(&token).unwrap(), copied);
         // Same token again is a replay.
         assert!(reader.read(&token).is_err());
+
+        let mut next = warped.clone();
+        next.reverse();
+        writer.camera_mut().copy_from_slice(&next);
+        let token = writer.token_from_warp(header, &packed, 101).unwrap();
+        let mut expected = rpc::encode_request([7; 16], 42, Deadline(123), true, &next, &packed);
+        expected.extend_from_slice(&101u64.to_le_bytes());
+        assert_eq!(reader.read(&token).unwrap(), expected);
+        assert!(writer.token_from_warp(header, &packed[..11], 0).is_err());
 
         let mut foreign = writer.token(header, &warped, &packed, 9).unwrap();
         foreign[1 + rpc::REQUEST_BYTES] ^= 1;

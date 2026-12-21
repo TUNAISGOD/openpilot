@@ -103,6 +103,7 @@ pub struct ProxyClient {
     source_sof: u64,
     stream: Option<UnixStream>,
     shared: Option<crate::shared_input::Writer>,
+    staged_frame: Option<u32>,
     pub generation: [u8; 16],
     pub identity: Identity,
     pub session: crate::session_contract::SessionContract,
@@ -149,7 +150,7 @@ impl ProxyClient {
             .identity
             .get("grid8_profile")
             .map(|id| {
-                crate::px407_wire::Profile::from_id(id)
+                crate::px420_wire::Profile::from_id(id)
                     .ok_or(Error::Contract("Grid8 owner profile"))
             })
             .transpose()?;
@@ -163,7 +164,7 @@ impl ProxyClient {
                 || hello.identity.get("artifact_sha256") != Some(&session.spec.sha256)
                 || hello.identity.get("grid8_source").map(String::as_str) != Some(profile.source())
                 || hello.identity.get(profile.capability()).map(String::as_str)
-                    != Some(crate::px407_wire::SPEC_SHA)
+                    != Some(crate::px420_wire::SPEC_SHA)
                 || hello
                     .identity
                     .keys()
@@ -201,6 +202,7 @@ impl ProxyClient {
             stream: Some(stream),
             jetson_peer: hello.jetson_peer,
             shared,
+            staged_frame: None,
             source_sof: 0,
             generation: generation(&hello.generation)?,
             session,
@@ -209,6 +211,14 @@ impl ProxyClient {
     }
     pub fn set_source_sof(&mut self, source_sof: u64) {
         self.source_sof = source_sof;
+    }
+    /// Only the connected model owns this slot. It moves to the RPC worker
+    /// with the frame and cannot be reused until that worker replies.
+    pub(crate) fn grid8_camera(&mut self, frame: u32) -> Option<&mut [u8]> {
+        self.session.grid8?;
+        let slot = self.shared.as_mut()?;
+        self.staged_frame = Some(frame);
+        Some(slot.camera_mut())
     }
     pub fn dead(&self) -> bool {
         self.stream.is_none()
@@ -225,12 +235,12 @@ impl ProxyClient {
         reset: bool,
     ) -> Result<Vec<f32>, Error> {
         let mut trace = crate::fault::FrameTrace::new(frame);
-        self.infer_traced(frame, warped, packed, deadline, reset, &mut trace)
+        self.infer_traced(frame, Some(warped), packed, deadline, reset, &mut trace)
     }
     pub(crate) fn infer_traced(
         &mut self,
         frame: u32,
-        warped: &[u8],
+        warped: Option<&[u8]>,
         packed: &[f32],
         deadline: Deadline,
         reset: bool,
@@ -246,19 +256,29 @@ impl ProxyClient {
     fn infer_inner(
         &mut self,
         frame: u32,
-        warped: &[u8],
+        warped: Option<&[u8]>,
         packed: &[f32],
         deadline: Deadline,
         reset: bool,
         trace: &mut crate::fault::FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         trace.stage("ipc_prepare");
-        self.session.check_input(warped, packed)?;
+        let staged = self.staged_frame.take();
         let stream = self.stream.as_mut().ok_or(Error::Closed)?;
         let request = if let Some(shared) = &mut self.shared {
             let header = encode_header(self.generation, frame, deadline, reset);
-            shared.token(&header, warped, packed, self.source_sof)?
+            if let Some(warped) = warped {
+                self.session.check_input(warped, packed)?;
+                shared.token(&header, warped, packed, self.source_sof)?
+            } else if staged == Some(frame) {
+                self.session.check_input(shared.camera_mut(), packed)?;
+                shared.token_from_warp(&header, packed, self.source_sof)?
+            } else {
+                return Err(Error::Contract("missing current shared camera frame"));
+            }
         } else {
+            let warped = warped.ok_or(Error::Contract("missing copied camera frame"))?;
+            self.session.check_input(warped, packed)?;
             let mut request =
                 encode_request(self.generation, frame, deadline, reset, warped, packed);
             if self.source_sof > 0 {
@@ -348,8 +368,8 @@ mod tests {
 
     #[test]
     fn grid8_proxy_rejects_ambiguous_or_mismatched_owner_identity() {
-        use crate::px407_wire::{
-            Profile::{NooV8, Px407},
+        use crate::px420_wire::{
+            Profile::{NooV8, Px420},
             MODEL_SHA, SPEC_SHA,
         };
         let hello = Hello {
@@ -359,9 +379,9 @@ mod tests {
             spec: serde_json::to_value(crate::parallax::spec().unwrap()).unwrap(),
             identity: [
                 ("artifact_sha256", MODEL_SHA),
-                ("grid8_profile", Px407.id()),
-                ("grid8_source", Px407.source()),
-                (Px407.capability(), SPEC_SHA),
+                ("grid8_profile", Px420.id()),
+                ("grid8_source", Px420.source()),
+                (Px420.capability(), SPEC_SHA),
             ]
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
@@ -381,12 +401,12 @@ mod tests {
             .unwrap();
             ProxyClient::from_stream(client)
         };
-        assert_eq!(connect(&hello).unwrap().session.grid8, Some(Px407));
+        assert_eq!(connect(&hello).unwrap().session.grid8, Some(Px420));
         for key in [
             "grid8_profile",
             "grid8_source",
             "artifact_sha256",
-            Px407.capability(),
+            Px420.capability(),
         ] {
             let mut bad = hello.clone();
             bad.identity.remove(key);
@@ -397,7 +417,7 @@ mod tests {
             ("grid8_source", NooV8.source()),
             (NooV8.capability(), SPEC_SHA),
             ("carrot_parallax_v3104", SPEC_SHA),
-            (Px407.capability(), MODEL_SHA),
+            (Px420.capability(), MODEL_SHA),
         ] {
             let mut bad = hello.clone();
             bad.identity.insert(key.into(), value.into());

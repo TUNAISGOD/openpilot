@@ -4,7 +4,7 @@ use crate::{
     adapter::Adapter,
     contract,
     fault::{Diagnostics, FrameTrace},
-    px407_wire::{Profile as Grid8, Scene},
+    px420_wire::{Profile as Grid8, Scene},
     rpc::ProxyClient,
     transition::{ControlState, Decision, Outcome, Phase, Source, Transition},
     Deadline, Error,
@@ -25,9 +25,12 @@ struct Model {
 }
 enum Work {
     Connect(PathBuf),
+    // One reply channel per render request. A cancelled warp drops its
+    // receiver, so the next frame can never pick up this map by mistake.
+    ReadNoo(SyncSender<Option<openpilot_mapsd::output::Map>>),
     Infer {
         model: Box<Model>,
-        warped: Vec<u8>,
+        warped: Option<Vec<u8>>,
         packed: Vec<f32>,
         frame: u32,
         source_sof: u64,
@@ -242,9 +245,10 @@ impl Runtime {
             .spawn(move || {
                 crate::platform::frame_worker();
                 while let Ok(work) = work_rx.recv() {
-                    let result = execute(work, &worker_diagnostics);
-                    if result_tx.send(result).is_err() {
-                        break;
+                    if let Some(result) = execute(work, &worker_diagnostics).transpose() {
+                        if result_tx.send(result).is_err() {
+                            break;
+                        }
                     }
                 }
             })?;
@@ -584,13 +588,24 @@ impl Runtime {
         &self.selected_sha
     }
     pub fn begin(&mut self, input: FrameInput, warp: impl FnOnce() -> Result<Vec<u8>, Error>) {
-        self.begin_with_parallax(input, warp, || None);
+        self.begin_with_parallax(
+            input,
+            |dest| {
+                let image = warp()?;
+                if image.len() != dest.len() {
+                    return Err(Error::Contract("warped camera shape"));
+                }
+                dest.copy_from_slice(&image);
+                Ok(())
+            },
+            || None,
+        );
     }
 
     pub fn begin_with_parallax(
         &mut self,
         input: FrameInput,
-        warp: impl FnOnce() -> Result<Vec<u8>, Error>,
+        warp: impl FnOnce(&mut [u8]) -> Result<(), Error>,
         sample: impl FnOnce() -> Option<crate::parallax::Sample>,
     ) {
         self.status.lane_audit = None;
@@ -703,35 +718,68 @@ impl Runtime {
         } else {
             navigation
         };
+        // The existing RPC worker is idle until the camera thread finishes
+        // QCOM warp and side sampling. Read only the current route's snapshot
+        // during that interval. Validate its owner and age after the warp.
+        let route_id = if navigation_mode == 1 && !prepare_only {
+            route_id
+        } else {
+            0
+        };
+        let map = if model.client.session.grid8 == Some(Grid8::NooV8) && route_id != 0 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if let Err(error) = self.send(Work::ReadNoo(tx)) {
+                self.frame_failed(error);
+                return;
+            }
+            Some(rx)
+        } else {
+            None
+        };
         self.trace.stage("warp");
-        let prepared = warp().and_then(|warped| {
+        let count = model.client.session.packed_count();
+        let grid8 = model.client.session.grid8;
+        let mut copied = None;
+        let warped = match model.client.grid8_camera(frame) {
+            Some(slot) => slot,
+            None => copied
+                .insert(vec![0; contract::WARPED_BYTES])
+                .as_mut_slice(),
+        };
+        let prepared = warp(warped).and_then(|()| {
             self.trace.stage("pack");
             let mut packed = model.adapter.prepare_session(
-                &warped,
+                warped,
                 desire,
                 traffic,
                 action,
                 &navigation,
-                model.client.session.packed_count(),
+                count,
             )?;
-            if model.client.session.grid8.is_some() && !prepare_only {
+            if grid8.is_some() && !prepare_only {
                 model.adapter.set_sample(frame, &mut packed, sample());
-                let route_id = if navigation_mode == 1 { route_id } else { 0 };
+                let map = match map {
+                    Some(rx) => rx
+                        .recv_timeout(WARM_FRAME.saturating_sub(self.started.elapsed()))
+                        .map_err(|_| Error::Deadline)?,
+                    None => None,
+                };
                 model.adapter.set_noo(
                     &mut packed,
                     speed,
                     (route_id, route_changed_ns),
                     &navigation,
+                    map,
                 );
             }
-            Ok((warped, packed))
+            Ok(packed)
         });
         match prepared {
-            Ok((warped, packed)) => {
+            Ok(packed) => {
                 self.trace.stage("rpc_handoff");
                 match self.send(Work::Infer {
                     model,
-                    warped,
+                    warped: copied,
                     packed,
                     frame,
                     source_sof,
@@ -947,12 +995,20 @@ impl Runtime {
         self.lost(error);
     }
 }
-fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Complete, Error> {
+fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Option<Complete>, Error> {
     match work {
+        Work::ReadNoo(reply) => {
+            use openpilot_mapsd::output;
+            let _ = reply.send(output::read(Path::new(output::PATH)));
+            Ok(None)
+        }
         Work::Connect(path) => {
             let client = ProxyClient::connect(&path)?;
             let adapter = Adapter::for_session(&client.session)?;
-            Ok(Complete::Connected(Box::new(Model { client, adapter })))
+            Ok(Some(Complete::Connected(Box::new(Model {
+                client,
+                adapter,
+            }))))
         }
         Work::Infer {
             mut model,
@@ -970,7 +1026,7 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Complete, Error> {
             let parsed = (|| {
                 let values = model.client.infer_traced(
                     frame,
-                    &warped,
+                    warped.as_deref(),
                     &packed,
                     deadline,
                     model.adapter.reset_next(),
@@ -988,7 +1044,7 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Complete, Error> {
                     return Err(error);
                 }
             };
-            Ok(Complete::Inferred {
+            Ok(Some(Complete::Inferred {
                 model,
                 output,
                 frame,
@@ -999,7 +1055,7 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Complete, Error> {
                     roundtrip: replied.saturating_duration_since(picked_up),
                     parse: replied.elapsed(),
                 },
-            })
+            }))
         }
     }
 }
@@ -1190,6 +1246,97 @@ mod tests {
     }
 
     #[test]
+    fn noo_read_overlaps_warp_and_cannot_escape_a_failed_frame() {
+        use crate::px420_wire as px;
+        use openpilot_mapsd::output::{Map, MAP_BYTES};
+        for (mode, fail, wrong_route) in [
+            (Grid8::Px420, false, false),
+            (Grid8::NooV8, true, false),
+            (Grid8::NooV8, false, false),
+            (Grid8::NooV8, false, true),
+        ] {
+            let mut test = TestRuntime::new();
+            let (mut model, _peer) = model();
+            model.client.session = crate::session_contract::SessionContract::negotiated(
+                serde_json::to_value(crate::parallax::spec().unwrap()).unwrap(),
+                crate::wire::Version::V2,
+                Some(mode),
+            )
+            .unwrap();
+            model.adapter = Adapter::for_session(&model.client.session).unwrap();
+            let runtime = &mut test.runtime;
+            runtime.model = Some(model);
+            runtime.small_runs = 3;
+            runtime.grid8 = Some((mode, 123));
+            runtime.selected_sha = px::MODEL_SHA.into();
+            let mut pending = None;
+            let mut navigation = [0.; 47];
+            navigation[10] = 1.;
+            let now = crate::now_ns();
+            runtime.begin_with_parallax(
+                FrameInput {
+                    controls: runtime.controls,
+                    frame: FRAME,
+                    source_sof: 0,
+                    prepare_only: false,
+                    camera_ready: true,
+                    desire: [0.; 8],
+                    traffic: [1., 0.],
+                    action: [0.; 2],
+                    navigation,
+                    navigation_mode: 1,
+                    speed: 10.,
+                    route_id: 123,
+                    route_changed_ns: now,
+                },
+                |dest| {
+                    if mode == Grid8::NooV8 {
+                        let Ok(Work::ReadNoo(reply)) = test.work.try_recv() else {
+                            panic!("map read must start before warp")
+                        };
+                        if fail {
+                            pending = Some(reply);
+                            return Err(Error::Contract("failed warp"));
+                        }
+                        reply
+                            .send(Some(Map {
+                                route_id: if wrong_route { 124 } else { 123 },
+                                valid: true,
+                                rendered_ns: now,
+                                image: vec![7; MAP_BYTES],
+                            }))
+                            .unwrap();
+                    } else {
+                        assert!(test.work.try_recv().is_err());
+                    }
+                    dest.fill(137);
+                    Ok(())
+                },
+                || None,
+            );
+            if fail {
+                assert!(pending.unwrap().send(None).is_err());
+                assert!(test.work.try_recv().is_err());
+                continue;
+            }
+            let Ok(Work::Infer { warped, packed, .. }) = test.work.try_recv() else {
+                panic!("missing current frame")
+            };
+            assert!(warped.unwrap().iter().all(|&x| x == 137));
+            assert_eq!(packed.len(), mode.packed_count());
+            if mode == Grid8::NooV8 {
+                if wrong_route {
+                    assert!(packed[px::ROUTE..].iter().all(|&x| x == 0.));
+                } else {
+                    assert_eq!(packed[px::ROUTE + 3], 123.);
+                    assert_eq!(packed[px::COMMAND + 10], 1.);
+                    assert_eq!(packed[px::PIXELS], 0x0707 as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parallax_action_only_on_a_valid_current_active_sub_50ms_frame() {
         for (active, same, elapsed, valid, accept) in [
             (true, true, 49, true, true),
@@ -1207,8 +1354,8 @@ mod tests {
             let runtime = &mut test.runtime;
             runtime.jetson_peer = true;
             runtime.selected_sha = crate::jetson_pick::PARALLAX_SHA.into();
-            runtime.grid8 = Some((Grid8::Px407, 123));
-            model.client.session.grid8 = Some(Grid8::Px407);
+            runtime.grid8 = Some((Grid8::Px420, 123));
+            model.client.session.grid8 = Some(Grid8::Px420);
             runtime.status.validated = valid;
             runtime.started = Instant::now();
             if !same {

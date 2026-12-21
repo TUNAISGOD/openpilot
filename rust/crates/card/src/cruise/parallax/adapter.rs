@@ -1,6 +1,6 @@
 //! Use only a live Grid8 response. A stored choice or legacy session bit
 //! cannot enable the selector or repurpose the driver's buttons.
-use super::px407::{Base, Lead, Observation, Selector, State as Auto};
+use super::selector::{Base, Lead, Observation, Selector, State as Auto};
 use super::*;
 use openpilot_messaging::parallax::Session;
 

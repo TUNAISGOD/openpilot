@@ -90,7 +90,7 @@
        self._send(P.Msg.PONG, msg.seq)
      elif mt == P.Msg.ENGINE_REQ:
 @@ -729,6 +772,8 @@
-       resp[px.CAPABILITY] = px.SPEC_SHA
+       resp[px.STANDARD_CAPABILITY if self._standard_on_noo else px.CAPABILITY] = px.SPEC_SHA
      if self._projection_negotiated:
        resp[projection.CAPABILITY] = projection.descriptor()
 +    self._start_ccnc()

@@ -161,8 +161,10 @@ impl Session {
         }
         let profile = link.get_grid8_profile().ok()?;
         let connection = link.get_grid8_connection();
-        (profile != Grid8Profile::None
-            && connection != 0
+        (matches!(
+            profile,
+            Grid8Profile::Parallax420 | Grid8Profile::SpringbockNooV8Px420
+        ) && connection != 0
             && timely(f64::from(link.get_execution_ms())))
         .then_some(Self {
             profile,
@@ -178,5 +180,36 @@ pub fn grid8_wire_mode(mode: u8, section: u8) -> Option<u8> {
         (3, 1 | 3) => Some(2),
         (3, 4 | 5) => Some(1),
         _ => None,
+    }
+}
+
+#[test]
+fn policy_session_rejects_retired_profiles_even_with_valid_timing() {
+    use Grid8Profile::*;
+    for (profile, accepted) in [
+        (Grid8Profile::None, false),
+        (Parallax407, false),
+        (SpringbockNooV8, false),
+        (Parallax420, true),
+        (SpringbockNooV8Px420, true),
+    ] {
+        let mut packet = capnp::message::Builder::new_default();
+        let mut model = packet.init_root::<model_data_v2::Builder<'_>>();
+        model.set_frame_id(12);
+        model.reborrow().init_action().set_parallax_session(true);
+        let mut link = model.reborrow().init_jetlink();
+        link.set_frame_id(12);
+        link.set_source(Source::Jetlink);
+        link.set_phase("ACTIVE");
+        link.set_generation("test");
+        link.set_validated(true);
+        link.set_execution_ms(25.);
+        link.set_grid8_profile(profile);
+        link.set_grid8_connection(99);
+        assert_eq!(
+            Session::read(model.into_reader()).is_some(),
+            accepted,
+            "{profile:?}"
+        );
     }
 }

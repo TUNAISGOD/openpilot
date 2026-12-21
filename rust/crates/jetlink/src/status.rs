@@ -328,6 +328,17 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         };
         return Some(result);
     }
+    let jetson_usb = link["transport"] == "usb" && link["peer"]["carrot_host"] == "jetson";
+    // The parked return button must remain reachable while a 407 selector
+    // is waiting for a manual retry. No engine or health is inferred here.
+    if jetson_usb
+        && link["state"] == "loading"
+        && link["preparation"]["stage"] == "nx4-wait-base"
+        && link["orin_nx4_mode"] == "legacy_grid8"
+        && fresh(link, now)
+    {
+        result.orin_nx4_mode = Some("legacy_grid8");
+    }
     let health = &link["telemetry"]["carrot_health"];
     let age = float(&link["telemetry_updated"])
         .zip(float(&health["age_s"]))
@@ -336,11 +347,12 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
         return Some(result);
     }
     result.fresh = true;
-    if link["transport"] == "usb" && link["peer"]["carrot_host"] == "jetson" {
-        use crate::px407_wire::Profile;
+    if jetson_usb {
+        use crate::px420_wire::Profile;
         result.orin_nx4_mode = match link["orin_nx4_mode"].as_str() {
             Some("base") => Some("base"),
             Some("parallax") => Some("parallax"),
+            Some("legacy_grid8") => Some("legacy_grid8"),
             Some(id) => Profile::from_id(id).map(Profile::id),
             None => None,
         };
@@ -536,7 +548,7 @@ mod freshness_tests {
         }
         for (id, enabled) in [
             (crate::jetson_pick::NOO_V8_ID, true),
-            (crate::jetson_pick::PARALLAX407_ID, false),
+            (crate::jetson_pick::PARALLAX420_ID, false),
             (crate::jetson_pick::PARALLAX_ID, false),
         ] {
             super::write(

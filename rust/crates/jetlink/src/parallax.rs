@@ -1,7 +1,7 @@
 //! The shared Grid8 camera graph and NX4's parked model preference.
-//! See ajouatom/openpilot c335f5e1, jetlink/parallax_wire.py and parallax/vision/side.py.
+//! See ajouatom/openpilot 97bd415b, jetlink/parallax_wire.py and parallax/vision/side.py.
 use crate::{
-    jetson_pick::PARALLAX_SHA, model_spec::ModelSpec, px407_wire::Profile as Grid8, Error,
+    jetson_pick::PARALLAX_SHA, model_spec::ModelSpec, px420_wire::Profile as Grid8, Error,
 };
 use std::{fs, io::Write, path::Path};
 
@@ -10,7 +10,7 @@ pub(crate) const SOURCE: &str = "c335f5e14a242a2ea9f72f8769b19626d6877173";
 pub(crate) const NX4_BASE: &str = "84087a5b78118acc40234bfd8ef64235421f1aab";
 const DEFAULT_RELEASE: &[u8] = include_bytes!("../data/host_release.json");
 const FILE: &str = "parallax-personal-v3104";
-pub(crate) use crate::px407_wire::{PREFIX, REPLY};
+pub(crate) use crate::px420_wire::{PREFIX, REPLY};
 const SIZE: usize = 80;
 const PIXELS: usize = 2 * SIZE * SIZE;
 const HEADER: usize = 10;
@@ -32,7 +32,7 @@ pub(crate) fn spec() -> Result<ModelSpec, Error> {
 }
 
 /// A Grid8 pick never changes the LS2 preference, rollback chain or fault markers.
-/// Keep the previous filename to retire old 3.10.4 choices on the first update.
+/// Keep the previous filename so older choices can still request recovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub current: bool,
@@ -54,10 +54,17 @@ struct Choice {
     grid8: Option<String>,
 }
 
+// The external NOO id is unchanged. Persist the versioned policy key for
+// both the request and its approval so neither upgrade nor downgrade can
+// silently activate a different runtime with the same graph and id.
+fn saved_policy(key: &str) -> Option<Grid8> {
+    Grid8::ALL.into_iter().find(|p| p.capability() == key)
+}
+
 impl Choice {
     fn target(&self) -> Option<Grid8> {
         if self.local && self.requested {
-            return self.grid8.as_deref().and_then(Grid8::from_id);
+            return self.grid8.as_deref().and_then(saved_policy);
         }
         None
     }
@@ -133,7 +140,7 @@ pub fn profile(cache: &Path) -> Profile {
             return None;
         }
         match state.active_grid8.as_deref() {
-            Some(id) => Grid8::from_id(id).map(Grid8::id),
+            Some(key) => saved_policy(key).map(Grid8::id),
             None => Some(crate::jetson_pick::PARALLAX_ID),
         }
     });
@@ -220,7 +227,7 @@ impl LocalBoot {
 
     pub(crate) fn set_active(cache: &Path, engine: Option<Grid8>) -> std::io::Result<()> {
         let mut state = Self::read(cache)?;
-        let id = engine.map(Grid8::id);
+        let id = engine.map(Grid8::capability);
         if state.active != id.is_some() || state.active_grid8.as_deref() != id {
             state.active = id.is_some();
             state.active_grid8 = id.map(str::to_owned);
@@ -254,7 +261,7 @@ fn store(cache: &Path, target: Option<Grid8>, parked: bool) -> Result<(), Error>
             current: false,
             requested: target.is_some(),
             local: true,
-            grid8: target.map(|p| p.id().to_owned()),
+            grid8: target.map(|p| p.capability().to_owned()),
         },
     )
     .map_err(Into::into)
@@ -283,6 +290,8 @@ pub struct Motion {
     pub curvature: f32,
     pub left: bool,
     pub right: bool,
+    pub left_blindspot: bool,
+    pub right_blindspot: bool,
     pub frame: u32,
     pub eof: u64,
 }
@@ -299,7 +308,7 @@ impl Action {
     /// A missing or ineligible policy answer never changes the base plan.
     pub(crate) fn decode(mode: u8, reply: &[f32]) -> Option<Self> {
         let &[actual, acceleration, curvature, stop] =
-            reply.get(PREFIX..crate::px407_wire::ACTION_END)?
+            reply.get(PREFIX..crate::px420_wire::ACTION_END)?
         else {
             return None;
         };
@@ -338,7 +347,12 @@ impl Sample {
             f32::from(m.mode),
             m.speed,
             m.curvature,
-            f32::from(u8::from(m.left) | (u8::from(m.right) << 1)),
+            f32::from(
+                u8::from(m.left)
+                    | (u8::from(m.right) << 1)
+                    | (u8::from(m.left_blindspot) << 2)
+                    | (u8::from(m.right_blindspot) << 3),
+            ),
         ]);
         for (dest, value) in slot[4..HEADER].iter_mut().zip([
             m.frame >> 16,
@@ -501,13 +515,80 @@ mod tests {
             curvature: 0.0002,
             left: false,
             right: true,
+            left_blindspot: false,
+            right_blindspot: false,
         }
+    }
+
+    #[test]
+    fn grid8_connects_only_to_the_two_pinned_420_release_sources() {
+        for (policy, data, sha) in [
+            (
+                Grid8::Px420,
+                include_str!("../../../../tools/jetlink/nx4_ccnc/px420/parallax-release.json"),
+                "a098d631246aba2c54c57962ac26dbbc3aa80dd81c84871b678454b08cc5e626",
+            ),
+            (
+                Grid8::NooV8,
+                include_str!("../../../../tools/jetlink/nx4_ccnc/px420/noo-release.json"),
+                "92dbe7e7309d9211f2232ca2a6d4e566fe9d6d326864eb043886b3a2b33d861a",
+            ),
+        ] {
+            let release: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(release["source_commit"], policy.source());
+            assert_eq!(release["model"]["sha256"], PARALLAX_SHA);
+            assert_eq!(release["bundle"]["sha256"], sha);
+        }
+    }
+
+    #[test]
+    fn blinkers_and_blindspots_use_independent_motion_bits() {
+        for bits in 0u8..16 {
+            let m = Motion {
+                left: bits & 1 != 0,
+                right: bits & 2 != 0,
+                left_blindspot: bits & 4 != 0,
+                right_blindspot: bits & 8 != 0,
+                ..motion()
+            };
+            let sample = Sample {
+                motion: m,
+                pairs: vec![0; PIXELS / 2],
+            };
+            let mut slot = vec![0.; MOTION];
+            assert_eq!(sample.pack(m.frame, &mut slot), Some(2));
+            assert_eq!(slot[3], f32::from(bits));
+        }
+    }
+
+    #[test]
+    fn persisted_407_noo_choice_and_warmed_state_cannot_approve_420() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let old_id = Grid8::NooV8.id();
+        let mut state = LocalBoot::read(cache).unwrap();
+        state.active = true;
+        state.active_grid8 = Some(old_id.into());
+        store_json(cache, LocalBoot::FILE, &state).unwrap();
+        fs::write(
+            cache.join(FILE),
+            br#"{"boot":"old","current":true,"requested":true,"local":true,"grid8":"springbock_noo_v8"}"#,
+        ).unwrap();
+        assert_eq!(profile(cache), Profile::default());
+        assert!(!local_request(cache).unwrap().to_px);
+        save_grid8(cache, old_id, true).unwrap();
+        assert_eq!(profile(cache).requested_id, Some(old_id));
+        assert_eq!(profile(cache).current_id, None);
+        LocalBoot::set_active(cache, Some(Grid8::NooV8)).unwrap();
+        assert_eq!(profile(cache).current_id, Some(old_id));
+        let saved: Choice = serde_json::from_slice(&fs::read(cache.join(FILE)).unwrap()).unwrap();
+        assert_eq!(saved.grid8.as_deref(), Some(Grid8::NooV8.capability()));
     }
 
     #[test]
     fn exact_grid8_tensor_identity() {
         let spec = spec().unwrap();
-        assert_eq!(spec.sha256, crate::px407_wire::MODEL_SHA);
+        assert_eq!(spec.sha256, crate::px420_wire::MODEL_SHA);
         assert_eq!(spec.nbytes, 766_236_295);
         assert_eq!(spec.reply_count().unwrap(), 2214);
         assert_eq!(spec.packed_count(Version::V2).unwrap(), 8487);
@@ -533,18 +614,18 @@ mod tests {
         assert_eq!(profile(cache), Profile::default());
         assert!(save(cache, true, true).is_err());
         assert!(save_grid8(cache, jetson_pick::PARALLAX_ID, true).is_err());
-        assert!(save_grid8(cache, Grid8::Px407.id(), false).is_err());
-        save_grid8(cache, Grid8::Px407.id(), true).unwrap();
-        assert_eq!(profile(cache).requested_id, Some(Grid8::Px407.id()));
+        assert!(save_grid8(cache, Grid8::Px420.id(), false).is_err());
+        save_grid8(cache, Grid8::Px420.id(), true).unwrap();
+        assert_eq!(profile(cache).requested_id, Some(Grid8::Px420.id()));
         assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
-        LocalBoot::set_active(cache, Some(Grid8::Px407)).unwrap();
+        LocalBoot::set_active(cache, Some(Grid8::Px420)).unwrap();
         save_grid8(cache, Grid8::NooV8.id(), true).unwrap();
         assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8.id()));
-        assert_eq!(profile(cache).current_id, Some(Grid8::Px407.id()));
-        assert_eq!(jetson_pick::read(cache).unwrap(), Grid8::Px407.id());
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px420.id()));
+        assert_eq!(jetson_pick::read(cache).unwrap(), Grid8::Px420.id());
         save(cache, false, true).unwrap();
         assert_eq!(profile(cache).requested_id, None);
-        assert_eq!(profile(cache).current_id, Some(Grid8::Px407.id()));
+        assert_eq!(profile(cache).current_id, Some(Grid8::Px420.id()));
         LocalBoot::set_active(cache, None).unwrap();
         assert_eq!(profile(cache), Profile::default());
         assert_eq!(fs::read_to_string(cache.join("orin-model")).unwrap(), old);
@@ -554,7 +635,7 @@ mod tests {
     fn rejection_is_scoped_to_this_boot_and_exact_saved_request() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
-        save_grid8(cache, Grid8::Px407.id(), true).unwrap();
+        save_grid8(cache, Grid8::Px420.id(), true).unwrap();
         let request = local_request(cache).unwrap();
         LocalBoot::reject(cache, request).unwrap();
         assert!(profile(cache).failed);

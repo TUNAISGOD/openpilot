@@ -20,11 +20,11 @@ HOST = Path('/opt/carrot-jetlink')
 V8 = '84087a5b78118acc40234bfd8ef64235421f1aab'
 BASE = HOST / 'releases' / (V8 + '-memfix')
 TOOLS = BASE / 'tools/jetlink'
-ADDON = TOOLS / 'nx4_grid8_v1'
+ADDON = TOOLS / 'nx4_grid8_v420_bsd'
 SENSOR_SHA = 'aed7d735e767607a202c9e714295e54fe64db63d660c1f51a2a586adffd9a790'
 TIMING_SHA = 'd95b316e042b18d4bdc73ca17f18bbbc40a8691868b3da01262b5dceed231f07'
 DATA = Path('/run/carrot-data')
-STORE = DATA / 'nx4-grid8'
+STORE = DATA / 'nx4-grid8-px420'
 MODEL = '74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9'
 SIZE = 766236295
 SPEC = '50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900'
@@ -34,14 +34,14 @@ GRAPH = 'openpilot/selfdrive/modeld/jetlink/jetson_model.json'
 LIB = 'third_party/jetlink/jetlink'
 AUX = {'ccnc_lane_aux.py': 'acbe9f5c8be75e498c12afae793e59455f0f76dad92e58d962de65b88beb08b0',
        'lane_strip_v4.onnx': '4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb'}
-PX = 'parallax407'
+PX = 'parallax420'
 NOO = 'springbock_noo_v8'
-WIRE = {PX: 'carrot_parallax_v407_grid8', NOO: 'carrot_springbock_noo_v8_px407_grid8'}
-SOURCES = {PX: '4118bbfde0cc1e13729d9d25672e9e75acd39d21', NOO: '70aafcf42002c02c6d75364876b08ebaa63cc92a'}
-MANIFESTS = {PX: 'c94ce55290902f3b5b6a596ff3c8193bf4b80d75328d5c380507a7c15c99400c',
-             NOO: '282f41f6f8eec97faa605a09c078c1e5c50983cf5d9d78f0822ed602305c4562'}
+WIRE = {PX: 'carrot_parallax_v420_bsd', NOO: 'carrot_springbock_noo_v8_px420_bsd'}
+SOURCES = {PX: '6d4f9e6f251c6a53c878c83699210269f408e822', NOO: '8259e3e08d88c8cd92d128e48feec5351acb3869'}
+MANIFESTS = {PX: 'b557247c03c1d9c3bbd44827bb2c2862992cb73de251eb136dd4db1f6dc7a616',
+             NOO: 'e5dfad6da4e1fba022519d6355a945ddb5b50b6f241807a18c67f6ad921be0be'}
 CAP = 'tuna_nx4_px_v1'
-READY = 'tuna_nx4_grid8_v1'
+READY = 'tuna_nx4_grid8_v420_bsd'
 SELECT = 'tuna_nx4_select_v1'
 PARKED = 'tuna_nx4_parked'
 BASE_ARGS = ['--backend', 'trt', '--transport', 'usb', '--cache', str(HOST / 'cache'),
@@ -98,13 +98,17 @@ def inventory(runtime):
 
 
 def check_runtime(root, mode):
+  verify_tree(root, mode, SOURCES[mode], MANIFESTS[mode])
+
+
+def verify_tree(root, mode, source, manifest_sha):
   folder = root / mode
   runtime = folder / 'runtime'
   manifest = folder / 'nx4-manifest.json'
-  require(digest(manifest) == MANIFESTS[mode], manifest)
+  require(digest(manifest) == manifest_sha, manifest)
   files = json.loads(manifest.read_bytes())['files']
   require(inventory(runtime) == files, 'Grid8 runtime changed: ' + mode)
-  require((runtime / 'SOURCE_COMMIT').read_text().strip() == SOURCES[mode], 'Grid8 source')
+  require((runtime / 'SOURCE_COMMIT').read_text().strip() == source, 'Grid8 source')
   for name, sha in AUX.items():
     require(files[LIB + '/server/' + name] == sha, name)
   for p in (folder, manifest, runtime, *runtime.rglob('*')):
@@ -129,6 +133,12 @@ def validate(mode, *, full=False, root=None):
   root = STORE if root is None else root
   check_gate()
   require(mode in WIRE, 'unknown Grid8 profile')
+  check_cache(root, mode, full=full)
+  if full:
+    check_runtime(root, mode)
+
+
+def check_cache(root, mode, *, full):
   for p in (root, root / 'cache', root / 'cache/engines', root / 'cache/models', root / 'prepared.json', root / mode):
     trusted(p)
   aux = root / 'ccnc_models'
@@ -149,7 +159,6 @@ def validate(mode, *, full=False, root=None):
           and spec == json.loads((root / mode / 'runtime' / GRAPH).read_bytes()), 'Grid8 engine contract')
   require(json.loads(preload.read_bytes()) == {'sha256': MODEL, 'frame_skip': 4, 'backend': 'trt'}, 'Grid8 preload')
   if full:
-    check_runtime(root, mode)
     require(digest(plan) == proof['sha256'], 'Grid8 plan checksum')
 
 
@@ -362,6 +371,7 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
   class Selector(parent):
     _offer = None
     _nonce = None
+    _target = None
     _nx4_policy = False
     _driving = False
     _lane_ok = _forecast_ok = _observed = False
@@ -399,7 +409,7 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
     def _report_probe(self):
       if self._lane_ok and self._forecast_ok and not self._observed:
         self._observed = True
-        print('NX4_GRID8_PX407_CCNC_OK', flush=True)
+        print('NX4_GRID8_PX420_CCNC_OK', flush=True)
 
     def _send(self, kind, seq, parts=(), flags=0):
       result = super()._send(kind, seq, parts, flags)
@@ -414,7 +424,7 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
     def _send_json(self, kind, seq, obj, flags=0):
       if kind == msg.HELLO_RESP and grid and not self._usb2():
         self._nx4_policy = self._parallax_negotiated = False
-        obj = {key: v for key, v in obj.items() if key != WIRE[mode]}
+        obj = {key: v for key, v in obj.items() if key not in WIRE.values()}
       if kind == msg.HELLO_RESP and self._usb2():
         # The V8 wrapper adds both AUX flags one level later from this same worker.
         aux = (obj.get('carrot_aux_v1') is True and obj.get('carrot_aux_v2') is True) if grid else self.lane_aux.enabled
@@ -422,8 +432,11 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
         if grid:
           self._nx4_policy = self._nx4_policy and mode in ready and obj.get(WIRE[mode]) == SPEC
           if not self._nx4_policy:
-            obj = {key: v for key, v in obj.items() if key != WIRE[mode]}
+            # The official NOO server can also echo standard Parallax. NX4
+            # requires a parked handover to its separate standard runtime.
+            obj = {key: v for key, v in obj.items() if key not in WIRE.values()}
             self._parallax_negotiated = False
+            self._standard_on_noo = False
           if mode not in ready and not self._driving:
             raise Switch('base')
         # A request for a different policy still needs to discover the current
@@ -431,7 +444,7 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
         if aux or grid:
           obj = {**obj, CAP: mode, READY: ready}
           if self._nonce:
-            self._offer = (seq, self._nonce, ready)
+            self._offer = (seq, self._nonce, ready, self._target)
       return super()._send_json(kind, seq, obj, flags)
 
     def handle(self, packet):
@@ -448,10 +461,13 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
           nonce = None
         self._nx4_policy = False
         self._nonce = None
+        policies = {k: v for k, v in client.items() if k.startswith(('carrot_parallax_', 'carrot_springbock_noo_'))}
+        self._target = next((key for key, wire in WIRE.items() if policies == {wire: SPEC}), None)
         if SELECT in obj or PARKED in obj:
           target = obj.get(SELECT)
           if (not previous or not self._usb2() or packet.seq != previous[0] + 1 or nonce != previous[1]
-              or obj.get(PARKED) is not True or target == mode or (target != 'base' and target not in previous[2])):
+              or obj.get(PARKED) is not True or target == mode
+              or (target != 'base' and (target not in previous[2] or target != previous[3] or target != self._target))):
             return self._error(packet.seq, 'nx4_invalid_switch')
           if target != 'base':
             try:
@@ -463,8 +479,7 @@ def session_type(parent, protocol, usb_type, mode, link_error, timing=None):
             raise link_error('NX4 requires a fresh USB session after inference')
           raise Switch(target)
         self._nonce = nonce
-        policies = {k: v for k, v in client.items() if k.startswith(('carrot_parallax_', 'carrot_springbock_noo_'))}
-        self._nx4_policy = bool(grid and nonce and self._usb2() and policies == {WIRE[mode]: SPEC})
+        self._nx4_policy = bool(grid and nonce and self._usb2() and self._target == mode)
       elif kind == msg.ENGINE_REQ:
         obj = request(packet)
         if grid:

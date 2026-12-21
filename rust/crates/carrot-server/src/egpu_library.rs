@@ -105,7 +105,8 @@ fn internal_status(repository: &Path, params: Option<&Params>) -> serde_json::Va
                 jetson_pick::SPRINGBOK_ID,
                 jetson_pick::LS2_ID,
                 jetson_pick::PARALLAX_ID,
-                jetson_pick::PARALLAX407_ID,
+                "parallax407",
+                jetson_pick::PARALLAX420_ID,
                 jetson_pick::NOO_V8_ID,
             ]
             .iter()
@@ -137,7 +138,10 @@ fn internal_status(repository: &Path, params: Option<&Params>) -> serde_json::Va
 fn select_internal(repository: &Path, key: &str) -> Result<(), String> {
     if matches!(
         key,
-        jetson_pick::PARALLAX_ID | jetson_pick::PARALLAX407_ID | jetson_pick::NOO_V8_ID
+        jetson_pick::PARALLAX_ID
+            | "parallax407"
+            | jetson_pick::PARALLAX420_ID
+            | jetson_pick::NOO_V8_ID
     ) {
         return Err("parallax_jetson_only".into());
     }
@@ -238,7 +242,10 @@ fn request_orin(cache: &Path, action: &str, key: &str) -> Result<(), String> {
     if action == "restore_orin"
         && matches!(
             key,
-            jetson_pick::PARALLAX_ID | jetson_pick::PARALLAX407_ID | jetson_pick::NOO_V8_ID
+            jetson_pick::PARALLAX_ID
+                | "parallax407"
+                | jetson_pick::PARALLAX420_ID
+                | jetson_pick::NOO_V8_ID
         )
     {
         parallax::save(cache, false, true).map_err(|e| e.to_string())?;
@@ -253,7 +260,7 @@ fn request_orin(cache: &Path, action: &str, key: &str) -> Result<(), String> {
             openpilot_jetlink::Error::Contract(reason) => reason.to_owned(),
             _ => e.to_string(),
         })?;
-    } else if action == "orin_nx4" {
+    } else if action == "orin_nx4_420" {
         select_local(cache, key, link, true)?;
     } else if action == "orin" && via_base(link, key) {
         parallax::save(cache, false, orin_parked()).map_err(|e| e.to_string())?;
@@ -333,8 +340,8 @@ fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {
          "available": blocked_reason.is_none(), "blocked_reason": blocked_reason},
         {"id":jetson_pick::SPRINGBOK_ID, "name":jetson_pick::SPRINGBOK_NAME,
           "sha256":jetson_pick::SPRINGBOK_SHA, "noo":false, "available":pending.is_none(),"blocked_reason":pending},
-        {"id":jetson_pick::PARALLAX407_ID,"name":jetson_pick::PARALLAX407_NAME,"sha256":jetson_pick::PARALLAX_SHA,
-         "noo":false,"available":blocked(jetson_pick::PARALLAX407_ID).is_none(),"blocked_reason":blocked(jetson_pick::PARALLAX407_ID)},
+        {"id":jetson_pick::PARALLAX420_ID,"name":jetson_pick::PARALLAX420_NAME,"sha256":jetson_pick::PARALLAX_SHA,
+         "noo":false,"available":blocked(jetson_pick::PARALLAX420_ID).is_none(),"blocked_reason":blocked(jetson_pick::PARALLAX420_ID)},
         {"id":jetson_pick::NOO_V8_ID,"name":jetson_pick::NOO_V8_NAME,"sha256":jetson_pick::PARALLAX_SHA,
          "noo":true,"available":blocked(jetson_pick::NOO_V8_ID).is_none(),"blocked_reason":blocked(jetson_pick::NOO_V8_ID)},
         {"id": jetson_pick::LS2_ID, "name": jetson_pick::LS2_NAME,
@@ -369,7 +376,7 @@ fn select_local(
     link: &serde_json::Value,
     parked: bool,
 ) -> Result<(), String> {
-    if !matches!(key, jetson_pick::PARALLAX407_ID | jetson_pick::NOO_V8_ID) {
+    if !matches!(key, jetson_pick::PARALLAX420_ID | jetson_pick::NOO_V8_ID) {
         return Err("nx4_link_required".into());
     }
     if let Some(reason) = jetson_pick::grid8_blocked_reason(link, parked, key) {
@@ -393,7 +400,10 @@ fn save_orin(
     };
     if matches!(
         key,
-        jetson_pick::PARALLAX_ID | jetson_pick::PARALLAX407_ID | jetson_pick::NOO_V8_ID
+        jetson_pick::PARALLAX_ID
+            | "parallax407"
+            | jetson_pick::PARALLAX420_ID
+            | jetson_pick::NOO_V8_ID
     ) {
         // A stale browser must never trigger an official host replacement.
         return Err("nx4_link_required".into());
@@ -461,7 +471,8 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
         }
         let library = Library::for_runtime(&repository);
         let key = body["model"].as_str().unwrap_or_default();
-        if let Some(action @ ("orin" | "orin_nx4" | "restore_orin" | "verify_ls2")) =
+        // Require a current confirmation dialog even for the unchanged NOO v8 id.
+        if let Some(action @ ("orin" | "orin_nx4_420" | "restore_orin" | "verify_ls2")) =
             body["action"].as_str()
         {
             request_orin(&jetlink_cache(), action, key)?;
@@ -481,7 +492,8 @@ pub async fn handle(request: Request<RequestBody>, repository: &Path) -> Respons
                     | jetson_pick::SPRINGBOK_ID
                     | jetson_pick::LS2_ID
                     | jetson_pick::PARALLAX_ID
-                    | jetson_pick::PARALLAX407_ID
+                    | "parallax407"
+                    | jetson_pick::PARALLAX420_ID
                     | jetson_pick::NOO_V8_ID
             )
             || !available.contains_key(key)
@@ -758,8 +770,8 @@ mod tests {
         let cache = dir.path();
         let previous = "ls2-nav-v2-a0:springbok-1-0:n16-kr-v8";
         std::fs::write(cache.join("orin-model"), previous).unwrap();
-        let mut link = serde_json::json!({"transport":"usb","state":"ready","orin_nx4_local":true,"orin_nx4_mode":"base","orin_grid8_ready":[jetson_pick::PARALLAX407_ID,jetson_pick::NOO_V8_ID]});
-        for id in [jetson_pick::PARALLAX407_ID, jetson_pick::NOO_V8_ID] {
+        let mut link = serde_json::json!({"transport":"usb","state":"ready","orin_nx4_local":true,"orin_nx4_mode":"base","orin_grid8_ready":[jetson_pick::PARALLAX420_ID,jetson_pick::NOO_V8_ID]});
+        for id in [jetson_pick::PARALLAX420_ID, jetson_pick::NOO_V8_ID] {
             assert!(select_internal(cache, id).is_err());
             assert!(save_orin(cache, id, &link, true).is_err());
             assert!(select_local(cache, id, &link, false).is_err());
@@ -773,7 +785,7 @@ mod tests {
             assert_eq!(parallax::profile(cache).requested_id, Some(id));
         }
         link["orin_grid8_ready"] = serde_json::json!([]);
-        assert!(select_local(cache, jetson_pick::PARALLAX407_ID, &link, true).is_err());
+        assert!(select_local(cache, jetson_pick::PARALLAX420_ID, &link, true).is_err());
         assert_eq!(
             parallax::profile(cache).requested_id,
             Some(jetson_pick::NOO_V8_ID)

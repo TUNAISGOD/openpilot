@@ -1,7 +1,5 @@
 """Build a local, unsigned NX4 variant from the pinned, signed Parallax release. No device I/O."""
 import argparse
-import base64
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import hashlib
 import json
 import shutil
@@ -14,9 +12,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / 'tools/tuna_parallax'))
-from verify import DATA, SPEC_SHA, PUBLIC_KEY, canonical, verify_asset
-
-SOURCES = {'parallax': '4118bbfde0cc1e13729d9d25672e9e75acd39d21', 'noo': '70aafcf42002c02c6d75364876b08ebaa63cc92a'}
+from verify import SOURCES, verify_inputs
 
 
 SERVER = 'third_party/jetlink/jetlink/server'
@@ -52,7 +48,7 @@ def extend(tree):
       or hashlib.sha256(sensors).hexdigest() != 'aed7d735e767607a202c9e714295e54fe64db63d660c1f51a2a586adffd9a790'):
     raise ValueError('Unexpected NX4 memory or sensor source')
   memory = memory.replace(b'n16-wip-abbe9fa5/jetlink/', b'third_party/jetlink/jetlink/')
-  # v4.0.7 closes the NOO side engines before the shared engine.
+  # Close the NOO side engines before releasing the shared engine.
   memory = memory.replace(b'@@ -508,6 +524,8 @@\n     if loaded is not None:',
                           b'@@ -515,8 +531,10 @@\n     if loaded is not None:\n       if px.V8 and loaded.policy is not None:\n         loaded.policy.close()')
   subprocess.run(['git', 'apply', '--whitespace=error', '-p1', '-'], input=memory, cwd=tree, check=True)
@@ -69,20 +65,11 @@ def extend(tree):
 
 def build(profile, bundle, model, output):
   source = SOURCES[profile]
-  variant = 'nx4-ccnc-' + profile + '-4.0.7-grid8'
+  variant = 'nx4-ccnc-' + profile + '-4.2.0-bsd'
   if output.exists() or output.is_symlink():
     raise FileExistsError(output)
-  release = json.loads((HERE / (profile + '-release.json')).read_bytes())
-  spec = json.loads((DATA / 'parallax.json').read_bytes())
-  payload = {k: v for k, v in release.items() if k != 'signature'}
-  Ed25519PublicKey.from_public_bytes(PUBLIC_KEY).verify(base64.b64decode(release['signature'], validate=True), canonical(payload))
-  if (release['source_commit'] != source or release['format'] != 1 or release['storage_format'] != 1
-      or release['runtime'] != {'arch': 'aarch64', 'l4t': '36.4.7', 'tensorrt': '10.3.0'}
-      or hashlib.sha256(canonical(spec)).hexdigest() != SPEC_SHA
-      or (spec['sha256'], spec['nbytes']) != (release['model']['sha256'], release['model']['size'])):
-    raise ValueError('Incompatible release')
-  verify_asset(bundle, release['bundle'])
-  verify_asset(model, release['model'])
+  if bundle.is_symlink() or not bundle.is_file():
+    raise ValueError(f'Expected regular bundle: {bundle}')
   for src, expected in PINS.items():
     if src.is_symlink() or digest(src) != expected:
       raise ValueError(f'Unexpected NX4 input: {src}')
@@ -93,14 +80,11 @@ def build(profile, bundle, model, output):
     tree.mkdir(parents=True)
     snapshot = Path(work) / 'upstream.tar.gz'
     shutil.copyfile(bundle, snapshot)
-    verify_asset(snapshot, release['bundle'])
+    release, spec = verify_inputs(profile, snapshot, model)
     with tarfile.open(snapshot, 'r:gz') as archive:
       archive.extractall(tree, filter='data')
     if (tree / 'SOURCE_COMMIT').read_text().strip() != source or json.loads((tree / GRAPH).read_bytes()) != spec:
       raise ValueError('Runtime source or model contract mismatch')
-    for name in ('turn.plan', 'curb.plan'):
-      if (tree / SERVER).parent.joinpath(name).is_file() != (profile == 'noo'):
-        raise ValueError('Unexpected NOO engine set')
     before = inventory(tree)
     patch = HERE / 'session.patch'
     subprocess.run(['git', 'apply', '--whitespace=error', '-p1', str(patch)], check=True, cwd=tree)

@@ -282,14 +282,16 @@ A saved internal T6w5 selection falls back to CD210 on the next drive.
 
 **LS2 Nav v2 A0** accepts a map and navigation commands. Select its prepared engine while parked and check the running model on the connection card.
 
-**Parallax Personal 3.10.4** is an optional experimental model for Jetson Orin USB. Park and disengage, select it under **Jetson model**, then restart the comma and Jetson together. The first setup may download about 836 MB for the signed runtime and model and prepare a TensorRT engine. Keep both devices powered, connected to the internet and parked until the connection card shows the running model. Parallax does not accept NOO map or command inputs. **Cruise → Carrot Cruise Mode** defaults to 0 for standard control. Select experimental automatic mode 3 separately.
+**Parallax 4.2.0** and **Springbock NOO v8** are experimental Jetson Orin USB models. They require the [NX4 CCNC selector and 4.2.0 runtime](../../TUNA-RUST/Jetson.md) on the Jetson, installed separately from Git Pull on the comma. The 3.10.4 and 4.0.7 profiles have been retired. Parallax accepts no navigation input. An external navigation route can affect NOO v8 steering even in mode 0.
 
-The USB host must report its engine inventory and support signed boot updates or already have the official runtime and engine. Setup is blocked if a new engine is needed and the host reports six or more engines. **Custom NX4 hosts** should have their V8 recovery package ready. The official Jetson runtime lacks the custom CCNC lane and nearby vehicle processing patch. Restoring the previous model does not reinstall this patch.
+Stop in Park, disengage assistance and select a model under **Tools → Change model → Jetson model**. Keep both devices powered and connected over USB until the running model matches your choice and CCNC is ready. Use **Restore previous Jetson choice** in Park to return to the saved choice on the base V8 server. In-vehicle latency and driving behavior remain unverified.
 
-Use **Restore previous Jetson choice** while parked to return to your saved model, including LS2. This also works when the Jetson is unavailable. Cancelling before the first restart leaves the original selection in effect. After activation, restart both devices together and check the running model. In-vehicle latency and driving behavior remain unverified.
+Select **Cruise → Carrot Cruise Mode** while parked. Mode 0 (default) disables Parallax proposals and keeps the selected Jetson model. Mode 1 uses acceleration and stop proposals. Mode 2 also uses steering proposals when allowed, keeping standard steering during lane changes. With LFA button mode 2, press LFA briefly to toggle Carrot Cruise in modes 1 and 2.
 
-"Sent to Jetlink host" shows the choice; the connection card below
-shows the model the Jetson actually loaded (checked by hash). Before the reconnect the choice reads
+In mode 3, enable cruise separately and briefly press LFA in button mode 2 to arm automatic selection after startup. Press again to disarm. If a delay or reconnection disarms it, check the connection and arm it again. Gray `Carrot` means standby. Green `Carrot` means the controller is applying a proposal. Mode 3 can assist at signal stops, through intersections, turns and forks. On curves and when approaching stopped traffic it can add deceleration only. In modes 2 and 3, Parallax steering can add lane centering above 72 km/h on any road.
+
+"Sent to Jetlink host" shows your choice. The connection card below shows the model being prepared or run.
+The two experimental profiles share a model hash, so their names require a verified USB profile. Before the reconnect the choice reads
 "waiting for reconnect". On the comma four driving screen, three lines beside the clock show the connected
 model (green), the frame latency (green up to 50 ms, red above) and the comma CPU temperature and usage.
 

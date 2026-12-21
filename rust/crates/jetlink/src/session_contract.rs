@@ -1,5 +1,5 @@
 //! One immutable graph/wire contract per connected session.
-use crate::{contract, model_spec::ModelSpec, px407_wire::Profile, wire::Version, Error};
+use crate::{contract, model_spec::ModelSpec, px420_wire::Profile, wire::Version, Error};
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub struct SessionContract {
@@ -30,7 +30,7 @@ impl SessionContract {
         grid8: Option<Profile>,
     ) -> Result<Self, Error> {
         let spec = ModelSpec::parse(&serde_json::to_vec(&raw)?)?;
-        if grid8.is_some() != (spec.sha256 == crate::px407_wire::MODEL_SHA) {
+        if grid8.is_some() != (spec.sha256 == crate::px420_wire::MODEL_SHA) {
             return Err(Error::Contract("missing or misplaced Grid8 policy"));
         }
         // The native contract keeps its historic v2 layout. Approved Orin

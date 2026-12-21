@@ -4,7 +4,7 @@ use crate::{
     contract::{self, Identity},
     fault::FrameTrace,
     owner::Backend,
-    px407_wire::{self as px, Profile as Grid8},
+    px420_wire::{self as px, Profile as Grid8},
     rpc,
     wire::{self, Header},
     Deadline, Error,
@@ -29,7 +29,7 @@ fn route_delivery(
     sent: bool,
 ) -> &'static str {
     match profile {
-        Some(Grid8::Px407) => "unsupported",
+        Some(Grid8::Px420) => "unsupported",
         Some(Grid8::NooV8) => {
             if packed
                 .get(px::ROUTE..px::COMMAND)
@@ -65,7 +65,7 @@ fn route_transport_separates_blanks_cached_images_and_grid8() {
         "sent"
     );
     assert_eq!(
-        route_delivery(Some(Grid8::Px407), &row, None, false),
+        route_delivery(Some(Grid8::Px420), &row, None, false),
         "unsupported"
     );
 }
@@ -1285,7 +1285,12 @@ impl<T: Transport> Client<T> {
             }
             let deadline = Deadline::after(Duration::from_secs(1))?;
             let seq = self.send(12, b"{}", deadline)?;
-            self.expect(13, seq, deadline)?;
+            let state = self.expect(13, seq, deadline)?;
+            if let Ok(telemetry) = serde_json::from_slice::<Value>(&state.payload) {
+                if telemetry.is_object() {
+                    self.report("loading", stage, None, Some(&telemetry));
+                }
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
     }
@@ -1362,9 +1367,7 @@ impl<T: Transport> Client<T> {
             && (profile.requested
                 || hello.get(NX4_LINK).is_some()
                 || hello["carrot_source_commit"] == crate::parallax::SOURCE
-                || [Grid8::Px407, Grid8::NooV8]
-                    .iter()
-                    .any(|p| hello["carrot_source_commit"] == p.source()))
+                || grid8_source(&hello["carrot_source_commit"]))
         {
             if !self.transport.gadget() || self.transport.version() != wire::Version::V2 {
                 // Auto framing must actually retry USB v2 after a v3 greeting.
@@ -1377,8 +1380,13 @@ impl<T: Transport> Client<T> {
             }
             match nx4_transition(&hello, profile, app)? {
                 Nx4Action::Switch(target) => {
-                    let switch = json!({"client":{"name":"jetlinkd-rs","nonce":nonce},
+                    let mut switch = json!({"client":{"name":"jetlinkd-rs","nonce":nonce},
                         "tuna_nx4_select_v1":target, "tuna_nx4_parked":true});
+                    // Bind both greetings to the same versioned target. A
+                    // return to base must also work with the old selector.
+                    if let Some(policy) = Grid8::from_id(target) {
+                        switch["client"][policy.capability()] = json!(px::SPEC_SHA);
+                    }
                     // The retry record is durable now. Check park again before sending.
                     if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request {
                         return Err(Error::Closed);
@@ -2104,14 +2112,15 @@ impl<T: Transport> Client<T> {
         };
         let size = 8
             + warped.len()
-            + grid8
-                .as_ref()
-                .map_or(std::mem::size_of_val(packed) + image.len(), Vec::len);
+            + grid8.as_ref().map_or(
+                std::mem::size_of_val(packed) + image.len(),
+                px::Payload::nbytes,
+            );
         trace.stage("usb_send");
         let send_started = Instant::now();
         let seq = self.send_inference(size, frame, flags, warped, deadline, trace, |bytes| {
             if let Some(compact) = grid8 {
-                bytes.extend_from_slice(&compact);
+                compact.append_to(bytes);
                 return;
             }
             for value in controls {
@@ -2416,7 +2425,14 @@ impl<T: Transport> Backend for Client<T> {
 
 use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
-const NX4_GRID8: &str = "tuna_nx4_grid8_v1";
+const NX4_GRID8: &str = "tuna_nx4_grid8_v420_bsd";
+const NX4_GRID8_407: &str = "tuna_nx4_grid8_v1";
+
+fn grid8_source(source: &Value) -> bool {
+    source == px::PX407_SOURCE
+        || source == px::NOO407_SOURCE
+        || Grid8::ALL.iter().any(|p| source == p.source())
+}
 
 fn warmup_motion(packed: &mut [f32], frame: u32) {
     // Match noo_v8.warm_parallax: two zero luma strips, no audio or route.
@@ -2457,6 +2473,11 @@ fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> 
 }
 
 fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
+    // A 407 inventory may contain only the same NOO id. It is never
+    // evidence for a 420 switch, even if both inventory keys are present.
+    if hello.get(NX4_GRID8_407).is_some() {
+        return None;
+    }
     let offers = hello[NX4_GRID8].as_array()?;
     if offers.len() > 2 {
         return None;
@@ -2475,12 +2496,15 @@ fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
 fn legacy_official(hello: &Value) -> bool {
     hello["protocol"] == 2
         && hello["carrot_host"] == "jetson"
-        && hello["carrot_source_commit"] == crate::parallax::SOURCE
+        && (hello["carrot_source_commit"] == crate::parallax::SOURCE
+            || hello["carrot_source_commit"] == px::PX407_SOURCE
+            || hello["carrot_source_commit"] == px::NOO407_SOURCE)
         && hello["carrot_boot_update_v1"] != true
         && crate::physical::legacy_usb_peer(hello)
         && [
             NX4_LINK,
             NX4_GRID8,
+            NX4_GRID8_407,
             crate::aux::CAPABILITY,
             crate::aux::CAPABILITY_V2,
         ]
@@ -2500,6 +2524,11 @@ fn nx4_mode(hello: &Value) -> Option<&str> {
     match hello[NX4_LINK].as_str()? {
         "base" if hello["carrot_source_commit"] == NX4_BASE => Some("base"),
         "parallax" if hello["carrot_source_commit"] == crate::parallax::SOURCE => Some("parallax"),
+        // Both old variants are return-only, including the reused NOO id.
+        "parallax407" if hello["carrot_source_commit"] == px::PX407_SOURCE => Some("legacy_grid8"),
+        crate::jetson_pick::NOO_V8_ID if hello["carrot_source_commit"] == px::NOO407_SOURCE => {
+            Some("legacy_grid8")
+        }
         id => Grid8::from_id(id)
             .filter(|p| hello["carrot_source_commit"] == p.source())
             .map(Grid8::id),
@@ -2591,7 +2620,7 @@ fn nx4_transition(
         return Ok(Nx4Action::Base);
     }
     let mode = mode.ok_or(Error::Contract("nx4_link_required"))?;
-    if let Some(policy) = target.filter(|_| !failed && mode != "parallax") {
+    if let Some(policy) = target.filter(|_| !failed && Grid8::from_id(mode).is_some()) {
         if mode == policy.id() {
             if !nx4_ccnc(hello)
                 || !hello["cached_models"]
@@ -2606,7 +2635,7 @@ fn nx4_transition(
             return Ok(Nx4Action::Switch(policy.id()));
         }
     }
-    // A legacy 3.10.4 session, mismatched policy or failed warmup can
+    // A legacy 3.10.4 or 407 session, mismatched policy or failed warmup can
     // return only to V8. Never bind this host's shared ONNX as a fallback.
     let until_park = !app.parked();
     if !until_park && LocalBoot::claim(&app.cache, request, true)? {
@@ -2619,13 +2648,15 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
     let nx4 = nx4_available(hello);
     let protected = hello.get(NX4_LINK).is_some()
         || hello.get(NX4_GRID8).is_some()
+        || hello.get(NX4_GRID8_407).is_some()
         || (hello["carrot_source_commit"] == NX4_BASE
             && (hello.get(crate::aux::CAPABILITY).is_some()
                 || hello.get(crate::aux::CAPABILITY_V2).is_some()));
     status["orin_nx4_local"] = json!(nx4);
     status["orin_nx4_protected"] = json!(protected);
     status["orin_nx4_mode"] = json!(nx4_mode(hello));
-    let ready = grid8_inventory(hello).filter(|_| nx4 && nx4_mode(hello) != Some("parallax"));
+    let ready = grid8_inventory(hello)
+        .filter(|_| nx4 && !matches!(nx4_mode(hello), Some("parallax" | "legacy_grid8")));
     status["orin_grid8_ready"] = json!(ready.unwrap_or_default());
 }
 

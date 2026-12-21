@@ -10,7 +10,8 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let release = crate::parallax::device_release();
-        let switching = hello["usb_source_commit"] == crate::parallax::SOURCE;
+        let switching = hello["usb_source_commit"] == crate::parallax::SOURCE
+            || super::grid8_source(&hello["usb_source_commit"]);
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
             if switching && !self.app.as_ref().is_some_and(|app| app.parked()) {
                 return Err(Error::Contract("orin_park_required"));

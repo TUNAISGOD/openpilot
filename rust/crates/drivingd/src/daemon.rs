@@ -11,7 +11,7 @@ use openpilot_driving_modeld::{
 };
 use openpilot_jetlink::{
     jetson_pick::T6W5_SHA,
-    px407_wire::Profile,
+    px420_wire::Profile,
     runtime::{FRAME_BUDGET_NS, WARM_FRAME},
     transition::{Phase, Source},
 };
@@ -495,12 +495,13 @@ pub fn run(
                 route_id: nav.as_ref().map_or(0, |n| n.route_id),
                 route_changed_ns: nav.as_ref().map_or(0, |n| n.changed_ns),
             },
-            || {
+            |dest| {
                 let warped = runtime
                     .warp_for_jetlink(
                         &frame.buffer,
                         &extra_frame.buffer,
                         [calibration.main(), calibration.extra()],
+                        dest,
                     )
                     .map_err(|error| openpilot_jetlink::Error::Native(error.to_string()));
                 shared_warp = standby_session && warped.is_ok();

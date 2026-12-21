@@ -1,4 +1,5 @@
-//! Springbock NOO v8. Port of 04c3bc80 jetlink/noo_{v8,readout}.py.
+//! Springbock NOO v8. The readout and weights7/8 are unchanged between
+//! 04c3bc80 and 97bd415b. The 420 host still returns the same stock prefix.
 //! The readout runs on the compact stock row, before loss of the raw lane
 //! logits. The ordinary model and the PX steering proposal have independent
 //! histories so a missing or ineligible proposal cannot steer via the base.
@@ -299,6 +300,49 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v420_missing_px_samples_leave_base_independent_and_a_gap_resets_both() {
+        // 97bd415b noo_readout.py, 10 m/s, right cue removed at frame 32.
+        // Every fifth PX steering prediction is absent. Frame 45 is dropped.
+        let mut readout = Readout::default();
+        let mut command = [0.; 47];
+        let mut row = [0.; 2066];
+        row[1563] = -1.6;
+        for i in 0..=45u32 {
+            let k = 0.001 * f64::from(i.min(42));
+            row[2062] = (100. * (k + 0.002)) as f32;
+            command[10] = if i < 32 { 1. } else { 0. };
+            let frame = if i == 45 { 46 } else { i };
+            let out = readout.update(Some(Frame {
+                connection: 100,
+                frame,
+                eof: 1_000_000_000 + u64::from(frame) * 50_000_000,
+                speed: 10.,
+                curvature: k as f32,
+                route: 7,
+                command: &command,
+                row: &row,
+                steering: (i % 5 != 0).then_some(0.015),
+            }));
+            if i == 45 {
+                assert_eq!(out, Corrections::default());
+                continue;
+            }
+            assert!(out.base.is_some());
+            assert_eq!(out.steering.is_some(), i % 5 != 0);
+            let (base, steering) = match i {
+                29 => (0.0247233938, 0.0224777516),
+                31 => (0.0267094630, 0.0274622207),
+                32 => (0.0275325405, 0.0246281084),
+                35 => (0.0312231466, 0.),
+                44 => (0.0422807747, 0.0365578803),
+                _ => continue,
+            };
+            assert!((f64::from(out.base.unwrap()) - base).abs() < 1e-7);
+            assert!((f64::from(out.steering.unwrap_or_default()) - steering).abs() < 1e-7);
+        }
+    }
 
     #[test]
     fn base_and_steering_match_04c3bc80_through_cue_loss_and_recovery() {

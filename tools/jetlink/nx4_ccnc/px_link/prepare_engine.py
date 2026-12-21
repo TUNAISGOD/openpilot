@@ -46,11 +46,13 @@ def probe(host, spec, plan):
     packed[8] = 1  # desire[8], traffic convention[2], action[2]
     for frame in range(1, 37):
       sample = np.zeros(px.WIRE, '<f4')
-      sample[:px.MOTION] = px.motion(2, 10., 0., False, False, frame, 1_000_000_000 + frame * 50_000_000)
+      sample[:px.MOTION] = px.motion(2, 10., 0., False, False, frame, 1_000_000_000 + frame * 50_000_000,
+                                    left_blindspot=frame == 12, right_blindspot=frame == 24)
       px.add_sensors(sample, np.zeros((2, 80, 80), np.uint8), None)
       if px.V8 and 16 <= frame <= 32:
         sample[px.SPEED] = 10.
-        sample[px.ROUTE.start] = sample[px.COMMAND.start + 10] = sample[px.PIXELS.start] = 1.
+        sample[px.ROUTE.start] = 1. if frame < 25 else 2.
+        sample[px.COMMAND.start + (10 if frame < 25 else 15)] = sample[px.PIXELS.start] = 1.
       context = packed.tobytes() + sample.tobytes()
       if px.V8:
         context = b''.join(px.compact_noo(memoryview(context), spec))

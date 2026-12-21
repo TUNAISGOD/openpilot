@@ -3,7 +3,7 @@ use openpilot_cereal::log_capnp::{
     event, jetlink_frame_status, jetlink_frame_status::Grid8Profile, model_data_v2,
 };
 use openpilot_jetlink::{
-    px407_wire::{Profile, Scene, LEAD_SECONDS},
+    px420_wire::{Profile, Scene, LEAD_SECONDS},
     runtime::{Status, LINK_WARNING_SECS},
     transition::{Phase, Source},
 };
@@ -78,8 +78,8 @@ pub fn policy_session(
     match (selected, receipt) {
         (Some(expected), Some((profile, connection))) if profile == expected && connection != 0 => {
             let profile = match profile {
-                Profile::Px407 => Grid8Profile::Parallax407,
-                Profile::NooV8 => Grid8Profile::SpringbockNooV8,
+                Profile::Px420 => Grid8Profile::Parallax420,
+                Profile::NooV8 => Grid8Profile::SpringbockNooV8Px420,
             };
             Some(Session {
                 profile,
@@ -104,7 +104,13 @@ impl Policy<'_> {
             profile,
             connection,
         } = self.session;
-        if connection == 0 || profile == Grid8Profile::None || !timely(status.execution_ms) {
+        if connection == 0
+            || !matches!(
+                profile,
+                Grid8Profile::Parallax420 | Grid8Profile::SpringbockNooV8Px420
+            )
+            || !timely(status.execution_ms)
+        {
             return Ok(());
         }
         let mut link = model.reborrow().get_jetlink()?;
@@ -112,7 +118,7 @@ impl Policy<'_> {
         link.set_grid8_connection(connection);
         let mut action = model.reborrow().get_action()?;
         action.set_parallax_session(true);
-        let is_noo = profile == Grid8Profile::SpringbockNooV8;
+        let is_noo = profile == Grid8Profile::SpringbockNooV8Px420;
         let in_range = |x: &f32| (-0.2..=0.2).contains(x);
         if let Some(validity) = self.validity.filter(|_| is_noo) {
             action.set_noo_map_used(true);
@@ -149,7 +155,7 @@ impl Policy<'_> {
         action.set_parallax_acceleration(px.acceleration);
         action.set_parallax_curvature(px.curvature);
         action.set_parallax_should_stop(px.should_stop && !matches!(req.section, 4 | 5));
-        model.set_parallax_head("V4.0.7");
+        model.set_parallax_head("V4.2.0");
         if let Some(scene) = self.scene {
             publish_scene(model.init_parallax_scene(), scene)?;
         }
@@ -511,7 +517,7 @@ mod tests {
             model.unwrap().init_action().set_desired_acceleration(-2.);
             let policy = requested.map(|mode| Policy {
                 session: Session {
-                    profile: Grid8Profile::Parallax407,
+                    profile: Grid8Profile::Parallax420,
                     connection: 7,
                 },
                 request: Request {
@@ -591,7 +597,7 @@ mod tests {
             (PARALLAX_SHA, None, None),
             (PARALLAX_SHA, None, receipt),
             (PARALLAX_SHA, Some(Profile::NooV8), None),
-            (PARALLAX_SHA, Some(Profile::Px407), receipt),
+            (PARALLAX_SHA, Some(Profile::Px420), receipt),
             (
                 PARALLAX_SHA,
                 Some(Profile::NooV8),
@@ -601,6 +607,16 @@ mod tests {
             assert_eq!(policy_session(sha, profile, reply), None);
         }
         let session = policy_session(PARALLAX_SHA, Some(Profile::NooV8), receipt).unwrap();
+        assert_eq!(session.profile, Grid8Profile::SpringbockNooV8Px420);
+        assert_eq!(session.profile as u8, 4);
+        let px = policy_session(
+            PARALLAX_SHA,
+            Some(Profile::Px420),
+            Some((Profile::Px420, 8)),
+        )
+        .unwrap();
+        assert_eq!(px.profile, Grid8Profile::Parallax420);
+        assert_eq!(px.profile as u8, 3);
         let scene = Scene {
             x: [0., 5., 15., 30., 50.],
             lane_y: [[1.; 5]; 4],
@@ -697,7 +713,7 @@ mod tests {
             assert!(!model.has_lane_lines());
             assert_eq!(model.has_parallax_scene(), valid);
             if valid {
-                assert_eq!(model.get_parallax_head().unwrap().as_bytes(), b"V4.0.7");
+                assert_eq!(model.get_parallax_head().unwrap().as_bytes(), b"V4.2.0");
                 let display = model.get_parallax_scene().unwrap();
                 assert_eq!(display.get_lane_lines_y().unwrap().len(), 20);
                 let lead = display.get_leads().unwrap().get(2);

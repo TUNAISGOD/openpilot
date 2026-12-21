@@ -1,9 +1,12 @@
 //! Jetlink v2 Grid8 codec. Both policies use the same camera graph.
-//! Reference: 04c3bc80, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
-//! Run independently with rustc --edition=2021 --test px407_wire.rs.
+//! Reference: 97bd415b, jetlink/parallax_wire.py, parallax/{policy,scene}.py.
+//! Run independently with rustc --edition=2021 --test px420_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
 pub const SPEC_SHA: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
+// These two sources are recognized only for parked recovery to the base host.
+pub(crate) const PX407_SOURCE: &str = "4118bbfde0cc1e13729d9d25672e9e75acd39d21";
+pub(crate) const NOO407_SOURCE: &str = "70aafcf42002c02c6d75364876b08ebaa63cc92a";
 pub const BASE: usize = 12;
 pub const MOTION: usize = 10 + 1 + 6400 + 16 * 128 + 16;
 pub const SPEED: usize = BASE + MOTION;
@@ -18,41 +21,41 @@ pub const LEAD_SECONDS: [u8; 6] = [0, 2, 4, 6, 8, 10];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    Px407,
+    Px420,
     NooV8,
 }
 
 impl Profile {
+    pub const ALL: [Self; 2] = [Self::Px420, Self::NooV8];
+
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Px407 => "parallax407",
+            Self::Px420 => "parallax420",
             Self::NooV8 => "springbock_noo_v8",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        [Self::Px407, Self::NooV8]
-            .into_iter()
-            .find(|p| p.id() == id)
+        Self::ALL.into_iter().find(|p| p.id() == id)
     }
 
     pub const fn source(self) -> &'static str {
         match self {
-            Self::Px407 => "4118bbfde0cc1e13729d9d25672e9e75acd39d21",
-            Self::NooV8 => "70aafcf42002c02c6d75364876b08ebaa63cc92a",
+            Self::Px420 => "6d4f9e6f251c6a53c878c83699210269f408e822",
+            Self::NooV8 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
         }
     }
 
-    pub fn capability(self) -> &'static str {
+    pub const fn capability(self) -> &'static str {
         match self {
-            Self::Px407 => "carrot_parallax_v407_grid8",
-            Self::NooV8 => "carrot_springbock_noo_v8_px407_grid8",
+            Self::Px420 => "carrot_parallax_v420_bsd",
+            Self::NooV8 => "carrot_springbock_noo_v8_px420_bsd",
         }
     }
 
     pub fn packed_count(self) -> usize {
         match self {
-            Self::Px407 => SPEED,
+            Self::Px420 => SPEED,
             Self::NooV8 => PIXELS + 32768,
         }
     }
@@ -165,7 +168,8 @@ fn valid_motion(frame: u32, m: &[f32], traffic: &[f32]) -> bool {
     matches!(traffic, [1., 0.] | [0., 1.])
         && matches!(m[0], 0. | 1. | 2.)
         && m[1] >= 0.
-        && matches!(m[3], 0. | 1. | 2. | 3.)
+        && limb(m[3])
+        && m[3] <= 15.
         && m[4..10].iter().copied().all(limb)
         && counter(&m[4..6]) == u64::from(frame)
         && counter(&m[6..10]) != 0
@@ -186,6 +190,31 @@ pub struct Session {
     pending: Option<(u32, u8)>,
 }
 
+/// A validated view of one IPC frame. Encode straight into the reusable
+/// FunctionFS tail, without building and copying a second 34–100 kB packet.
+pub struct Payload<'a> {
+    scalars: &'a [f32],
+    map: &'a [f32],
+}
+
+impl Payload<'_> {
+    pub fn nbytes(&self) -> usize {
+        std::mem::size_of_val(self.scalars) + self.map.len() * 2
+    }
+
+    pub fn append_to(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + self.nbytes(), 0);
+        let (head, pixels) = out[start..].split_at_mut(std::mem::size_of_val(self.scalars));
+        for (dest, x) in head.as_chunks_mut::<4>().0.iter_mut().zip(self.scalars) {
+            *dest = x.to_le_bytes();
+        }
+        for (dest, &x) in pixels.as_chunks_mut::<2>().0.iter_mut().zip(self.map) {
+            *dest = (x as u16).to_le_bytes();
+        }
+    }
+}
+
 impl Session {
     pub fn reset(&mut self) {
         self.last = None;
@@ -203,16 +232,13 @@ impl Session {
 
     /// Packed scalars only, after the warped image. Use uncompressed v2
     /// transport. The IPC map is float32, the optional USB map is LE uint16.
-    pub fn prepare(&mut self, frame: u32, packed: &[f32]) -> Option<Vec<u8>> {
+    pub fn prepare<'a>(&mut self, frame: u32, packed: &'a [f32]) -> Option<Payload<'a>> {
         let last = self.last.take();
-        if self.pending.take().is_some()
-            || packed.len() != self.profile.packed_count()
-            || !packed.iter().all(|x| x.is_finite())
-        {
+        if self.pending.take().is_some() || packed.len() != self.profile.packed_count() {
             return None;
         }
         let (scalars, map) = match self.profile {
-            Profile::Px407 => (packed, &[][..]),
+            Profile::Px420 => (packed, &[][..]),
             Profile::NooV8 => {
                 let (head, map) = packed.split_at(PIXELS);
                 let route = &head[ROUTE..COMMAND];
@@ -232,6 +258,10 @@ impl Session {
                 }
             }
         };
+        // Map pixels were already checked above for exact uint16 or zero.
+        if !scalars.iter().all(|x| x.is_finite()) {
+            return None;
+        }
         let m = &packed[BASE..SPEED];
         let mut mode = 0;
         if !zero(m) {
@@ -257,15 +287,8 @@ impl Session {
                 mode = m[0] as u8;
             }
         }
-        let mut bytes = Vec::with_capacity(scalars.len() * 4 + map.len() * 2);
-        for x in scalars {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        for &x in map {
-            bytes.extend_from_slice(&(x as u16).to_le_bytes());
-        }
         self.pending = Some((frame, mode));
-        Some(bytes)
+        Some(Payload { scalars, map })
     }
 
     /// Consume exactly once, after matching the transport sequence. Recheck
@@ -328,7 +351,7 @@ mod tests {
     }
 
     fn input(frame: u32, mode: u8) -> Vec<f32> {
-        let mut p = vec![0.; Px407.packed_count()];
+        let mut p = vec![0.; Px420.packed_count()];
         p[8] = 1.;
         p[BASE] = mode.into();
         p[BASE + 1] = 6.;
@@ -367,7 +390,7 @@ mod tests {
             (SPEED, PIXELS, NooV8.packed_count(), REPLY),
             (8487, 8539, 41307, 2214)
         );
-        for (a, b) in [(Px407, NooV8), (NooV8, Px407)] {
+        for (a, b) in [(Px420, NooV8), (NooV8, Px420)] {
             let hello = [(a.capability(), SPEC_SHA)];
             for (ver, state, model, spec) in [
                 (3, true, MODEL_SHA, SPEC_SHA),
@@ -381,6 +404,8 @@ mod tests {
                 (b.capability(), SPEC_SHA),
                 ("carrot_parallax_v3104", SPEC_SHA),
                 ("carrot_parallax_v407", SPEC_SHA),
+                ("carrot_parallax_v407_grid8", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px407_grid8", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_3", SPEC_SHA),
                 (a.capability(), "wrong"),
             ] {
@@ -403,7 +428,11 @@ mod tests {
         let mut p = vec![0.; NooV8.packed_count()];
         p[SPEED] = 1.5;
         p[COMMAND + 10] = 1.;
-        let encode = |p: &[f32]| session(NooV8).prepare(0, p);
+        let encode = |p: &[f32]| {
+            let mut bytes = Vec::new();
+            session(NooV8).prepare(0, p)?.append_to(&mut bytes);
+            Some(bytes)
+        };
         assert_eq!(encode(&p).unwrap().len(), 34156);
         p[PIXELS] = 0xabcd as f32;
         assert!(encode(&p).is_none());
@@ -420,6 +449,8 @@ mod tests {
             (PIXELS, -1.),
             (PIXELS, 65536.),
             (PIXELS, 1.5),
+            (PIXELS, f32::NAN),
+            (PIXELS, f32::INFINITY),
             (COMMAND, f32::NAN),
         ] {
             let mut bad = p.clone();
@@ -432,16 +463,65 @@ mod tests {
     }
 
     #[test]
+    fn v420_bsd_signal_word_survives_both_policies_and_map_transitions() {
+        assert_eq!(Px420.id(), "parallax420");
+        assert_eq!(NooV8.id(), "springbock_noo_v8");
+        assert_eq!(Px420.capability(), "carrot_parallax_v420_bsd");
+        assert_eq!(NooV8.capability(), "carrot_springbock_noo_v8_px420_bsd");
+        assert!(Profile::from_id("parallax407").is_none());
+        assert_ne!(Px420.source(), PX407_SOURCE);
+        assert_ne!(NooV8.source(), NOO407_SOURCE);
+        let mut tx = Vec::with_capacity(100_000);
+        let ptr = tx.as_ptr();
+        for policy in Profile::ALL {
+            let mut s = session(policy);
+            for bits in 0..16 {
+                let mut p = input(bits, 2);
+                p[BASE + 3] = bits as f32;
+                p.resize(policy.packed_count(), 0.);
+                let with_map = policy == NooV8 && bits % 2 == 0;
+                if with_map {
+                    p[ROUTE + 3] = 1.;
+                    for (i, pair) in p[PIXELS..].iter_mut().enumerate() {
+                        *pair = ((i * 17) & 65535) as f32;
+                    }
+                }
+                let payload = s.prepare(bits, &p).unwrap();
+                tx.clear();
+                tx.extend_from_slice(b"frame");
+                payload.append_to(&mut tx);
+                assert_eq!(ptr, tx.as_ptr());
+                assert_eq!(&tx[..5], b"frame");
+                let end = if policy == NooV8 { PIXELS } else { SPEED };
+                let mut reference: Vec<u8> =
+                    p[..end].iter().flat_map(|x| x.to_le_bytes()).collect();
+                if with_map {
+                    reference.extend(p[PIXELS..].iter().flat_map(|&x| (x as u16).to_le_bytes()));
+                }
+                assert_eq!(payload.nbytes(), reference.len());
+                assert_eq!(&tx[5..], &reference);
+                assert!(s
+                    .finish(bits, 2, 1, &response())
+                    .unwrap()
+                    .forecast
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
     fn motion_flags_and_sensor_masks_are_strict() {
         let frame = 0x1234_abcd;
         let p = input(frame, 2);
-        assert_eq!(session(Px407).prepare(frame, &p).unwrap().len(), 33948);
-        assert!(session(Px407).prepare(frame + 1, &p).is_none());
+        assert_eq!(session(Px420).prepare(frame, &p).unwrap().nbytes(), 33948);
+        assert!(session(Px420).prepare(frame + 1, &p).is_none());
         for (i, x) in [
             (0, 3.),
             (1, -1.),
             (2, f32::INFINITY),
-            (3, 4.),
+            (3, -1.),
+            (3, 3.5),
+            (3, 16.),
             (4, 0.5),
             (10, 2.),
             (11, 1.),
@@ -450,19 +530,19 @@ mod tests {
         ] {
             let mut bad = p.clone();
             bad[BASE + i] = x;
-            assert!(session(Px407).prepare(frame, &bad).is_none());
+            assert!(session(Px420).prepare(frame, &bad).is_none());
         }
         let mut p = p;
         for i in [10, 11, 6411, 8459] {
             p[BASE + i] = 1.;
         }
-        assert!(session(Px407).prepare(frame, &p).is_some());
+        assert!(session(Px420).prepare(frame, &p).is_some());
         p[BASE + 11] = 1.5;
-        assert!(session(Px407).prepare(frame, &p).is_none());
+        assert!(session(Px420).prepare(frame, &p).is_none());
     }
 
     fn warm() -> Session {
-        let mut s = session(Px407);
+        let mut s = session(Px420);
         let r = response();
         for frame in 0..30 {
             s.prepare(frame, &input(frame, 2)).unwrap();

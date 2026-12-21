@@ -1,6 +1,6 @@
 //! Port of db28363 car/parallax_auto.py. The card adapter owns session checks.
 //! No cruise, actuator, DM or bus writes.
-//! Run with rustc --edition=2021 --test px407.rs.
+//! Run with rustc --edition=2021 --test selector.rs.
 
 const MS: u64 = 1_000_000;
 const GAP: u64 = 150 * MS;
@@ -281,18 +281,18 @@ impl Selector {
         self.approach = Approach::default();
     }
 
-    /// None leaves the legacy selector in charge. Only an independently verified
-    /// V4.0.7 session may enter here. short_lfa is a single short-release event.
+    /// Only a verified Grid8 session may enter here. short_lfa is a single
+    /// short-release event.
     pub fn update(
         &mut self,
         mode: u8,
-        verified_407: bool,
+        verified_session: bool,
         lfa_mode: i32,
         short_lfa: bool,
         now: u64,
         sample: Option<&Observation<'_>>,
     ) -> Option<State> {
-        if mode != 3 || !verified_407 {
+        if mode != 3 || !verified_session {
             *self = Self::default();
             return None;
         }
@@ -351,5 +351,5 @@ impl Selector {
 }
 
 #[cfg(test)]
-#[path = "px407_tests.rs"]
+#[path = "selector_tests.rs"]
 mod tests;

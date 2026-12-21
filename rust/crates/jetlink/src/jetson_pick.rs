@@ -63,16 +63,16 @@ const SPRINGBOK_PREFERENCE: &str = "springbok-1-0:";
 
 pub const PARALLAX_ID: &str = "parallax-personal-v3104";
 pub const PARALLAX_NAME: &str = "Parallax Personal 3.10.4";
-pub const PARALLAX_SHA: &str = crate::px407_wire::MODEL_SHA;
-pub const PARALLAX407_ID: &str = crate::px407_wire::Profile::Px407.id();
-pub const PARALLAX407_NAME: &str = "Parallax 4.0.7";
-pub const NOO_V8_ID: &str = crate::px407_wire::Profile::NooV8.id();
+pub const PARALLAX_SHA: &str = crate::px420_wire::MODEL_SHA;
+pub const PARALLAX420_ID: &str = crate::px420_wire::Profile::Px420.id();
+pub const PARALLAX420_NAME: &str = "Parallax 4.2.0";
+pub const NOO_V8_ID: &str = crate::px420_wire::Profile::NooV8.id();
 pub const NOO_V8_NAME: &str = "Springbock NOO v8";
 
-impl crate::px407_wire::Profile {
+impl crate::px420_wire::Profile {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Px407 => PARALLAX407_NAME,
+            Self::Px420 => PARALLAX420_NAME,
             Self::NooV8 => NOO_V8_NAME,
         }
     }
@@ -84,7 +84,7 @@ pub(crate) fn grid8_pick(
     cache: &Path,
     hello: &Value,
     parked: bool,
-    profile: crate::px407_wire::Profile,
+    profile: crate::px420_wire::Profile,
 ) -> Result<AppPick, Error> {
     if !orin_peer(hello)
         || hello["protocol"] != 2
@@ -238,7 +238,7 @@ pub fn grid8_blocked_reason(link: &Value, parked: bool, id: &str) -> Option<&'st
     if link["orin_nx4_local"] != true {
         return Some("nx4_link_required");
     }
-    let available = crate::px407_wire::Profile::from_id(id).is_some()
+    let available = crate::px420_wire::Profile::from_id(id).is_some()
         && link["orin_grid8_ready"]
             .as_array()
             .is_some_and(|ids| ids.iter().any(|v| v == id));

@@ -83,7 +83,8 @@ def packet(kind=Msg.HELLO_REQ, seq=1, policy=PX, nonce='0123abcd', **values):
 
 
 def choose(target=PX, parked=True, seq=2, **kw):
-  return packet(seq=seq, policy=None, **kw, **{link.SELECT: target, link.PARKED: parked})
+  kw.setdefault('policy', target if target in link.WIRE else None)
+  return packet(seq=seq, **kw, **{link.SELECT: target, link.PARKED: parked})
 
 
 class Negotiation(unittest.TestCase):
@@ -117,6 +118,23 @@ class Negotiation(unittest.TestCase):
     s.handle(packet())
     s.t.transport.peer = 'tcp'
     self.assertEqual(s.handle(choose()), 'nx4_invalid_switch')
+
+  def test_407_cannot_activate_noo_or_negotiate_in_place(self):
+    old = {'name': 'jetlinkd-rs', 'nonce': '0123abcd', 'carrot_springbock_noo_v8_px407_grid8': link.SPEC}
+    s = session()
+    self.assertEqual(link.READY, 'tuna_nx4_grid8_v420_bsd')
+    self.assertNotIn('tuna_nx4_grid8_v1', s.handle(packet(client=old)))
+    self.assertEqual(s.handle(choose(NOO)), 'nx4_invalid_switch')
+    for bad in (choose(NOO, client=old), choose(NOO, policy=None), choose(NOO, policy=PX),
+                choose(NOO, client={**old, link.WIRE[NOO]: link.SPEC}), choose(PX)):
+      s.handle(packet(policy=NOO))
+      self.assertEqual(s.handle(bad), 'nx4_invalid_switch')
+    s = session(NOO)
+    self.assertNotIn(link.WIRE[NOO], s.handle(packet(client=old)))
+    self.assertEqual(s.handle(packet(Msg.ENGINE_REQ, 2, sha256=link.MODEL, nbytes=link.SIZE)), 'nx4_px_contract')
+    s.handle(packet(client=old))
+    with self.assertRaises(link.Switch):
+      s.handle(choose('base'))
 
   def test_first_replay_wrong_client_missing_park_and_old_selector_denied(self):
     s = session()
@@ -538,25 +556,27 @@ class Installation(unittest.TestCase):
     base = root / 'releases' / 'memfix'
     (base / 'tools/jetlink').mkdir(parents=True)
     (root / 'current').symlink_to(base)
-    addon = base / 'tools/jetlink/nx4_grid8_v1'
+    addon = base / 'tools/jetlink/nx4_grid8_v420_bsd'
     self.server = server = base / 'tools/jetlink/server.py'
     self.original = b'if __name__ == "__main__":\n' + install.END
     server.write_bytes(self.original)
-    self.store = root / 'nx4-grid8'
+    self.store = root / 'nx4-grid8-px420'
     self.store.mkdir()
     self.legacy = server.parent / 'nx4_px_v1'
+    self.previous = server.parent / 'nx4_grid8_v1'
+    self.previous_store = root / 'nx4-grid8'
     self.old = root / 'legacy/candidate'
     self.old.mkdir(parents=True)
     stack.enter_context(patch.multiple(install, ORIGINAL=hashlib.sha256(self.original).hexdigest(),
                                        SERVER=server, BACKUP=addon / 'server.py.original', LEGACY=self.legacy, OLD=self.old,
-                                       SENSOR_SOURCE=staged_sensor(root),
+                                       PREVIOUS=self.previous, PREVIOUS_STORE=self.previous_store, SENSOR_SOURCE=staged_sensor(root),
                                        TIMING_SOURCE=Path(__file__).resolve().parents[1] / 'frame_timing.py',
                                        MODULE=addon / 'nx4_px_link.py', link=link))
     stack.enter_context(patch.multiple(link, HOST=root, DATA=root, STORE=self.store, BASE=base, TOOLS=server.parent, ADDON=addon))
     stack.enter_context(patch.object(install, 'trusted'))
     trusted = link.trusted
     stack.enter_context(patch.object(link, 'trusted', side_effect=lambda path: path.lstat()
-                                     if path == addon or path.parent == addon else trusted(path)))
+                                     if path in (addon, self.previous) or path.parent in (addon, self.previous) else trusted(path)))
     stack.enter_context(patch.object(link, 'check_gate'))
     self.stopped = stack.enter_context(patch.object(install, 'stopped'))
     self.validate = stack.enter_context(patch.object(link, 'validate'))
@@ -564,7 +584,7 @@ class Installation(unittest.TestCase):
   def old_entry(self):
     self.legacy.mkdir()
     (self.legacy / 'server.py.original').write_bytes(self.original)
-    old = install.patched(self.original).replace(b'/nx4_grid8_v1/', b'/nx4_px_v1/')
+    old = install.patched(self.original).replace(b'/nx4_grid8_v420_bsd/', b'/nx4_px_v1/')
     self.server.write_bytes(old)
     return old
 
@@ -624,6 +644,86 @@ class Installation(unittest.TestCase):
       install.install('install', 1)
     self.assertEqual(self.server.read_bytes(), old)
 
+  def previous_entry(self):
+    self.previous.mkdir()
+    (self.previous / 'server.py.original').write_bytes(self.original)
+    module = self.previous / 'nx4_px_link.py'
+    module.write_bytes(b'# previous selector')
+    for name, source in install.addon_files().items():
+      if name.name != module.name:
+        (self.previous / name.name).write_bytes(source)
+    allow = patch.dict(install.PREVIOUS_SELECTORS, {link.digest(module): install.DISPLAY})
+    allow.start()
+    self.addCleanup(allow.stop)
+    previous = install.previous_hook(install.patched(self.original))
+    self.server.write_bytes(previous)
+    return previous
+
+  def test_407_to_420_failure_restore_rollback_and_v8_recovery(self):
+    old = self.previous_entry()
+    before = {p: p.read_bytes() for p in self.previous.iterdir()}
+    self.validate.side_effect = [None, None, ValueError('post-install failure')]
+    with self.assertRaisesRegex(ValueError, 'post-install failure'):
+      install.install('install', 1)
+    self.assertEqual(self.server.read_bytes(), old)
+    self.validate.side_effect = None
+    install.install('install', 1)
+    current = self.server.read_bytes()
+    self.assertIn(b'/nx4_grid8_v420_bsd/', current)
+    self.assertEqual(before, {p: p.read_bytes() for p in self.previous.iterdir()})
+    self.validate.side_effect = ValueError('4.2.0 unavailable')
+    with patch.object(install, 'verify_previous', side_effect=ValueError('bad 4.0.7 cache')):
+      with self.assertRaisesRegex(ValueError, 'bad 4.0.7 cache'):
+        install.install('rollback-407', 1)
+    self.assertEqual(self.server.read_bytes(), current)
+    with patch.object(install, 'verify_previous'):
+      install.install('rollback-407', 1)
+    self.assertEqual(self.server.read_bytes(), old)
+    install.install('remove', 1)
+    self.assertEqual(self.server.read_bytes(), self.original)
+
+  def test_untrusted_prior_selector_or_missing_helper_never_reactivated(self):
+    self.previous_entry()
+    install.install('install', 1)
+    current = self.server.read_bytes()
+    for name in ('host_sensors.py', 'frame_timing.py', 'nx4_px_link.py', 'server.py.original'):
+      path = self.previous / name
+      original = path.read_bytes()
+      path.write_bytes(b'changed')
+      with self.assertRaises(ValueError):
+        install.install('rollback-407', 1)
+      self.assertEqual(self.server.read_bytes(), current)
+      path.write_bytes(original)
+
+  def test_migrate_407_uses_isolated_plan_and_probes_both_before_publish(self):
+    old = self.previous_entry()
+    self.store.rmdir()
+    plan = self.previous_store / link.ENGINE
+    plan.parent.mkdir(parents=True)
+    plan.write_bytes(b'old engine')
+    plan.with_suffix('.json').write_bytes(b'metadata')
+    (self.previous_store / 'prepared.json').write_text(json.dumps({'sha256': link.digest(plan)}))
+    original = plan.stat()
+    with patch.object(install, 'verify_previous') as verify, patch.object(install, 'unpack'), \
+         patch.object(link.pwd, 'getpwnam', return_value=NS(pw_uid=123, pw_gid=123)), \
+         patch.object(install.os, 'chown'), patch.object(install.shutil, 'disk_usage', return_value=NS(free=3 << 30)), \
+         patch.object(link, 'runtime_marks', return_value={}), patch.object(link, 'trusted', side_effect=lambda p: p.lstat()), \
+         patch.object(install, 'worker') as worker:
+      worker.side_effect = [None, RuntimeError('NOO probe failed')]
+      with self.assertRaisesRegex(RuntimeError, 'NOO probe failed'):
+        install.prepare(self.root, None, 1)
+      self.assertFalse(self.store.exists())
+      self.assertEqual(self.server.read_bytes(), old)
+      worker.reset_mock(side_effect=True)
+      install.prepare(self.root, None, 1)
+      self.assertEqual(verify.call_count, 2)
+      self.assertEqual([c.args[1:4] for c in worker.call_args_list], [('probe', PX, None), ('probe', NOO, None)])
+    self.assertEqual(plan.stat().st_ctime_ns, original.st_ctime_ns)
+    self.assertFalse(plan.samefile(self.store / link.ENGINE))
+    self.assertEqual((self.store / link.ENGINE).read_bytes(), b'old engine')
+    self.assertEqual(plan.read_bytes(), b'old engine')
+    self.assertEqual(self.server.read_bytes(), old)
+
   def test_never_replace_other_edits(self):
     install.install('install', 1)
     self.server.write_bytes(b'other release')
@@ -646,9 +746,9 @@ class Installation(unittest.TestCase):
     cache = self.root / 'cache'
     cache.mkdir()
     (cache / 'last-loaded.json').write_text(json.dumps({'sha256': install.LS2}))
-    success = 'NX4_GRID8_PX407_CCNC_OK\n'
+    success = 'NX4_GRID8_PX420_CCNC_OK\n'
     restored = 'ORIN_USB_FRAME_OK ' + install.LS2 + ' 99\n'
-    with patch.object(install.subprocess, 'check_output', return_value=restored + success) as journal:
+    with patch.object(install.subprocess, 'check_output', return_value='NX4_GRID8_PX407_CCNC_OK\n' + restored + success) as journal:
       with self.assertRaisesRegex(ValueError, 'this boot'):
         install.retire(1)
       self.assertTrue(self.old.exists())

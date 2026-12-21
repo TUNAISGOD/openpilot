@@ -48,9 +48,11 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         .and(route)
         .and_then(|_| meta.get_lane_change_direction().ok());
     let session = Session::read(model);
-    let noo_session = session
-        .filter(|s| s.profile == log_capnp::jetlink_frame_status::Grid8Profile::SpringbockNooV8);
+    let noo_session = session.filter(|s| {
+        s.profile == log_capnp::jetlink_frame_status::Grid8Profile::SpringbockNooV8Px420
+    });
     let mut value = Model {
+        frame_id: model.get_frame_id(),
         desired_curvature: f64::from(action.get_desired_curvature()),
         grid8_profile: session.map_or(0, |s| s.profile as u8),
         noo_map: (noo_session.is_some() && action.get_noo_map_used()).then(|| NooValidity {
@@ -112,6 +114,18 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         acceleration_y: floats(model.get_acceleration()?.get_y()?),
         ..Model::default()
     };
+    // This fit belongs to the admitted PX channel. It is independent of the
+    // optional laneless corrections and uses the driving model's ego lines.
+    let claimed_noo = action.get_noo_active() || action.get_noo_steering_active();
+    if !value.lane_change
+        && value
+            .parallax
+            .is_some_and(|p| p.steering_curvature(false).is_some())
+        && (!action.get_noo_map_used() || value.noo_map.is_some())
+        && (!claimed_noo || value.noo.is_some_and(|n| n.steering.is_some()))
+    {
+        value.parallax_lane = crate::parallax_centering::Lane::read(model);
+    }
     if centering {
         let lines = model.get_lane_lines()?;
         if lines.len() > 1 {
@@ -185,6 +199,7 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
     if model.noo_map.is_some_and(|v| !v.current(state, now)) {
         model.noo_map = Some(NooValidity::default());
         model.noo = None;
+        model.parallax_lane = None;
         // NNFF uses the lateral acceleration from this same prefix. Signal
         // missing lookahead so the ordinary non-preview torque path runs.
         model.orientation_x.clear();
@@ -475,6 +490,17 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
 mod tests {
     use super::*;
 
+    fn ego_lines(mut model: log_capnp::model_data_v2::Builder<'_>) {
+        let mut lanes = model.reborrow().init_lane_lines(4);
+        let x: [f32; 33] = std::array::from_fn(|i| 0.1875 * (i * i) as f32);
+        for (index, y) in [(1, -1.25), (2, 2.25)] {
+            let mut line = lanes.reborrow().get(index);
+            line.set_x(&x[..]).unwrap();
+            line.set_y(&[y; 33][..]).unwrap();
+        }
+        model.set_lane_line_probs(&[0., 0.95, 0.2, 0.][..]).unwrap();
+    }
+
     #[test]
     fn cached_noo_loses_both_corrections_on_expiry_or_route_change_and_keeps_raw_px() {
         use log_capnp::jetlink_frame_status::{Grid8Profile, Source};
@@ -517,6 +543,7 @@ mod tests {
             let frame = |ns, key, expires, active| {
                 packet(ns, |e| {
                     let mut m = e.init_model_v2();
+                    ego_lines(m.reborrow());
                     m.reborrow()
                         .init_meta()
                         .set_lane_change_state(log_capnp::LaneChangeState::Off);
@@ -533,7 +560,7 @@ mod tests {
                     link.set_source(Source::Jetlink);
                     link.set_phase("ACTIVE");
                     link.set_grid8_connection(7);
-                    link.set_grid8_profile(Grid8Profile::SpringbockNooV8);
+                    link.set_grid8_profile(Grid8Profile::SpringbockNooV8Px420);
                     link.set_validated(true);
                     link.set_execution_ms(20.);
                     let mut a = m.init_action();
@@ -555,6 +582,7 @@ mod tests {
                 .update(1.01, &[frame(1_010_000_000, key, 1_040_000_000, true)])
                 .unwrap();
             let live = decode(&state, 1.01).unwrap().model;
+            assert!(live.parallax_lane.is_some());
             let measured = -0.008;
             let corrected = (f64::from(0.003_f32), Some(f64::from(0.004_f32)));
             assert_eq!(
@@ -571,6 +599,7 @@ mod tests {
             };
             let cached = decode_with_model(&state, now, live).unwrap().model;
             assert!(cached.noo.is_none());
+            assert!(cached.parallax_lane.is_none());
             assert!(cached.acceleration_y.is_empty() && cached.orientation_x.is_empty());
             assert_eq!(
                 cached.steering_targets(None, None, measured),
@@ -586,6 +615,7 @@ mod tests {
                 .update(1.05, &[frame(1_050_000_000, 0, 0, false)])
                 .unwrap();
             let revoked = decode(&state, 1.05).unwrap().model;
+            assert!(revoked.parallax_lane.is_none());
             assert_eq!(
                 revoked.steering_targets(None, None, measured),
                 (measured, Some(measured))
@@ -646,12 +676,13 @@ mod tests {
             if let Some(phase) = phase {
                 model.reborrow().init_meta().set_lane_change_state(phase);
             }
+            ego_lines(model.reborrow());
             let mut link = model.reborrow().init_jetlink();
             link.set_generation("test");
             link.set_source(log_capnp::jetlink_frame_status::Source::Jetlink);
             link.set_phase("ACTIVE");
             link.set_grid8_connection(7);
-            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax407);
+            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax420);
             link.set_validated(true);
             link.set_execution_ms(20.);
             let mut action = model.init_action();
@@ -664,6 +695,10 @@ mod tests {
                 .update(1., &[capnp::serialize::write_message_to_words(&msg)])
                 .unwrap();
             let model = decode_model(&state, false).unwrap();
+            // PX centering has no dependency on LanelessCentering, pocket
+            // hold or lane change boost being enabled.
+            assert_eq!(model.parallax_lane.is_some(), phase == Some(Off));
+            assert!(model.lane_x.is_empty());
             let px = model.parallax.unwrap();
             assert_eq!(px.acceleration, -0.5);
             assert!(px.stop);
@@ -696,7 +731,7 @@ mod tests {
             link.set_source(log_capnp::jetlink_frame_status::Source::Jetlink);
             link.set_phase("ACTIVE");
             link.set_grid8_connection(7);
-            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax407);
+            link.set_grid8_profile(log_capnp::jetlink_frame_status::Grid8Profile::Parallax420);
             link.set_validated(true);
             link.set_execution_ms(delay);
             let mut action = model.init_action();

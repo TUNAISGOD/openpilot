@@ -1,4 +1,4 @@
-use crate::{contract, px407_wire as px, Deadline, Error};
+use crate::{contract, px420_wire as px, Deadline, Error};
 use openpilot_modeld::{parse::RawOutputs, prediction::DrivingPrediction};
 use std::collections::BTreeMap;
 
@@ -51,8 +51,8 @@ impl NooInput {
         self.route_id = 0;
         self.rendered_ns = 0;
         self.stock.clear();
-        packed[px::SPEED..].fill(0.);
         if !speed.is_finite() || speed < 0. {
+            packed[px::SPEED..].fill(0.);
             return;
         }
         packed[px::SPEED] = speed;
@@ -67,6 +67,7 @@ impl NooInput {
                 && map.image.iter().any(|v| *v != 0)
                 && command.iter().all(|x| x.is_finite())
         }) else {
+            packed[px::ROUTE..].fill(0.);
             return;
         };
         self.route_id = route_id;
@@ -104,15 +105,9 @@ impl Adapter {
         speed: f32,
         route: (u64, u64),
         command: &[f32; 47],
+        map: Option<openpilot_mapsd::output::Map>,
     ) {
         if let Some(noo) = &mut self.noo {
-            let map = (route.0 != 0)
-                .then(|| {
-                    openpilot_mapsd::output::read(std::path::Path::new(
-                        openpilot_mapsd::output::PATH,
-                    ))
-                })
-                .flatten();
             noo.pack(packed, speed, route, command, map, crate::now_ns());
         }
     }
@@ -201,6 +196,7 @@ impl Adapter {
         if let Some(noo) = &mut self.noo {
             noo.stock.clear();
             noo.route_id = 0;
+            noo.rendered_ns = 0;
         }
         self.requested_mode = 0;
         self.lane_audit = None;
@@ -290,6 +286,13 @@ impl Adapter {
         packed.extend_from_slice(&self.extra);
         if self.parallax {
             self.requested_mode = 0;
+            if let Some(noo) = &mut self.noo {
+                // A camera gap skips set_noo. Never attribute its blank
+                // packet to the previous frame's navigation command.
+                noo.route_id = 0;
+                noo.rendered_ns = 0;
+                noo.stock.clear();
+            }
             // An all-zero motion area explicitly resets the peer history.
             packed.resize(packed_count, 0.);
         }

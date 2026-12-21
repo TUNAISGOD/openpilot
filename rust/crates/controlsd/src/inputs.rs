@@ -59,9 +59,11 @@ pub struct Selfdrive {
 }
 #[derive(Default)]
 pub struct Model {
+    pub frame_id: u32,
     pub desired_curvature: f64,
     pub grid8_profile: u8,
     pub parallax: Option<Parallax>,
+    pub parallax_lane: Option<crate::parallax_centering::Lane>,
     pub noo: Option<Noo>,
     pub noo_map: Option<openpilot_messaging::parallax::NooValidity>,
     pub jetlink_latched: bool,

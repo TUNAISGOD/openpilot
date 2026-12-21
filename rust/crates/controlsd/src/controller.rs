@@ -7,11 +7,12 @@ use crate::{
     jetlink_handoff::{Handoff, SteeringSample},
     lateral::{Lateral, Log},
     longitudinal::Longitudinal,
+    parallax_centering::LaneAssist,
     parameters::Parameters,
     suspend::Suspend,
     Error,
 };
-use openpilot_cereal::log_capnp::jetlink_frame_status::Source;
+use openpilot_cereal::log_capnp::jetlink_frame_status::{Grid8Profile, Source};
 use openpilot_control_policy::{
     drive::{self, Plan},
     math::{interp, maximum, smooth},
@@ -139,6 +140,7 @@ pub struct Controls {
     pub lateral_startup: openpilot_control_policy::lateral_readiness::Gate,
     pub lateral_started: bool,
     handoff: Handoff,
+    parallax_centering: LaneAssist,
     pub lane_lines: bool,
     /// carrot PR580 `lat_err_frames`: angle error above 3 deg in a row.
     pub lat_err_frames: u32,
@@ -212,6 +214,7 @@ impl Controls {
             lateral_startup: Default::default(),
             lateral_started: false,
             handoff: Handoff::default(),
+            parallax_centering: LaneAssist::default(),
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
@@ -340,8 +343,11 @@ impl Controls {
                 && !self.handoff.blocked()
                 && noo_allowed(input, *noo)
         });
+        // Apply the PX assist once, after selecting the current NOO readout.
+        // Neither the cached model nor the longitudinal proposal is modified.
         let (desired_curvature, direct_curvature) =
-            input.model.steering_targets(parallax, noo, self.curvature);
+            self.parallax_centering
+                .steering_targets(input, lateral, parallax, noo, self.curvature);
         let finite_target = desired_curvature.is_finite();
         let waiting_for_plan =
             (requested || (lane.use_lane_lines && meb)) && self.handoff.waiting_for_plan(input);
@@ -551,6 +557,7 @@ impl Controls {
             self.lateral_started = false;
             self.lane_lines = false;
             self.lateral.reset();
+            self.parallax_centering.reset();
             self.reset_model_corrections();
             if let Some(pid) = &mut self.meb {
                 pid.reset();
@@ -639,9 +646,7 @@ fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
 
 fn noo_allowed(input: &Inputs, noo: crate::inputs::Noo) -> bool {
     noo.connection != 0
-        && input.model.grid8_profile
-            == openpilot_cereal::log_capnp::jetlink_frame_status::Grid8Profile::SpringbockNooV8
-                as u8
+        && input.model.grid8_profile == Grid8Profile::SpringbockNooV8Px420 as u8
         && input.car.parallax_connection == noo.connection
         && (-0.2..=0.2).contains(&noo.curvature)
         && !input.car.standstill
@@ -655,7 +660,8 @@ fn policy_allowed(input: &Inputs) -> bool {
     let car = &input.car;
     let m = &input.model;
     car.drive
-        && m.grid8_profile != 0
+        && (m.grid8_profile == Grid8Profile::Parallax420 as u8
+            || m.grid8_profile == Grid8Profile::SpringbockNooV8Px420 as u8)
         && m.grid8_profile == car.parallax_profile
         && car.can_valid
         && !car.can_timeout
@@ -688,7 +694,7 @@ fn policy_allowed(input: &Inputs) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Inputs};
+    use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Grid8Profile, Inputs};
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
 
     #[test]
@@ -711,8 +717,8 @@ mod tests {
             input.car.parallax_requested = true;
             input.car.parallax_section = 1;
             input.car.parallax_connection = 7;
-            input.car.parallax_profile = 1;
-            input.model.grid8_profile = 1;
+            input.car.parallax_profile = Grid8Profile::Parallax420 as u8;
+            input.model.grid8_profile = input.car.parallax_profile;
             input.model.source = Some(Source::Jetlink);
             input.model.standby_frame_matches = true;
             input.model.jetlink_validated = true;
@@ -724,6 +730,12 @@ mod tests {
         };
         let input = ready_parallax_input();
         assert!(parallax_allowed(&input, px));
+        for old in [Grid8Profile::Parallax407, Grid8Profile::SpringbockNooV8] {
+            let mut stale = ready_parallax_input();
+            stale.car.parallax_profile = old as u8;
+            stale.model.grid8_profile = old as u8;
+            assert!(!parallax_allowed(&stale, px));
+        }
         for value in [-3.51, 2.01, f64::NAN, f64::INFINITY] {
             assert!(!parallax_allowed(
                 &input,
@@ -807,8 +819,8 @@ mod tests {
         i.car.can_valid = true;
         i.car.parallax_requested = true;
         i.car.parallax_connection = 7;
-        i.car.parallax_profile = 2;
-        i.model.grid8_profile = 2;
+        i.car.parallax_profile = Grid8Profile::SpringbockNooV8Px420 as u8;
+        i.model.grid8_profile = i.car.parallax_profile;
         i.model.source = Some(Source::Jetlink);
         i.model.standby_frame_matches = true;
         i.model.jetlink_validated = true;
@@ -823,9 +835,9 @@ mod tests {
             timestamp_eof: 1,
         };
         assert!(noo_allowed(&i, noo));
-        i.car.parallax_profile = 1;
+        i.car.parallax_profile = Grid8Profile::Parallax420 as u8;
         assert!(!noo_allowed(&i, noo));
-        i.car.parallax_profile = 2;
+        i.car.parallax_profile = Grid8Profile::SpringbockNooV8Px420 as u8;
         assert!(!noo_allowed(
             &i,
             Noo {
