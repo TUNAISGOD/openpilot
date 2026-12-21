@@ -26,6 +26,7 @@ mod group;
 pub mod http;
 pub mod info;
 mod jetson_pull;
+mod pull_progress;
 pub mod runner;
 pub mod service;
 pub(crate) mod shell;

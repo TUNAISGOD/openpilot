@@ -79,7 +79,14 @@ impl Store {
             ] {
                 set(job, name, value)?;
             }
-            if ok {
+            if !ok {
+                super::pull_progress::interrupt(job)?;
+            } else if !job.has(super::pull_progress::COMMA)
+                || !job.get("result").get("jetson_pending").truth()
+            {
+                if job.has(super::pull_progress::COMMA) {
+                    set(job, "step_current", Value::integer(100))?;
+                }
                 set(job, "progress", Value::integer(100))?;
             }
             Ok(())
@@ -117,7 +124,7 @@ impl Store {
         let now = Value::Float((self.clock)());
         let is_notice = notice.is_some();
         let text = notice.unwrap_or_else(|| Value::text(""));
-        self.insert(Value::object([
+        let mut job = Value::object([
             ("id", Value::text(&id)),
             ("action", action),
             ("payload", payload),
@@ -146,7 +153,11 @@ impl Store {
             ),
             ("created_at", now.clone()),
             ("updated_at", now),
-        ]))?;
+        ]);
+        if !is_notice && super::pull_progress::manual(job.get("action"), job.get("payload")) {
+            super::pull_progress::start(&mut job, super::jetson_pull::paired())?;
+        }
+        self.insert(job)?;
         Ok(id)
     }
 }

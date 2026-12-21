@@ -92,7 +92,11 @@ impl Context {
         detach: bool,
         ff_only: bool,
     ) -> Result<Completed, Failure> {
-        self.progress("prepare verified native source and package", 1, 1)?;
+        self.progress(
+            "prepare verified native source and package",
+            if ff_only { 0 } else { 1 },
+            1,
+        )?;
         let root = &self.config.paths.repository;
         let mut args = vec![
             root.join("rust/bin/openpilot-runtime-install")

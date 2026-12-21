@@ -97,6 +97,9 @@ impl Store {
                 eprintln!("Tools snapshot: {error}");
             }
         }
+        if let Err(error) = super::pull_progress::copy(&job, &mut value) {
+            eprintln!("Tools pull snapshot: {error}");
+        }
         value
     }
     pub(super) fn finished(job: &Value) -> bool {

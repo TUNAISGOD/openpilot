@@ -74,7 +74,9 @@ test("manual pull requests a paired update, no extra installation prompt and no 
   for (const pending of [true, false, undefined]) {
     const actions = [];
     let click;
+    let minimized = true;
     vm.runInNewContext(handler, {
+      reopenRunningPull: () => minimized,
       bindOnce: (_, fn) => { click = fn; },
       runTool: async (name, body) => {
         actions.push([name, body?.jetson_update]);
@@ -85,6 +87,9 @@ test("manual pull requests a paired update, no extra installation prompt and no 
       appConfirm: async msg => { assert.equal(msg, "Reboot now?"); return true; },
       UI_STRINGS: { en: {} }, LANG: "en", showError: (_, error) => { throw error; }
     });
+    await click();
+    assert.deepEqual(actions, []);
+    minimized = false;
     await click();
     assert.deepEqual(actions, pending ? [["git_pull", true]] : [["git_pull", true], ["reboot", undefined]]);
   }

@@ -131,7 +131,13 @@ async fn execute(mut context: Context, body: Value) -> Reply {
     let result = dispatch::run(&mut context, &body).await;
     let reply = match result {
         Ok(reply) => reply,
-        Err(Failure::Cancelled) => return Reply::error(503, "Tools operation cancelled"),
+        Err(Failure::Cancelled) => {
+            let reply = Reply::error(503, "Tools operation cancelled");
+            if !context.streaming() || !super::pull_progress::manual(body.get("action"), &body) {
+                return reply;
+            }
+            reply
+        }
         Err(Failure::Timeout) => {
             let mut reply = Reply::error(if context.streaming() { 200 } else { 504 }, "timeout");
             if context.streaming() {

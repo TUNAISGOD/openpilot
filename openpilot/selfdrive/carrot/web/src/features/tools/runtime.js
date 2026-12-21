@@ -1,3 +1,4 @@
+import { reopenRunningPull, showPull, waitForPullDismissal } from "./pull_progress.js";
 import { localVoice } from './local_voice.js';
 "use strict";
 
@@ -903,7 +904,10 @@ async function runToolNow(action, payload) {
     ? beginAppActivity("tools", labels.running || commandPreview)
     : null;
 
+  const pull = action === "git_pull" && payload?.jetson_update === true;
+  let snapshot = null;
   try {
+    if (pull) showPull({}, LANG, true);
     toolsMetaSet(labels.running);
     toolsProgressSet(null, { active: true, indeterminate: true });
 
@@ -923,10 +927,10 @@ async function runToolNow(action, payload) {
     });
     renderToolsOut();
     pulseToolsLogPanel();
-    let snapshot = null;
 
     while (runToken === activeToolRunToken) {
       snapshot = await getJson(`/api/tools/job?id=${encodeURIComponent(jobId)}`);
+      if (pull) showPull(snapshot, LANG);
       upsertToolNotificationJob(snapshot);
       renderToolsOut();
       pulseToolsLogPanel();
@@ -937,6 +941,7 @@ async function runToolNow(action, payload) {
         continue;
       }
 
+      if (pull) await waitForPullDismissal();
       const result = snapshot.result || snapshot;
       if (!result.ok) {
         const errMsg = friendlyError(result) || result.error || snapshot.error || labels.failed;
@@ -947,7 +952,8 @@ async function runToolNow(action, payload) {
       }
 
       toolsMetaSet(labels.done);
-      toolsProgressSet(100, { active: true, indeterminate: false });
+      if (result.jetson_pending) toolsProgressSet(null, { active: false });
+      else toolsProgressSet(100, { active: true, indeterminate: false });
       refreshToolsNotificationJobs().catch(() => {});
       window.setTimeout(() => {
         if (activeToolRunToken === runToken) toolsProgressSet(null, { active: false });
@@ -956,6 +962,12 @@ async function runToolNow(action, payload) {
     }
 
     throw new Error("tool run cancelled");
+  } catch (error) {
+    if (pull && !snapshot?.done) {
+      showPull({ ...snapshot, disconnected: true }, LANG);
+      await waitForPullDismissal();
+    }
+    throw error;
   } finally {
     if (activityId && typeof endAppActivity === "function") endAppActivity(activityId);
   }
@@ -1164,6 +1176,7 @@ function initToolsPage() {
   });
 
   bindOnce("btnGitPull", async () => {
+    if (reopenRunningPull()) return;
     try {
       const result = await runTool("git_pull", { jetson_update: true });
       await refreshToolsMetaInfo();

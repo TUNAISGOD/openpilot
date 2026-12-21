@@ -108,7 +108,9 @@ fn sanitize(raw: &Value, now: f64) -> Result<Option<Value>, Error> {
             }),
         )?;
     }
+    super::pull_progress::copy(raw, &mut job)?;
     if raw.get("status").text_eq("running") {
+        super::pull_progress::interrupt(&mut job)?;
         if !job.get("error").truth() {
             set(
                 &mut job,

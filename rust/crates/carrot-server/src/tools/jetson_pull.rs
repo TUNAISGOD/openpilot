@@ -1,6 +1,9 @@
 //! Optional paired NX4 companion to a manually staged Git Pull.
 //! No URLs, commands, keys or destinations are accepted from the web request.
-use super::context::Context;
+use super::{
+    context::Context,
+    pull_progress::{observe, scaled, JETSON},
+};
 use openpilot_jetlink::{jetson_pick::LS2_SHA, park};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -21,6 +24,19 @@ const FAIL: &str = "젯슨 업데이트 미확인 · 재부팅 전 젯슨 연결
 const INVALID: &str = "젯슨 보류 · 배포 목록 또는 서명 형식 오류";
 const PACKAGE: &str = "젯슨 보류 · 설치 파일 다운로드 또는 SHA-256 검증 실패";
 type Check<T> = Result<T, &'static str>;
+type Outcome = (&'static str, &'static str);
+const CURRENT: Outcome = ("current", "젯슨은 이미 최신 버전입니다.");
+
+fn failure(message: &'static str, updated: bool) -> Outcome {
+    // Once the receiver has committed, losing Park or USB cannot defer that install.
+    if updated {
+        return ("unknown", FAIL);
+    }
+    match message {
+        PARK | BASE => ("deferred", message),
+        _ => ("failed", message),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,10 +153,20 @@ async fn verified(path: &Path, a: &Asset) -> Check<tokio::fs::File> {
     Ok(f)
 }
 
-async fn asset(a: &Asset, serial: i32) -> Check<tokio::fs::File> {
+async fn asset(
+    ctx: &Context,
+    a: &Asset,
+    serial: i32,
+    prepared: u64,
+    total: u64,
+) -> Check<tokio::fs::File> {
     let dir = Path::new(ROOT).join("cache");
     let path = dir.join(&a.sha256);
+    let start = 5 + scaled(prepared, total, 50);
+    let end = 5 + scaled(prepared + a.size, total, 50);
+    ctx.pull_progress(JETSON, "verifying", start, None);
     if let Ok(f) = verified(&path, a).await {
+        ctx.pull_progress(JETSON, "verifying", end, None);
         return Ok(f);
     }
     // Keep space for the staged comma package and its rollback. Downloads
@@ -154,8 +180,8 @@ async fn asset(a: &Asset, serial: i32) -> Check<tokio::fs::File> {
         "https://github.com/TUNAISGOD/openpilot/releases/download/nx4-jetson-{serial}/{}",
         a.name
     );
-    let status = Command::new("/usr/bin/curl")
-        .kill_on_drop(true)
+    let mut curl = Command::new("/usr/bin/curl");
+    curl.kill_on_drop(true)
         .args([
             "-q",
             "-fsSL",
@@ -170,15 +196,21 @@ async fn asset(a: &Asset, serial: i32) -> Check<tokio::fs::File> {
             "-o",
         ])
         .arg(&tmp)
-        .arg(url)
-        .status()
-        .await
-        .map_err(|_| PACKAGE)?;
+        .arg(url);
+    ctx.pull_progress(JETSON, "downloading", start, Some((0, a.size)));
+    let status = observe(&tmp, curl.status(), |bytes| {
+        let percent = start + scaled(bytes, a.size, (end - start) * 9 / 10);
+        ctx.pull_progress(JETSON, "downloading", percent, Some((bytes, a.size)));
+    })
+    .await
+    .map_err(|_| PACKAGE)?;
     if !status.success() {
         return Err(PACKAGE);
     }
+    ctx.pull_progress(JETSON, "verifying", start + (end - start) * 9 / 10, None);
     let file = verified(&tmp, a).await?;
     tokio::fs::remove_file(tmp).await.map_err(|_| PACKAGE)?;
+    ctx.pull_progress(JETSON, "verifying", end, None);
     Ok(file)
 }
 
@@ -194,8 +226,15 @@ async fn line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Check<String>
     Err(FAIL)
 }
 
-async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'static str> {
+async fn install(
+    ctx: &Context,
+    raw: &str,
+    sig: &str,
+    r: Release,
+    updated: &mut bool,
+) -> Check<Outcome> {
     let ip = peer()?;
+    let total = r.files.iter().map(|a| a.size).sum::<u64>();
     let mut files = Vec::new();
     // Probe before downloading. A missing local cache on an up-to-date pair is normal.
     for attempt in 0..2 {
@@ -244,7 +283,7 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
             .await
             .map_err(|_| FAIL)??;
         if first == "ALREADY" && child.wait().await.map_err(|_| FAIL)?.success() {
-            return Ok("젯슨은 이미 최신 버전입니다.");
+            return Ok(CURRENT);
         }
         if first != "READY" {
             return Err(reason(&first));
@@ -255,24 +294,41 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
                 .await
                 .map_err(|_| FAIL)?
                 .map_err(|_| FAIL)?;
+            let mut prepared = 0;
             for a in &r.files {
                 ctx.append(&format!("Jetson · {} 검증 중\n", a.name))
                     .map_err(|_| FAIL)?;
-                files.push(asset(a, r.serial).await?);
+                files.push(asset(ctx, a, r.serial, prepared, total).await?);
+                prepared += a.size;
             }
             continue;
         }
         ctx.append("Jetson · USB 전송 및 설치 중, P단과 전원을 유지하세요.\n")
             .map_err(|_| FAIL)?;
+        let mut sent = 0;
+        ctx.pull_progress(JETSON, "transferring", 55, Some((0, total)));
         for (f, a) in files.iter_mut().zip(&r.files) {
-            if tokio::io::copy(&mut f.take(a.size), &mut tx)
-                .await
-                .map_err(|_| FAIL)?
-                != a.size
-            {
-                return Err(FAIL);
+            let mut remaining = a.size;
+            while remaining > 0 {
+                let chunk = remaining.min(2 * 1024 * 1024);
+                if tokio::io::copy(&mut (&mut *f).take(chunk), &mut tx)
+                    .await
+                    .map_err(|_| FAIL)?
+                    != chunk
+                {
+                    return Err(FAIL);
+                }
+                remaining -= chunk;
+                sent += chunk;
+                ctx.pull_progress(
+                    JETSON,
+                    "transferring",
+                    55 + scaled(sent, total, 30),
+                    Some((sent, total)),
+                );
             }
         }
+        ctx.pull_progress(JETSON, "verifying", 85, None);
         let mut held: Option<tokio::net::UnixStream> = None;
         loop {
             match timeout(Duration::from_secs(90), line(&mut rx))
@@ -281,6 +337,7 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
                 .as_str()
             {
                 "PARKED?" => {
+                    let first_check = held.is_none();
                     if let Some(lease) = &held {
                         if !matches!(lease.try_read(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
                         {
@@ -315,16 +372,21 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
                         return Err(PARK);
                     }
                     tx.write_all(b"PARKED\n").await.map_err(|_| FAIL)?;
+                    if first_check {
+                        ctx.pull_progress(JETSON, "installing", 88, None);
+                    }
                 }
                 "ALREADY" if held.is_none() => {
                     drop(tx);
                     if child.wait().await.map_err(|_| FAIL)?.success() {
-                        return Ok("젯슨은 이미 최신 버전입니다.");
+                        return Ok(CURRENT);
                     }
                     return Err(FAIL);
                 }
                 "UPDATED" if held.is_some() => {
+                    *updated = true;
                     drop(tx);
+                    ctx.pull_progress(JETSON, "reconnecting", 95, None);
                     if !child.wait().await.map_err(|_| FAIL)?.success() {
                         return Err(FAIL);
                     }
@@ -333,7 +395,10 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     for _ in 0..45 {
                         if peer().is_ok() {
-                            return Ok("젯슨 업데이트 완료 · LS2 및 CCNC 연결을 확인했습니다.");
+                            return Ok((
+                                "done",
+                                "젯슨 업데이트 완료 · LS2 및 CCNC 연결을 확인했습니다.",
+                            ));
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -346,7 +411,13 @@ async fn install(ctx: &Context, raw: &str, sig: &str, r: Release) -> Check<&'sta
     Err(FAIL)
 }
 
-pub(super) async fn run(ctx: &Context, target: &str) -> Check<&'static str> {
+pub(super) async fn run(ctx: &Context, target: &str) -> Result<Outcome, Outcome> {
+    let mut updated = false;
+    let result = run_checked(ctx, target, &mut updated).await;
+    result.map_err(|message| failure(message, updated))
+}
+
+async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<Outcome> {
     if !park::maintenance_parked() {
         return Err(PARK);
     }
@@ -387,7 +458,10 @@ pub(super) async fn run(ctx: &Context, target: &str) -> Check<&'static str> {
             return Err(INVALID);
         }
     }
-    let work = timeout(Duration::from_secs(1200), install(ctx, &raw, &sig, release));
+    let work = timeout(
+        Duration::from_secs(1200),
+        install(ctx, &raw, &sig, release, updated),
+    );
     tokio::pin!(work);
     loop {
         if *ctx.runner.stopped.borrow() || !park::maintenance_parked() {
@@ -404,6 +478,29 @@ pub(super) async fn run(ctx: &Context, target: &str) -> Check<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn distinguishes_prerequisites_from_transfer_or_install_errors() {
+        for issue in [PARK, BASE, reason("ERROR park"), reason("ERROR usb")] {
+            assert_eq!(failure(issue, false), ("deferred", issue));
+        }
+        for issue in [
+            PACKAGE,
+            INVALID,
+            FAIL,
+            reason("ERROR signature"),
+            reason("ERROR recovery"),
+        ] {
+            assert_eq!(failure(issue, false), ("failed", issue));
+        }
+    }
+
+    #[test]
+    fn losing_park_after_updated_is_unconfirmed_instead_of_deferred() {
+        for issue in [PARK, BASE, FAIL] {
+            assert_eq!(failure(issue, true), ("unknown", FAIL));
+        }
+    }
+
     #[test]
     fn paired_release_rejects_substitutions_and_unsafe_paths() {
         let v1 = V1.trim();
