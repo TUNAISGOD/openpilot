@@ -375,6 +375,7 @@ impl StockDisplay {
                 && path.distance_mismatch_since.is_none()
         });
         let epoch = self.epoch;
+        let last_sample = self.last_sample;
         *self = Self {
             epoch,
             selection_expired: true,
@@ -429,9 +430,27 @@ impl StockDisplay {
             connectable: false,
             stop_at_junction: true,
         };
-        let Some(path) = match_path(motion.pose, request)
-            .ok()
-            .and_then(|matched| matched.path)
+        old.turn_candidate = None;
+        old.turn_city = false;
+        old.ramp = None;
+        let matched = match match_path(motion.pose, request) {
+            Err(Error::Remote(_) | Error::Io(_))
+            | Ok(GuidanceMatch {
+                failure: Some(MatchFailure::TileCoverage),
+                path: None,
+                ..
+            }) => {
+                // A temporary tile miss cannot draw a line or extend the
+                // sample deadline. Keep only the clipped road for a retry.
+                self.path = Some(old);
+                self.last_sample = last_sample;
+                return Vec::new();
+            }
+            Ok(matched) => matched,
+            Err(_) => return Vec::new(),
+        };
+        let Some(path) = matched
+            .path
             .filter(|geometry| geometry.turn.is_none())
             .and_then(|geometry| Path::new(geometry, motion, None))
             .filter(|path| old.same_road(path, motion.pose))
@@ -439,8 +458,6 @@ impl StockDisplay {
             return Vec::new();
         };
         // Retain only the pre-expiry approach as the bound for another tick.
-        old.turn_candidate = None;
-        old.turn_city = false;
         self.path = Some(old);
         self.last_sample = Some(now);
         path.geometry.points
@@ -911,6 +928,31 @@ mod tests {
             )
             .unwrap();
         assert!(display.connected());
+
+        // A tile miss may be retried only while the last successful
+        // projection is still fresh. It must never redraw the old turn.
+        assert!(display
+            .expired_approach(1, 46.1, motion(0., 5., 0.), |_, _| {
+                Ok(GuidanceMatch::failed(MatchFailure::TileCoverage))
+            })
+            .is_empty());
+        assert!(!display.connected());
+        assert!(display.ramp_notice().is_none());
+        assert!(!display.show_turn(candidate.unwrap()));
+        let clipped = display.path.as_ref().unwrap();
+        assert!(clipped.turn_at.is_none() && clipped.turn_candidate.is_none());
+        let mut missing = display.clone();
+        assert!(missing
+            .expired_approach(1, 47., motion(0., 7., 0.), |_, _| {
+                Err(Error::Remote("tile unavailable".into()))
+            })
+            .is_empty());
+        assert!(missing
+            .expired_approach(1, 47.51, motion(0., 10., 0.), |_, _| {
+                panic!("misses must not renew the sample deadline")
+            })
+            .is_empty());
+        assert!(missing.path.is_none());
 
         for (time, north, expected_horizon) in [(46.25, 10., 120.), (46.5, 55., 95.)] {
             let line = display.expired_approach(1, time, motion(0., north, 0.), |_, query| {

@@ -915,3 +915,37 @@ test('retired Jetson policy can only restore the base server', async t => {
   await rows(editor).find(e => e.textContent.startsWith('Restore previous Jetson choice')).events.click();
   assert.deepEqual(calls, [{ action: 'restore_orin', model: retired }]);
 });
+
+test('NOO diagnostics track the running peer, expire and never replace the picker', t => {
+  const old = globalThis.document;
+  t.after(() => { globalThis.document = old; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { editor } = setupDocument();
+  const host = { label: 'jetSON', state: 'ready', transport: 'usb', fresh: true,
+    sha256: 'a'.repeat(64), grid8_profile: 'springbock_noo_v8' };
+  const show = (delivery, reason, extra) => renderLibrary({ ...data, orin_model: 'default',
+    noo_diagnostic: { delivery, reason, demand: true, live: false, sha256: host.sha256,
+      grid8_profile: host.grid8_profile, ...extra } }, false, host);
+  show('blank', 'stock_distance_conflict');
+  const line = editor.querySelector('.model-picker__noo');
+  const picker = cardSelect(editor, 'jetson');
+  assert.match(line.textContent, /Waiting for map.*Conflicting distances.*Blank map/);
+  show('route_wait', 'bogus');
+  assert.match(line.textContent, /Waiting for matching route/);
+  show('route_wait', 'stock_matched', { source: 'stock', live: true });
+  assert.match(line.textContent, /Stock route selected.*Map ready.*External navigation route required/);
+  show('route_wait', 'stock_render_timeout', { source: 'external' });
+  assert.match(line.textContent, /External route received.*Map rendering timed out.*Waiting for matching route/);
+  show('sent', 'stock_matched', { grid8_profile: 'parallax407' });
+  assert.equal(line.hidden, true);
+  show('sent', 'stock_matched', { sha256: 'b'.repeat(64) });
+  assert.equal(line.hidden, true);
+  assert.equal(cardSelect(editor, 'jetson'), picker);
+  show('unsupported', 'stock_matched');
+  assert.equal(line.textContent, 'NOO · No map input');
+  show('sent');
+  assert.match(line.textContent, /reply received/);
+  t.mock.timers.tick(6100);
+  assert.equal(line.textContent, '');
+  assert.equal(line.hidden, true);
+});

@@ -20,6 +20,53 @@ const EN = {
   parallax_host_required: "Connect a ready Jetson Orin USB host with signed boot updates and check its engine inventory.",
   parallax_restore: "Restore previous Jetson choice",
   title: "Driving model selection", guide: "When changes take effect", pick: "Change", jetson: "Jetson model", egpu: "eGPU model", internal: "Internal model",
+  nav_sent: "Map sent · reply received",
+  nav_cached: "Map cached on peer",
+  nav_blank: "Blank map",
+  nav_route_wait: "Waiting for matching route and map (external navigation)",
+  nav_external_required: "External navigation route required",
+  nav_external_instruction: "Waiting for navigation instructions",
+  nav_external_source: "External route received",
+  nav_stock_source: "Stock route selected",
+  nav_unsupported: "No map input",
+  nav_live: "Map ready",
+  nav_pending: "Waiting for map",
+  nav_idle: "No map request",
+  nav_stock_wait_turn: "Waiting for turn",
+  nav_stock_wait_selection: "Waiting for branch",
+  nav_stock_recalculating: "Rerouting",
+  nav_stock_selection_expired: "Selection expired",
+  nav_stock_reacquiring: "Reacquiring route",
+  nav_stock_distance_conflict: "Conflicting distances",
+  nav_stock_outside_window: "Beyond 225 m",
+  nav_stock_pedal: "Pedal input",
+  nav_stock_opposite: "Opposite indicator",
+  nav_stock_position: "Waiting for position",
+  nav_stock_low_speed: "Low speed",
+  nav_stock_heading: "Waiting for heading",
+  nav_stock_exit_pending: "Exit pending",
+  nav_stock_match_pending: "Matching junction",
+  nav_stock_matched: "Junction matched",
+  nav_stock_disabled: "vNAVI off",
+  nav_stock_external: "External navigation takes priority",
+  nav_stock_vehicle_wait: "Waiting for vehicle",
+  nav_stock_tile_coverage: "No tile coverage",
+  nav_stock_tile_error: "Tile error",
+  nav_stock_tile_retry: "Retrying tiles",
+  nav_stock_road_position: "Road position mismatch",
+  nav_stock_road_continuation: "Road not connected",
+  nav_stock_competing_junction: "Multiple junctions",
+  nav_stock_branch_mismatch: "Branch mismatch",
+  nav_stock_distance_mismatch: "Distance mismatch",
+  nav_stock_timeout: "Match timed out",
+  nav_stock_render_timeout: "Map rendering timed out",
+  nav_stock_publish_error: "Map write failed",
+  nav_stock_path_invalid: "Invalid path",
+  nav_stock_path_lost: "Path lost",
+  nav_approach_ready: "Approach ready",
+  nav_approach_pending: "Waiting for approach",
+  nav_approach_distance: "Approach distance",
+  nav_route: "Waiting for route",
   temp_c: "Temp", gpu_percent: "GPU load", power_w: "Input power", fan_rpm: "Fan speed",
   internal_help: "The comma's own driving model, used when no eGPU or Jetlink host runs the model. Applies from the next ignition.",
   internal_saved: "Saved. The internal model changes at the next ignition.",
@@ -225,7 +272,26 @@ function metricGrid() {
 // metrics and the temperature in the connection details expire together.
 export const SENSOR_EXPIRY_MS = 6000;
 let metricsExpiry;
-function updateMetrics(grid, host) {
+function nooLine(sample, host) {
+  if (!sample || !["sent", "cached", "blank", "route_wait", "unsupported"].includes(sample.delivery)) return "";
+  if (host.severity === "error" || sample.sha256 !== host.sha256
+    || (sample.grid8_profile ?? null) !== (host.grid8_profile ?? null)) return "";
+  const parts = ["NOO"];
+  if (sample.delivery !== "unsupported") {
+    if (typeof sample.demand !== "boolean" || typeof sample.live !== "boolean") return "";
+    if (sample.source === "stock" || sample.source === "external") parts.push(t("nav_" + sample.source + "_source"));
+    parts.push(t(sample.demand ? (sample.live ? "nav_live" : "nav_pending") : "nav_idle"));
+    if (typeof sample.reason === "string" && /^(stock_|approach_|route$|external_instruction$)/.test(sample.reason)
+      && !(sample.reason === "stock_external" && sample.source === "external") && Object.hasOwn(EN, "nav_" + sample.reason)) {
+      parts.push(t("nav_" + sample.reason));
+    }
+  }
+  const needsExternal = sample.delivery === "route_wait" && ["stock", "none"].includes(sample.source);
+  parts.push(t(needsExternal ? "nav_external_required" : "nav_" + sample.delivery));
+  return parts.join(" · ");
+}
+
+function updateMetrics(grid, host, diagnostic) {
   if (!grid) return;
   clearTimeout(metricsExpiry);
   const valid = isJetson(host) && host.fresh === true && !usbBlocked(host)
@@ -236,6 +302,11 @@ function updateMetrics(grid, host) {
       ? `${value.toFixed(digits)} ${unit}` : "—";
     const output = grid.children[i].querySelector("dd");
     if (output.textContent !== display) output.textContent = display;
+  }
+  const line = grid.nooLine;
+  if (line) {
+    line.textContent = valid && host.state === "ready" ? nooLine(diagnostic, host) : "";
+    line.hidden = !line.textContent;
   }
   if (valid) metricsExpiry = setTimeout(() => updateMetrics(grid, null), SENSOR_EXPIRY_MS);
 }
@@ -253,7 +324,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   // Only a status poll carries a current sample. A save can reuse an old host snapshot.
   // Keep the submitted choice stable until its response arrives.
   if (!force && (editor.dataset.busy || editor.querySelector("select")?.disabled)) {
-    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host);
+    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host, library.noo_diagnostic);
     return;
   }
   const effective = library.models.find(m => m.id === library.effective);
@@ -313,7 +384,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   if (!force && editor.dataset.signature === signature) {
     const line = editor.querySelector(".model-picker__host");
     if (line) updateStatus(line);
-    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host);
+    if (sampled) updateMetrics(editor.querySelector(".model-picker__metrics"), host, library.noo_diagnostic);
     return;
   }
   editor.dataset.signature = signature;
@@ -525,8 +596,11 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   if (library.reboot_required) egpu.append(text("p", t("pending_apply")));
   if (jetson) {
     const grid = metricGrid();
-    jetson.append(grid);
-    if (sampled) updateMetrics(grid, host);
+    grid.nooLine = text("p", "");
+    grid.nooLine.className = "model-picker__noo";
+    grid.nooLine.hidden = true;
+    jetson.append(grid.nooLine, grid);
+    if (sampled) updateMetrics(grid, host, library.noo_diagnostic);
     editor.append(jetson);
   }
   editor.append(egpu, internalCard, guide);

@@ -407,6 +407,16 @@ impl MapRenderer {
         position: Position,
         exit: crate::stock_route::Exit,
     ) -> Result<Option<crate::stock_route::DisplayPath>, Error> {
+        Ok(self.diagnose_stock_route(source, position, exit)?.ok())
+    }
+
+    /// Preserve the distinction between tile I/O errors and rejected geometry.
+    pub fn diagnose_stock_route(
+        &mut self,
+        source: &mut dyn TileSource,
+        position: Position,
+        exit: crate::stock_route::Exit,
+    ) -> Result<Result<crate::stock_route::DisplayPath, MatchFailure>, Error> {
         Ok(self
             .stock_edges(
                 source,
@@ -414,6 +424,7 @@ impl MapRenderer {
                 Self::view_tiles(position.longitude, position.latitude),
                 false,
             )?
+            .ok_or(MatchFailure::TileCoverage)
             .and_then(|roads| crate::stock_route::synthesize(position, exit, roads.into_iter())))
     }
 
@@ -861,6 +872,18 @@ mod tests {
         };
         let area = MapRenderer::view_tiles(pose.longitude, pose.latitude);
         assert!(renderer.render(&mut Empty, pose, None).unwrap().complete);
+        let exit = crate::stock_route::Exit::selected(true, 1, 1, 2, 52.).unwrap();
+        assert_eq!(
+            renderer
+                .diagnose_stock_route(&mut Empty, pose, exit)
+                .unwrap()
+                .err(),
+            Some(MatchFailure::TileCoverage)
+        );
+        assert!(renderer
+            .match_stock_route(&mut Empty, pose, exit)
+            .unwrap()
+            .is_none());
         assert!(renderer
             .stock_edges(&mut Empty, pose, area.clone(), false)
             .unwrap()

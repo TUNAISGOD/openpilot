@@ -290,6 +290,8 @@ fn advance_switch() {
     state.error = result.err();
     state.pending = None;
 }
+mod noo_diagnostic;
+
 fn add_model_choices(value: &mut serde_json::Value, repository: &Path, cache: &Path) {
     let params = Params::for_runtime().ok();
     value["internal_model"] = internal_status(repository, params.as_ref());
@@ -315,6 +317,7 @@ fn add_model_choices(value: &mut serde_json::Value, repository: &Path, cache: &P
         "parked": parked,
     });
     value["orin_models"] = orin_models(&link, parked);
+    value["noo_diagnostic"] = noo_diagnostic::snapshot(&link);
 }
 
 fn orin_models(link: &serde_json::Value, parked: bool) -> serde_json::Value {

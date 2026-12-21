@@ -542,7 +542,14 @@ impl Graph {
         long_tail: bool,
         first_junction: Option<usize>,
     ) -> Option<DisplayPath> {
-        self.trace_turn_with(start, exit, long_tail, first_junction, None)
+        self.trace_turn_with(
+            start,
+            exit,
+            long_tail,
+            first_junction,
+            None,
+            &mut MatchFailure::BranchMismatch,
+        )
     }
 
     fn trace_turn_with(
@@ -552,6 +559,7 @@ impl Graph {
         long_tail: bool,
         first_junction: Option<usize>,
         mut guidance: Option<&mut TurnMatch>,
+        failure: &mut MatchFailure,
     ) -> Option<DisplayPath> {
         let guided = guidance.is_some();
         let mut points = vec![self.nodes[previous].0, snapped, self.nodes[current].0];
@@ -623,6 +631,14 @@ impl Graph {
             let mut side = choices
                 .iter()
                 .filter(|(angle, _)| turn_range.contains(&(direction * angle)));
+            // Keep model diagnostics separate from the display-only guidance rules.
+            if branch.is_none() && choices.len() >= 2 && traveled >= 1. {
+                if at_exit {
+                    *failure = MatchFailure::BranchMismatch;
+                } else if side.clone().next().is_some() {
+                    *failure = MatchFailure::DistanceMismatch;
+                }
+            }
             let next = if at_exit && choices.len() >= 2 {
                 if let Some(&(angle, next)) = side.next() {
                     let same_side_competitor = side.next().is_some();
@@ -630,6 +646,9 @@ impl Graph {
                         || same_side_competitor
                         || (!exit.city_turn && !choices.iter().any(|(angle, _)| angle.abs() <= 15.))
                     {
+                        if same_side_competitor {
+                            *failure = MatchFailure::CompetingJunction;
+                        }
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = if first_junction.is_some_and(|node| node != current) {
                                 MatchFailure::Continuity
@@ -662,6 +681,7 @@ impl Graph {
                         }
                     }
                     if through.len() > 1 {
+                        *failure = MatchFailure::CompetingJunction;
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = MatchFailure::CompetingJunction;
                         }
@@ -688,11 +708,13 @@ impl Graph {
                             &turn_range,
                         )
                     }) {
+                        *failure = MatchFailure::CompetingJunction;
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = MatchFailure::CompetingJunction;
                         }
                         return None;
                     }
+                    *failure = MatchFailure::RoadContinuation;
                     branch = Some(point);
                     branch_at = traveled;
                     if long_tail {
@@ -904,6 +926,7 @@ impl Graph {
                     true,
                     first_junction.map(|(node, _)| node),
                     Some(&mut result),
+                    &mut MatchFailure::BranchMismatch,
                 ) {
                     if result.connector {
                         if let Some((path, ramp)) = self.ramp_geometry(path) {
@@ -1087,14 +1110,28 @@ fn straight(choices: &mut [(f64, usize)]) -> Option<usize> {
     .then_some(next)
 }
 
+impl Graph {
+    fn model_path(&self, heading: f64, exit: Exit) -> Result<DisplayPath, MatchFailure> {
+        let start = self
+            .display_start(heading)
+            .ok_or(MatchFailure::RoadPosition)?;
+        let mut failure = MatchFailure::RoadContinuation;
+        let path = self.trace_turn_with(start, exit, false, None, None, &mut failure);
+        path.ok_or(failure)
+    }
+}
+
 pub(crate) fn synthesize(
     position: Position,
     exit: Exit,
     edges: impl Iterator<Item = RoadEdge>,
-) -> Option<DisplayPath> {
-    synthesize_path(position, edges, GRAPH_RADIUS, |graph| {
-        graph.trace_turn(graph.display_start(position.bearing)?, exit, false, None)
+) -> Result<DisplayPath, MatchFailure> {
+    with_local_graph(position, edges, GRAPH_RADIUS, false, |graph, geographic| {
+        graph
+            .model_path(position.bearing, exit)
+            .map(|path| geographic_path(path, geographic))
     })
+    .unwrap_or(Err(MatchFailure::RoadPosition))
 }
 
 pub(crate) fn synthesize_display(
@@ -1613,6 +1650,30 @@ mod tests {
         assert!(g
             .model_trace(0., Exit::selected(true, 1, 1, 2, 130.).unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn model_reports_only_observed_fork_failures() {
+        let mut graph = junction();
+        let exit = |side, distance| Exit::selected(true, 1, 1, side, distance).unwrap();
+        assert!(graph.model_path(0., exit(2, 52.)).is_ok());
+        assert_eq!(
+            graph.model_path(0., exit(1, 52.)).err(),
+            Some(MatchFailure::BranchMismatch)
+        );
+        assert_eq!(
+            graph.model_path(0., exit(2, 130.)).err(),
+            Some(MatchFailure::DistanceMismatch)
+        );
+        graph.edge([0., 50.], [38., 74.], 0, 0);
+        assert_eq!(
+            graph.model_path(0., exit(2, 52.)).err(),
+            Some(MatchFailure::CompetingJunction)
+        );
+        assert_eq!(
+            Graph::default().model_path(0., exit(2, 52.)).err(),
+            Some(MatchFailure::RoadPosition)
+        );
     }
 
     #[test]

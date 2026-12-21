@@ -40,6 +40,7 @@ use std::{
     time::Duration,
 };
 mod approach;
+mod stock_diagnostic;
 mod stock_refresh;
 mod vehicle_display;
 mod web_stock;
@@ -646,6 +647,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut web_wanted = false;
     let mut stock_enabled = false;
     let memory_params = openpilot_params::Params::for_runtime_at(Path::new("/dev/shm/params")).ok();
+    let mut diagnostic = stock_diagnostic::Diagnostic::default();
     let mut refresh = stock_refresh::Refresh::default();
     let mut match_retry = MapRetry::default();
     let mut control_path: Option<ControlPath> = None;
@@ -870,6 +872,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             control_path = None;
             send_match(&mut publisher, now, None);
         }
+        let mut observation_reason = None;
         let mut had_match = control_path.is_some();
         if let Some((motion, candidate)) = current {
             if control_path
@@ -884,17 +887,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && refresh.lookup_due(candidate.turn, now)
             {
                 let exit = exit_for(candidate).expect("validated stock candidate");
-                control_path = match renderer.match_stock_route(&mut tiles, motion.pose, exit) {
+                control_path = match renderer.diagnose_stock_route(&mut tiles, motion.pose, exit) {
                     Ok(path) => {
                         match_retry = MapRetry::default();
-                        path.and_then(|path| ControlPath::new(path, motion, candidate))
+                        match path {
+                            Ok(path) => {
+                                observation_reason = Some("stock_path_invalid");
+                                ControlPath::new(path, motion, candidate)
+                            }
+                            Err(failure) => {
+                                observation_reason = Some(stock_diagnostic::rejection(failure));
+                                None
+                            }
+                        }
                     }
                     Err(error) => {
+                        observation_reason = Some("stock_tile_error");
                         retry_tiles(&mut match_retry, &error, &mut renderer, &mut tiles, &config);
                         None
                     }
                 };
                 if monotonic() - now >= 0.5 {
+                    observation_reason = Some("stock_timeout");
                     control_path = None;
                 }
                 let matched = control_path
@@ -928,12 +942,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 path.distance(*motion)
                     .is_some_and(|distance| (distance - candidate.distance).abs() <= window)
             });
+        if let Some((_, candidate)) = current {
+            if control_path.is_some() {
+                observation_reason =
+                    Some(if stock.is_none() && (wanted || panel_style.is_some()) {
+                        "stock_distance_mismatch"
+                    } else {
+                        "stock_matched"
+                    });
+            } else if rejected_turn == Some(candidate.turn) {
+                observation_reason = Some("stock_path_lost");
+            } else if observation_reason.is_none() && !match_retry.ready(now) {
+                observation_reason = Some("stock_tile_retry");
+            }
+        }
         // The approach can supply model geometry only after independent
         // confirmation. Never send it as a junction speed target.
         if let Err(error) = approach.update(hint, now, |pose, exit| {
-            let path = renderer.match_stock_route(&mut tiles, pose, exit)?;
+            observation_reason = Some("stock_tile_error");
+            let path = renderer.diagnose_stock_route(&mut tiles, pose, exit)?;
             approach_retry = MapRetry::default();
-            Ok((monotonic() - now < 0.5).then_some(path).flatten())
+            if monotonic() - now >= 0.5 {
+                observation_reason = Some("stock_timeout");
+                return Ok(None);
+            }
+            observation_reason = Some(match &path {
+                Ok(_) => "approach_pending",
+                Err(failure) => stock_diagnostic::rejection(*failure),
+            });
+            Ok(path.ok())
         }) {
             retry_tiles(
                 &mut approach_retry,
@@ -944,7 +981,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let approach_map = approach.verified(hint, now);
+        if approach_map.is_some() {
+            observation_reason = Some("approach_ready");
+        } else if observation_reason == Some("approach_pending") {
+            // Only a lookup on this tick may supply the approach failure.
+            observation_reason = Some(match approach.waiting_reason() {
+                "approach_unmatched" => "stock_path_invalid",
+                reason => reason,
+            });
+        } else if current.is_none() && hint.is_none() {
+            observation_reason = Some(if tracker.is_some() {
+                if fix.is_none() {
+                    "stock_position"
+                } else if !instruction {
+                    "external_instruction"
+                } else {
+                    "stock_external"
+                }
+            } else if !stock_enabled {
+                "stock_disabled"
+            } else if !stock_allowed || !model_stock_available {
+                "stock_external"
+            } else if stock_input.is_none() {
+                "stock_vehicle_wait"
+            } else if approach_turn.is_some() {
+                "stock_tile_retry"
+            } else if fix.is_none() {
+                "stock_position"
+            } else if fix.as_ref().is_some_and(|f| !f.bearing.is_finite()) {
+                "stock_heading"
+            } else if motion.is_none() {
+                "stock_low_speed"
+            } else {
+                stock_refresh::waiting_reason(stock_input, true, now)
+            });
+        }
         let stock_active = stock.is_some() || approach_map.is_some();
+        let route_source = stock_diagnostic::source(tracker.is_some(), stock_input);
         let ready = (wanted && tracker.is_some() && fix.is_some() && instruction) || stock_active;
         if refresh.update(offered.filter(|_| stock_active)) {
             next_render = 0.;
@@ -952,6 +1025,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if now < next_render && (ready || !was_ready) {
             was_ready = ready;
+            let sample = diagnostic.before_render(ready, observation_reason);
+            diagnostic.observe(sample, route_source, now, logger.as_mut());
             continue;
         }
         was_ready = ready;
@@ -1016,6 +1091,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+        let mut render_failure = None;
         if let Some((pose, points)) = render_input {
             match renderer.render(&mut tiles, pose, Some(points)) {
                 Ok(result) if result.valid() => {
@@ -1024,12 +1100,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     reason = "ready";
                     map_retry = MapRetry::default();
                 }
-                Ok(_) => reason = "tiles",
+                Ok(result) => {
+                    reason = "tiles";
+                    render_failure = Some(if !result.complete {
+                        "stock_tile_coverage"
+                    } else if !result.route_present {
+                        "stock_path_invalid"
+                    } else {
+                        "stock_road_position"
+                    });
+                }
                 Err(error) => {
                     reason = "tiles";
+                    render_failure = Some("stock_tile_error");
                     retry_tiles(&mut map_retry, &error, &mut renderer, &mut tiles, &config);
                 }
             }
+        } else if ready {
+            render_failure = Some(if reason == "route_position" {
+                "stock_road_position"
+            } else {
+                "stock_tile_retry"
+            });
         }
         if !map.valid {
             map.image.resize(MAP_BYTES, 0);
@@ -1040,6 +1132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             map.valid = false;
             map.image.fill(0);
             reason = "slow";
+            render_failure = Some("stock_render_timeout");
         }
         next_render = map_retry.limit_deadline(
             finished,
@@ -1049,7 +1142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let logged_reason = if approach_map.is_some() && map.valid {
                 "approach_ready"
             } else if hint.is_some() && !stock_active {
-                approach.waiting_reason()
+                observation_reason.unwrap_or_else(|| approach.waiting_reason())
             } else if stock_active && map.valid {
                 "stock_ready"
             } else if reason == "route" && model_stock_available {
@@ -1062,8 +1155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if wanted || (ready && !stock_active) {
             if let Err(error) = refresh.publish(out, &map) {
                 eprintln!("mapsd: write map: {error}");
+                render_failure = Some("stock_publish_error");
             }
         }
+        let sample = diagnostic.rendered(observation_reason, render_failure);
+        diagnostic.observe(sample, route_source, now, logger.as_mut());
         // The shared preview for Carrot Web and the cluster HUD, twice a
         // second. Both of its readers create demand, so with none nobody can
         // be looking and the PNG work is skipped.

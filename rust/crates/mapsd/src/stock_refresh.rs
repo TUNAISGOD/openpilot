@@ -94,9 +94,14 @@ pub(super) fn waiting_reason(
             "stock_match_pending"
         };
     }
+    let interrupted =
+        route.get_display_continuity_lost() && route.get_display_start_mono_time() != 0;
     match route.get_display_status() {
+        1 if interrupted => "stock_selection_expired",
         1 => "stock_wait_selection",
         4 => "stock_position",
+        2 if openpilot_navd::stock_turn::ramp_distance_conflict(car) => "stock_distance_conflict",
+        2 if interrupted && route.get_display_turn_mono_time() == 0 => "stock_reacquiring",
         2 if route.get_display_turn_distance()
             > openpilot_navd::stock_turn::MAX_DISTANCE as f32 =>
         {
@@ -174,6 +179,38 @@ mod tests {
         assert!(refresh.lookup_due(c, 10.3));
         assert!(!output::live(&file, 10_300_000_000));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_distinguish_a_withheld_exit_from_selection_loss_and_recovery() {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut car = msg.init_root::<car_state::Builder>();
+        car.set_can_valid(true);
+        car.set_gear_shifter(car_state::GearShifter::Drive);
+        car.set_vehicle_navi_junction_type(1);
+        car.set_vehicle_navi_junction_side(2);
+        car.set_vehicle_navi_junction_distance(8.);
+        for (status, display, distance, stamp, interrupted, expected) in [
+            (2, 2, 329.34, 2, false, "stock_distance_conflict"),
+            (2, 1, 0., 0, true, "stock_selection_expired"),
+            (2, 2, 0., 0, true, "stock_reacquiring"),
+            (3, 3, 0., 0, true, "stock_recalculating"),
+        ] {
+            let mut nav = car.reborrow().init_vehicle_navi_display_route();
+            nav.set_status(status);
+            nav.set_start_mono_time(1);
+            nav.set_display_status(display);
+            nav.set_display_start_mono_time(1);
+            nav.set_display_continuity_lost(interrupted);
+            nav.set_display_turn_side(if stamp > 0 { 2 } else { 0 });
+            nav.set_display_turn_distance(distance);
+            nav.set_display_turn_mono_time(stamp);
+            assert_eq!(
+                waiting_reason(Some(car.reborrow_as_reader()), true, 1.),
+                expected
+            );
+            assert!(Candidate::read(car.reborrow_as_reader(), 1_000_000_000).is_none());
+        }
     }
 
     #[test]

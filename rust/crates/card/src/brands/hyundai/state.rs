@@ -270,6 +270,7 @@ impl State {
                 now,
                 speed,
                 driving && valid && !timeout,
+                self.display_route.route(),
             );
             self.write_display_route(&mut ret);
         }
@@ -334,22 +335,24 @@ impl State {
         let city_distance = source.get_vehicle_navi_map_turn_distance();
         let junction = source.get_vehicle_navi_junction_side();
         let junction_type = source.get_vehicle_navi_junction_type();
+        let junction_distance = source.get_vehicle_navi_junction_distance();
         let city_stamp = self.selected_turn.candidate_stamp();
         let junction_stamp = self.navigation.curve.display_junction_stamp;
-        let turn = if city != 0 && route.includes(city_stamp) {
-            Some((city, city_distance, true, city_stamp))
-        } else if junction_type == 1 && junction != 0 && route.includes(junction_stamp) {
-            Some((
-                junction,
-                source.get_vehicle_navi_junction_distance(),
-                false,
-                junction_stamp,
-            ))
+        let approach = if junction_type == 0 {
+            self.selected_turn.approach_evidence(city)
         } else {
             None
         };
-        let approach = if junction_type == 0 {
-            self.selected_turn.approach_evidence(city)
+        let preview = self
+            .display_turns
+            .preview(route, city, city_distance, approach.as_ref());
+        let turn = if city != 0 && route.includes(city_stamp) {
+            Some((city, city_distance, true, city_stamp))
+        } else if junction_type == 1
+            && route.includes(junction_stamp)
+            && preview.permits_exit(junction, junction_distance, junction_stamp)
+        {
+            Some((junction, junction_distance, false, junction_stamp))
         } else {
             None
         };
@@ -362,9 +365,7 @@ impl State {
             display.set_city_turn(city);
             display.set_turn_mono_time(stamp);
         }
-        self.display_turns
-            .preview(route, city, city_distance, approach.as_ref())
-            .write(display);
+        preview.write(display);
         if let Some(evidence) = approach {
             let mut approach = car.reborrow().init_vehicle_navi_approach();
             approach.set_side(evidence.side);

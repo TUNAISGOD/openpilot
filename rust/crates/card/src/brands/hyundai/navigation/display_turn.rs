@@ -24,6 +24,8 @@ const EXPIRED_APPROACH_AGE: u64 = 12 * SECOND;
 const MAX_MERGE_OFFSET: u16 = 500;
 const MERGE_AGE: u64 = 2 * SECOND;
 const MERGE_AGREEMENT_METERS: f64 = 15.;
+// Same upper bound as navd's stock_turn::DISTANCE_TOLERANCE.
+const EXIT_AGREEMENT_METERS: f32 = 30.;
 
 #[derive(Clone, Copy)]
 struct Selection {
@@ -78,6 +80,7 @@ struct MergePoint {
 }
 
 pub(crate) struct Preview {
+    now: u64,
     status: u8,
     epoch: u64,
     turn: Option<Turn>,
@@ -86,6 +89,24 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
+    /// A directional stub can veto a conflicting taper. Never substitute
+    /// preview data for the junction, or change the raw zone used by assist.
+    pub(crate) fn permits_exit(&self, side: u8, distance: f32, stamp: u64) -> bool {
+        self.status == 2
+            && self.epoch != 0
+            && stamp >= self.epoch
+            && fresh(self.now, stamp, ROUTE_AGE)
+            && distance >= 1.
+            && matches!(side, 1 | 2)
+            && self.turn.as_ref().is_some_and(|turn| {
+                !turn.city
+                    && turn.side == side
+                    && turn.first_seen >= self.epoch
+                    && fresh(self.now, turn.last_seen, ROUTE_AGE)
+                    && (turn.distance as f32 - distance).abs() <= EXIT_AGREEMENT_METERS
+            })
+    }
+
     pub(crate) fn write(self, mut display: vehicle_navi_display_route::Builder<'_>) {
         display.set_display_status(self.status);
         display.set_display_start_mono_time(self.epoch);
@@ -133,6 +154,7 @@ impl DisplayTurns {
         now: u64,
         speed: f64,
         valid: bool,
+        route: Route,
     ) {
         if !valid || !speed.is_finite() {
             *self = Self {
@@ -153,6 +175,14 @@ impl DisplayTurns {
             }
         }
         self.tick = Some(now);
+
+        // The route tracker also sees delayed resets outside MAX_GAP. A
+        // reused path number must not carry points across that boundary.
+        let current = |s: Selection| matches!(route, Route::Active(start) if s.epoch >= start);
+        if self.selection.is_some_and(|s| !current(s)) {
+            self.reset_selection();
+        }
+        self.interrupted_selection = self.interrupted_selection.filter(|s| current(*s));
 
         // Mark a point passed at +3 m, then keep its identity until +20 m
         // so repeats of that stub cannot reconnect the branch.
@@ -396,6 +426,7 @@ impl DisplayTurns {
             .then(|| self.closest_turn(now, control_side, control_distance, approach))
             .flatten();
         Preview {
+            now,
             status,
             epoch,
             turn,
@@ -572,7 +603,8 @@ mod tests {
                 frames,
             }];
             self.route.update(&packets, now, valid);
-            self.turns.update(&packets, 0, now, speed, valid);
+            self.turns
+                .update(&packets, 0, now, speed, valid, self.route.route());
             self.turns.preview(self.route.route(), 0, 0., None)
         }
 
@@ -661,7 +693,9 @@ mod tests {
                 frames,
             }];
             driver.route.update(&packets, now, true);
-            driver.turns.update(&packets, 0, now, 4., true);
+            driver
+                .turns
+                .update(&packets, 0, now, 4., true, driver.route.route());
             let published = control.update(&packets, 0, now, 4., true);
             if i == 92 {
                 assert_eq!(published, None);
@@ -916,6 +950,83 @@ mod tests {
         // A stale repeat of the old stub is a new observation, not the old turn.
         let repeated = driver.tick(driver.ms + 250, 0., vec![city(64, 190)]);
         assert_eq!(repeated.turn.unwrap().first_seen, driver.ms * MS);
+    }
+
+    #[test]
+    fn an_unrelated_zone_cannot_move_the_exit_to_the_start_of_the_taper() {
+        let mut driver = Driver::default();
+        driver.tick(1_000, 0., vec![frame(0x4B9, ACTIVE)]);
+        let exit = driver.tick(1_200, 0., vec![stub(0x49, 11, 339, true)]);
+        assert!(exit.permits_exit(2, 339., 1_200 * MS));
+        let preview = driver.tick(1_600, 25., vec![]);
+        assert!(!preview.permits_exit(2, 8., 1_200 * MS));
+        assert!(!preview.permits_exit(1, 329., 1_200 * MS));
+        assert!(!preview.permits_exit(2, 329., 999 * MS));
+        assert!(preview.permits_exit(2, 299., 1_200 * MS));
+        let point = preview.turn.unwrap();
+        assert_eq!(
+            (point.side, point.distance, point.first_seen),
+            (2, 329., 1_200 * MS)
+        );
+    }
+
+    #[test]
+    fn distant_exit_expires_without_rearming_on_a_same_path_selection_alone() {
+        let mut driver = Driver::default();
+        driver.tick(1_000, 0., vec![frame(0x4B9, ACTIVE)]);
+        driver.tick(1_500, 0., vec![stub(0x49, -7, 1_984, true)]);
+        driver.drive(65, 18.);
+        for _ in 0..90 {
+            driver.tick(driver.ms + 500, 18., vec![]);
+        }
+        let now = driver.ms;
+        let last = driver.turns.preview(driver.route.route(), 0, 0., None);
+        // The display is live, but the original stub is already too old
+        // for control. A new zone alone must not refresh that evidence.
+        assert!(!last.permits_exit(1, 589., 1_500 * MS));
+        assert!(!last.permits_exit(1, 589., now * MS));
+        assert_eq!(last.turn.unwrap().distance, 589.);
+        let expired = driver.tick(now + 1, 18., vec![]);
+        assert_eq!(expired.status, 1);
+        assert!(expired.continuity_lost && expired.turn.is_none());
+        assert!(!expired.permits_exit(1, 589., 1_500 * MS));
+        let resumed = driver.tick(now + 250, 18., vec![frame(0x4B9, ACTIVE)]);
+        assert!(resumed.continuity_lost && resumed.turn.is_none());
+        let fresh = driver.tick(now + 500, 18., vec![stub(0x49, -7, 580, true)]);
+        assert!(fresh.continuity_lost);
+        assert!(!fresh.permits_exit(1, 580., 1_500 * MS));
+        assert!(fresh.permits_exit(1, 580., (now + 500) * MS));
+        assert_eq!(fresh.turn.unwrap().first_seen, (now + 500) * MS);
+    }
+
+    #[test]
+    fn delayed_reroute_drops_the_previous_point_even_when_path_is_reused() {
+        let mut driver = Driver::default();
+        driver.tick(1_000, 0., vec![frame(0x4B9, ACTIVE)]);
+        driver.tick(1_250, 0., vec![stub(0x49, 11, 339, true)]);
+        driver.tick(1_750, 0., vec![]);
+        // The route reset is too old for the point queue, but is seen by
+        // the route tracker. The new selection arrived in the same batch.
+        let packets = [
+            Packet {
+                mono_time: 1_500 * MS,
+                frames: vec![frame(0x4B9, RECALCULATING)],
+            },
+            Packet {
+                mono_time: 2_100 * MS,
+                frames: vec![frame(0x4B9, ACTIVE)],
+            },
+        ];
+        driver.route.update(&packets, 2_100 * MS, true);
+        let route = driver.route.route();
+        driver
+            .turns
+            .update(&packets, 0, 2_100 * MS, 0., true, route);
+        let reset = driver.turns.preview(route, 0, 0., None);
+        assert_eq!(reset.epoch, 2_100 * MS);
+        assert!(reset.turn.is_none());
+        let fresh = driver.tick(2_350, 0., vec![stub(0x49, 11, 339, true)]);
+        assert_eq!(fresh.turn.unwrap().first_seen, 2_350 * MS);
     }
 
     #[test]

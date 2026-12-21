@@ -22,6 +22,54 @@ mod ls2;
 mod model_cache;
 mod upload;
 
+fn route_delivery(
+    profile: Option<Grid8>,
+    packed: &[f32],
+    stamp: Option<u64>,
+    sent: bool,
+) -> &'static str {
+    match profile {
+        Some(Grid8::Px407) => "unsupported",
+        Some(Grid8::NooV8) => {
+            if packed
+                .get(px::ROUTE..px::COMMAND)
+                .is_some_and(|id| id.iter().any(|x| *x != 0.))
+            {
+                "sent"
+            } else {
+                "route_wait"
+            }
+        }
+        None => match stamp {
+            None => "unsupported",
+            Some(0) => "blank",
+            Some(_) if sent => "sent",
+            Some(_) => "cached",
+        },
+    }
+}
+
+#[test]
+fn route_transport_separates_blanks_cached_images_and_grid8() {
+    assert_eq!(route_delivery(None, &[], Some(0), true), "blank");
+    assert_eq!(route_delivery(None, &[], Some(42), false), "cached");
+    assert_eq!(route_delivery(None, &[], Some(42), true), "sent");
+    let mut row = vec![0.; px::COMMAND];
+    assert_eq!(
+        route_delivery(Some(Grid8::NooV8), &row, None, false),
+        "route_wait"
+    );
+    row[px::ROUTE] = 1.;
+    assert_eq!(
+        route_delivery(Some(Grid8::NooV8), &row, None, false),
+        "sent"
+    );
+    assert_eq!(
+        route_delivery(Some(Grid8::Px407), &row, None, false),
+        "unsupported"
+    );
+}
+
 pub struct Message {
     pub header: Header,
     pub payload: Vec<u8>,
@@ -350,6 +398,10 @@ impl<T: Transport> Client<T> {
     }
     fn report(&self, state: &str, stage: &str, peer: Option<&Value>, telemetry: Option<&Value>) {
         if let Ok(mut value) = self.status.lock() {
+            if state != "ready" || stage == "hello" || value["state"] != "ready" {
+                value["noo_sample_ns"] = Value::Null;
+                value["noo_delivery"] = Value::Null;
+            }
             value["state"] = json!(state);
             value["grid8_profile"] = Value::Null;
             if let Some(sha256) = self
@@ -740,6 +792,10 @@ impl<T: Transport> Client<T> {
     /// while parked (daemon.py `if not requested: ... ensure_engine`). Runs
     /// outside every frame deadline.
     pub fn session_start(&mut self) -> Result<(), Error> {
+        if let Ok(mut status) = self.status.lock() {
+            status["noo_sample_ns"] = Value::Null;
+            status["noo_delivery"] = Value::Null;
+        }
         if let Some(session) = &mut self.grid8 {
             // Even when the same USB owner survives a modeld restart, the
             // new consumer must begin with an explicit queue reset.
@@ -2015,9 +2071,10 @@ impl<T: Transport> Client<T> {
         }
         let v2_map = self.transport.version() == wire::Version::V2
             && self.session_contract().spec.navigation();
+        let mut frame_map = None;
         let map = if v2_map {
             // The Jetson v2 codec expects the image on every inference.
-            openpilot_mapsd::output::changed_image(&mut None, crate::now_ns())
+            openpilot_mapsd::output::changed_image(&mut frame_map, crate::now_ns())
         } else if self.session_contract().spec.navigation() {
             if reset {
                 self.map_sent = None; // RESET_QUEUES clears the server's map
@@ -2130,6 +2187,10 @@ impl<T: Transport> Client<T> {
             )));
         }
         if let Ok(mut status) = self.status.lock() {
+            if reset {
+                status["noo_sample_ns"] = Value::Null;
+                status["noo_delivery"] = Value::Null;
+            }
             status["timings"] = json!([
                 wire::word(&response.payload, 8),
                 wire::word(&response.payload, 12),
@@ -2177,6 +2238,23 @@ impl<T: Transport> Client<T> {
             }
         }
         deadline.remaining()?;
+        // A valid peer reply confirms transport, never that the route steered the car.
+        // Use the stamp from the actual image read, not a later mapsd snapshot.
+        if self.jetson_peer && !reset {
+            let delivery = route_delivery(
+                self.session_contract().grid8,
+                packed,
+                if v2_map { frame_map } else { self.map_sent },
+                map_sent,
+            );
+            if let Ok(mut status) = self.status.try_lock() {
+                // Parked Grid8 warmup also runs non-reset frames.
+                if status["state"] == "ready" {
+                    status["noo_delivery"] = delivery.into();
+                    status["noo_sample_ns"] = crate::now_ns().into();
+                }
+            }
+        }
         self.last_frame = Some(frame);
         Ok(output)
     }
@@ -2648,6 +2726,33 @@ mod tests {
         );
         assert_eq!(client.last_frame, Some(42));
     }
+    #[test]
+    fn warmup_and_reset_cannot_publish_a_route_sample_for_the_next_consumer() {
+        let values = vec![0.25; contract::OUTPUT_FLOATS];
+        let mut peer = client((1..=4).map(|i| reply(i, i, 0, &values)).collect());
+        peer.jetson_peer = true;
+        let run = |peer: &mut Client<WireFixture>, i, reset| {
+            peer.infer(
+                i,
+                &vec![0; contract::WARPED_BYTES],
+                &[0.; 12],
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+                reset,
+            )
+            .unwrap();
+            peer.status.lock().unwrap()["noo_sample_ns"].is_u64()
+        };
+        peer.report("loading", "warmup", None, None);
+        assert!(!run(&mut peer, 1, false));
+        peer.report("ready", "ready", None, None);
+        assert!(peer.status.lock().unwrap()["noo_delivery"].is_null());
+        assert!(run(&mut peer, 2, false));
+        assert!(!run(&mut peer, 3, true));
+        assert!(run(&mut peer, 4, false));
+        peer.session_start().unwrap();
+        assert!(peer.status.lock().unwrap()["noo_sample_ns"].is_null());
+    }
+
     #[test]
     fn nonfinite_input_is_rejected_before_usb_send() {
         // Given a nonfinite scalar that otherwise has valid dimensions.
