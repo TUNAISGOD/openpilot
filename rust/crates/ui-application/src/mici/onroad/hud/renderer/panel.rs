@@ -130,7 +130,12 @@ impl Hud {
         row.draw_set(draw, set, pulse)
     }
 
-    pub(super) fn panel(&self, draw: &mut dyn Draw, row: &SpeedRow) -> Result<(), Error> {
+    pub(super) fn panel(
+        &self,
+        draw: &mut dyn Draw,
+        row: &SpeedRow,
+        decel: Option<decel::Hint>,
+    ) -> Result<(), Error> {
         let rect = self.state.rect;
         let width = f64::from(self.speed_bg.width);
         let height = f64::from(self.speed_bg.height);
@@ -210,7 +215,17 @@ impl Hud {
             (self.context.now_monotonic)(),
             self.debug_speed,
         )?;
-        for (slot, cell) in [slots.reason, slots.curve].into_iter().zip(row.centers) {
+        let hints = decel::cells(
+            slots.reason,
+            man.get_desired_source()
+                .map_err(crate::Error::from)?
+                .to_str()
+                .map_err(crate::Error::from)?,
+            decel,
+            speed_scale,
+            row.centers[0].is_none(),
+        );
+        for (slot, cell) in hints.into_iter().zip(row.centers) {
             let (Some(slot), Some(center)) = (slot, cell) else {
                 continue;
             };
@@ -433,6 +448,39 @@ mod tests {
     }
 
     #[test]
+    fn narrow_row_keeps_one_deceleration_cell_only_when_it_fits() -> Result<(), Error> {
+        let mut rect = Rect {
+            width: 440.,
+            height: 240.,
+            ..Rect::default()
+        };
+        let row = SpeedRow::new(rect, 307., 115.);
+        assert!(row.centers[0].is_none());
+        let mut draw = Recorder {
+            scale: 1.242,
+            ..Default::default()
+        };
+        row.draw_set(&mut draw, "123", 1.)?;
+        row.draw_hint(
+            &mut draw,
+            row.centers[1].unwrap(),
+            &Slot {
+                label: "램프".into(),
+                value: "감속".into(),
+                color_mode: 3,
+            },
+        )?;
+        let [dm_left, ..] = compact::driver_inset(rect);
+        for text in ["램프", "감속"] {
+            assert!(draw.ink["123"][2] < draw.ink[text][0]);
+            assert!(f64::from(draw.ink[text][2]) < dm_left);
+        }
+        rect.width = 400.;
+        assert_eq!(SpeedRow::new(rect, 307., 115.).centers, [None, None]);
+        Ok(())
+    }
+
+    #[test]
     fn full_size_hints_clear_cruise_junction_dm_and_gear_including_outlines() -> Result<(), Error> {
         for (x, y, scale) in [(0., 0., 1.16), (12., 9., 1.242)] {
             let rect = Rect {
@@ -450,6 +498,10 @@ mod tests {
                 ("90", ["cam", "curve"], ["70", "62"], 1.),
                 ("123", ["HDA section", "vturn"], ["118", "139"], 0.),
                 ("188", ["N school", "curve"], ["108", "145"], 1.),
+                ("123", ["목표", "램프"], ["118", "감속"], 1.),
+                ("90", ["목표", "회전"], ["30", "감속"], 0.),
+                ("90", ["목표", "비전"], ["62", "감속"], 1.),
+                ("120", ["HDA section", "자동"], ["108", "감속"], 1.),
             ] {
                 let mut draw = Recorder {
                     scale,
@@ -475,6 +527,9 @@ mod tests {
                     assert!(f64::from(value[3]) < row.gear_y - 3.);
                     assert!(value[3] < y + 209. - 35. / 2. - 1.);
                     right = label[2].max(value[2]);
+                    if values[i] == "감속" {
+                        assert!(value[4] >= 26.9 && label[4] >= 18.);
+                    }
                     if values[i].len() == 2 {
                         assert!((value[4] - 44.).abs() < 0.01);
                         assert!(label[4] > 15.);

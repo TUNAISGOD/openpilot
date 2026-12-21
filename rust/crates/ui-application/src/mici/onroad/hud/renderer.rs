@@ -1,4 +1,5 @@
 //! Active compact HUD composition from mici/onroad/hud_renderer.py (MIT).
+mod decel;
 mod panel;
 mod side;
 mod wheel;
@@ -35,8 +36,10 @@ type OverlayKey = (
     bool,
     bool,
     Option<openpilot_mapsd::noo::State>,
+    Option<decel::Hint>,
 );
 pub struct Hud {
+    decel: decel::Tracker,
     jetson: crate::onroad::hud::jetson::JetsonHud,
     noo: crate::onroad::hud::noo::NooHud,
     overlay: openpilot_ui_framework::overlay::PaintLayer<OverlayKey>,
@@ -74,6 +77,7 @@ pub struct Hud {
 impl Hud {
     pub fn new(context: Context, canvas: &mut Canvas, fps: f64) -> Result<Self, Error> {
         Ok(Self {
+            decel: Default::default(),
             jetson: Default::default(),
             noo: Default::default(),
             overlay: openpilot_ui_framework::overlay::PaintLayer::new(1),
@@ -222,12 +226,18 @@ impl Widget for Hud {
             .as_ref()
             .map(|s| s.borrow().clone())
             .unwrap_or_default();
+        // Check every frame. A released command must also invalidate the cached HUD.
+        let decel = self.decel.read(
+            &self.context.messages.borrow().state,
+            (self.context.now_monotonic)(),
+        );
         let key = (
             state.key.clone(),
             self.traffic.clone(),
             self.top_icons,
             self.critical,
             self.noo.state,
+            decel,
         );
         let mut overlay = std::mem::replace(
             &mut self.overlay,
@@ -246,7 +256,7 @@ impl Widget for Hud {
             state.control(frame.index),
             || clock(),
             |draw| {
-                self.panel(draw, &row)?;
+                self.panel(draw, &row, decel)?;
                 let (traffic_drawn, clock_right, wheel_y, wheel_height) =
                     self.draw_wheel(frame, draw)?;
                 let rect = self.state.rect;
