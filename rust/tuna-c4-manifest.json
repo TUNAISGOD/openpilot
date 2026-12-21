@@ -374,7 +374,7 @@
   "device": "comma4-agnos",
   "device_inputs_sha256": "cd396b857d3f0ad8192462e52bf583c34bb469d3492e03f965abcb432af64f2b",
   "schema": 1,
-  "source_commit": "a0d446ca9937adb2597d996ecc33e56806d48e4e",
+  "source_commit": "35355f08fbd964b3f42a360d0bb9f61bdf800505",
   "target": "aarch64-unknown-linux-gnu",
-  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-a0d446ca9937adb2597d996ecc33e56806d48e4e/tuna-c4.tar.gz"
+  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-35355f08fbd964b3f42a360d0bb9f61bdf800505/tuna-c4.tar.gz"
 }
