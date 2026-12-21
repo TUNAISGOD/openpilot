@@ -1165,9 +1165,13 @@ function initToolsPage() {
 
   bindOnce("btnGitPull", async () => {
     try {
-      const result = await runTool("git_pull");
+      const result = await runTool("git_pull", { jetson_update: true });
       await refreshToolsMetaInfo();
       await refreshGitPullStatus({ force: true });
+      if (result?.jetson_pending) {
+        await appAlert(result.jetson_update, { title: "Jetson" });
+        return;
+      }
       if (!didGitPullUpdate(result)) return;
       if (await appConfirm(UI_STRINGS[LANG].confirm_reboot || "Reboot now?", {
         title: UI_STRINGS[LANG].reboot || "Reboot",

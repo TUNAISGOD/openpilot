@@ -1,0 +1,45 @@
+#!/bin/sh
+# Run as the account that runs carrot-server. No personal SSH credentials.
+set -eu
+umask 077
+root=/data/jetson-pull
+case "${1:-}" in
+  init)
+    test ! -L "$root"
+    mkdir -p "$root/cache"
+    test ! -L "$root/cache"
+    chmod 700 "$root" "$root/cache"
+    if ! test -e "$root/id_ed25519"; then
+      ssh-keygen -q -t ed25519 -N '' -C nx4-pull -f "$root/id_ed25519"
+    fi
+    ssh-keygen -y -f "$root/id_ed25519"
+    ;;
+  enable)
+    # Pass the host public key obtained via the existing trusted management path.
+    test -f "$root/id_ed25519"
+    test -f "$2"
+    read -r kind key rest <"$2"
+    test "$kind" = ssh-ed25519
+    printf '%s %s\n' "$kind" "$key" | ssh-keygen -lf - >/dev/null
+    printf 'nx4-jetson %s %s\n' "$kind" "$key" >"$root/hosts.new"
+    if test -e "$root/known_hosts"; then
+      cmp "$root/hosts.new" "$root/known_hosts"
+    fi
+    mv "$root/hosts.new" "$root/known_hosts"
+    : >"$root/enabled"
+    ;;
+  seed)
+    test -d "$root/cache"
+    for asset in grid8-timing.tar nx4-parallax-px420.tar.gz nx4-noo-px420.tar.gz; do
+      file="$2/$asset"
+      digest=$(sha256sum "$file")
+      digest=${digest%% *}
+      cp "$file" "$root/cache/$digest.part"
+      mv "$root/cache/$digest.part" "$root/cache/$digest"
+    done
+    ;;
+  disable)
+    rm -f "$root/enabled"
+    ;;
+  *) echo 'pair.sh init | seed DIRECTORY | enable HOST_PUBLIC_KEY | disable' >&2; exit 2;;
+esac

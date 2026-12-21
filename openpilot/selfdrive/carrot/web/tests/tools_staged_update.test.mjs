@@ -66,3 +66,26 @@ test("legacy results without native staging flags retain their original message"
   const value = { action: "git_checkout", status: "done", result: { ok: true, summary_key: "git_result_checkout_done", summary_vars: { branch: "legacy" } } };
   assert.equal(view.localizedResultSummary(value), "Branch changed: legacy");
 });
+
+test("manual pull requests a paired update, no extra installation prompt and no reboot on deferral", async () => {
+  const source = readFileSync(new URL("../src/features/tools/runtime.js", import.meta.url), "utf8");
+  const start = source.indexOf('bindOnce("btnGitPull"');
+  const handler = source.slice(start, source.indexOf('bindOnce("btnGitSync"', start));
+  for (const pending of [true, false, undefined]) {
+    const actions = [];
+    let click;
+    vm.runInNewContext(handler, {
+      bindOnce: (_, fn) => { click = fn; },
+      runTool: async (name, body) => {
+        actions.push([name, body?.jetson_update]);
+        return pending === undefined ? {} : { jetson_update: "status", jetson_pending: pending };
+      },
+      refreshToolsMetaInfo() {}, refreshGitPullStatus() {},
+      didGitPullUpdate: () => true, appAlert: m => assert.equal(m, "status"),
+      appConfirm: async msg => { assert.equal(msg, "Reboot now?"); return true; },
+      UI_STRINGS: { en: {} }, LANG: "en", showError: (_, error) => { throw error; }
+    });
+    await click();
+    assert.deepEqual(actions, pending ? [["git_pull", true]] : [["git_pull", true], ["reboot", undefined]]);
+  }
+});

@@ -5,7 +5,7 @@ use super::{
 use crate::{json_fields::set, Value};
 use std::sync::Arc;
 
-pub(super) async fn run(context: &Context) -> Result<Reply, Failure> {
+pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failure> {
     let (prepared, target) = context.prepare_pull().await?;
     if prepared.code != 0 {
         return context.result(prepared, None);
@@ -57,5 +57,19 @@ pub(super) async fn run(context: &Context) -> Result<Reply, Failure> {
         Value::text(target.trim()),
     )?;
     set(&mut reply.value, "reboot_required", Value::Bool(ok))?;
+    if ok && manual && context.streaming() && super::jetson_pull::paired() {
+        let result = super::jetson_pull::run(context, target.trim()).await;
+        let status = match result {
+            Ok(status) => status,
+            Err(message) => message,
+        };
+        context.append(&format!("\nJetson: {status}\n"))?;
+        set(&mut reply.value, "jetson_update", Value::text(status))?;
+        set(
+            &mut reply.value,
+            "jetson_pending",
+            Value::Bool(result.is_err()),
+        )?;
+    }
     Ok(reply)
 }

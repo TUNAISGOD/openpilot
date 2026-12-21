@@ -30,6 +30,17 @@ pub fn offroad() -> bool {
 /// Older than this, a carState or selfdriveState says nothing.
 const FRESH: Duration = Duration::from_millis(500);
 
+// Maintenance cannot rely on a latched boolean if the subscriber stalls.
+static MAINTENANCE: std::sync::Mutex<Seen> = std::sync::Mutex::new(Seen {
+    car: None,
+    selfdrive: None,
+});
+pub fn maintenance_parked() -> bool {
+    MAINTENANCE
+        .lock()
+        .is_ok_and(|seen| seen.parked(Instant::now()))
+}
+
 static IN_PARK: AtomicBool = AtomicBool::new(false);
 
 /// In P, stopped and not engaged, by carState and selfdriveState received in
@@ -61,20 +72,38 @@ impl Seen {
     }
 }
 
+fn sample_time(now: Instant, mono_ns: u64, stamp: u64) -> Option<Instant> {
+    let age = Duration::from_nanos(mono_ns.checked_sub(stamp)?);
+    if stamp == 0 || age >= FRESH {
+        return None;
+    }
+    now.checked_sub(age)
+}
+
 fn watch() -> Result<(), String> {
     let mut sub = SubMaster::for_runtime(&["carState", "selfdriveState"], Options::default())
         .map_err(|e| e.to_string())?;
     let mut seen = Seen::default();
+    let mut strict = Seen::default();
     loop {
         sub.update(Duration::from_millis(100))
             .map_err(|e| e.to_string())?;
         let now = Instant::now();
+        let clock = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let mono_ns = clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64;
         let car = sub.state.topic("carState").map_err(|e| e.to_string())?;
+        if car.updated {
+            strict.car = None;
+        }
         if car.updated && car.valid {
             if let Ok(event) = car.event() {
                 if let Ok(event::Which::CarState(Ok(state))) = event.which() {
                     let park = state.get_gear_shifter() == Ok(car_state::GearShifter::Park);
                     seen.car = Some((now, park, state.get_standstill(), state.get_v_ego()));
+                    if state.get_can_valid() && !state.get_can_timeout() {
+                        strict.car = sample_time(now, mono_ns, event.get_log_mono_time())
+                            .map(|at| (at, park, state.get_standstill(), state.get_v_ego()));
+                    }
                 }
             }
         }
@@ -82,12 +111,21 @@ fn watch() -> Result<(), String> {
             .state
             .topic("selfdriveState")
             .map_err(|e| e.to_string())?;
+        if selfdrive.updated {
+            strict.selfdrive = None;
+        }
         if selfdrive.updated && selfdrive.valid {
             if let Ok(event) = selfdrive.event() {
                 if let Ok(event::Which::SelfdriveState(Ok(state))) = event.which() {
                     seen.selfdrive = Some((now, state.get_enabled()));
+                    strict.selfdrive = sample_time(now, mono_ns, event.get_log_mono_time())
+                        .map(|at| (at, state.get_enabled() || state.get_active()));
                 }
             }
+        }
+        if let Ok(mut v) = MAINTENANCE.lock() {
+            v.car = strict.car;
+            v.selfdrive = strict.selfdrive;
         }
         IN_PARK.store(seen.parked(now), Ordering::Release);
     }
@@ -102,6 +140,9 @@ pub fn spawn() {
             .name("jetlink-park".into())
             .spawn(|| loop {
                 if let Err(error) = watch() {
+                    if let Ok(mut v) = MAINTENANCE.lock() {
+                        *v = Seen::default();
+                    }
                     IN_PARK.store(false, Ordering::Release);
                     eprintln!("jetlink park watcher: {error}");
                 }
@@ -126,6 +167,17 @@ mod tests {
         assert!(!decide(true, true, 0.0, true), "engaged");
     }
 
+    #[test]
+    fn maintenance_checks_source_age_not_only_receipt() {
+        let now = Instant::now();
+        for stamp in [0, 500_000_000, 1_000_000_001] {
+            assert!(sample_time(now, 1_000_000_000, stamp).is_none());
+        }
+        assert_eq!(
+            sample_time(now, 1_000_000_000, 900_000_000),
+            now.checked_sub(Duration::from_millis(100))
+        );
+    }
     #[test]
     fn both_messages_must_be_fresh() {
         let now = Instant::now();

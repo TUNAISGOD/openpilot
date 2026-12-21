@@ -171,7 +171,7 @@ fn select_internal(repository: &Path, key: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn fresh_jetlink_status() -> serde_json::Value {
+pub(crate) fn fresh_jetlink_status() -> serde_json::Value {
     jetlink_status::read_fresh(Path::new(jetlink_status::LINK_STATUS), monotonic())
 }
 

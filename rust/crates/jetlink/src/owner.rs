@@ -1,3 +1,4 @@
+pub mod maintenance;
 use crate::{
     contract::{self, Identity},
     fault::{Diagnostics, FrameTrace},
@@ -395,7 +396,17 @@ fn serve(
     let mut diagnostics =
         RuntimeDiagnostics::new("jetlinkd", 1.0).with_peak_metric("usb_exchange_ms");
     let mut aux_logged = None::<Instant>;
+    let maintenance = if backend.jetson_peer()
+        && backend.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA
+    {
+        maintenance::listener(path)
+    } else {
+        None
+    };
     while !stop.load(Ordering::Acquire) {
+        if let Some(request) = maintenance::requested(&maintenance, generation) {
+            return maintenance::hold(request, ready, stop, crate::park::maintenance_parked);
+        }
         scheduling.update(onroad);
         let (mut stream, _) = match listener.accept() {
             Ok(pair) => pair,
@@ -433,6 +444,15 @@ fn serve(
                 let mut shared: Option<crate::shared_input::Reader> = None;
                 let mut first_request = true;
                 while !stop.load(Ordering::Acquire) {
+                    if let Some(request) = maintenance::requested(&maintenance, generation) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return maintenance::hold(
+                            request,
+                            ready,
+                            stop,
+                            crate::park::maintenance_parked,
+                        );
+                    }
                     scheduling.update(onroad);
                     let loop_started = Instant::now();
                     let cpu_started = thread_cpu_ms();

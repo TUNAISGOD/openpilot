@@ -19,7 +19,13 @@ pub(super) async fn run(context: &mut Context, body: &Value) -> Result<Reply, Fa
         Action::Branches => super::git_branch::list(context).await,
         Action::Checkout => super::git_checkout::checkout(context, body).await,
         Action::Log => super::git_log::run(context, body).await,
-        Action::Pull => super::git_pull::run(context).await,
+        Action::Pull => {
+            super::git_pull::run(
+                context,
+                matches!(body.get("jetson_update"), Value::Bool(true)),
+            )
+            .await
+        }
         Action::RemoteAdd => super::git_remote::change(context, body, true).await,
         Action::RemoteSet => super::git_remote::change(context, body, false).await,
         Action::Reset => super::git_reset::reset(context, body).await,

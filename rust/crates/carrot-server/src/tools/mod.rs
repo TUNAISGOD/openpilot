@@ -25,6 +25,7 @@ mod git_summary;
 mod group;
 pub mod http;
 pub mod info;
+mod jetson_pull;
 pub mod runner;
 pub mod service;
 pub(crate) mod shell;
