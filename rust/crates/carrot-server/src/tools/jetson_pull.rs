@@ -32,6 +32,8 @@ const PARK_DOWNLOADED: &str =
 const NEEDS_DOWNLOAD: &str = "NEEDS_DOWNLOAD";
 const BASE: &str =
     "젯슨 보류 · 검증된 기존 모델과 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
+const NEED_LS2: &str =
+    "젯슨 설치 보류 · P단 정차 중 LS2 Nav v2 A0로 변경하고 CCNC 연결 후 다시 시도하세요.";
 const FAIL: &str = "젯슨 업데이트 미확인 · 재부팅 전 젯슨 연결과 서비스 상태를 확인하세요.";
 const INVALID: &str = "젯슨 보류 · 배포 목록 또는 서명 형식 오류";
 const PACKAGE: &str = "젯슨 보류 · 설치 파일 다운로드 또는 SHA-256 검증 실패";
@@ -45,7 +47,7 @@ fn failure(message: &'static str, updated: bool) -> Outcome {
         return ("unknown", FAIL);
     }
     match message {
-        PARK | PARK_DOWNLOADED | BASE => ("deferred", message),
+        PARK | PARK_DOWNLOADED | BASE | NEED_LS2 => ("deferred", message),
         _ => ("failed", message),
     }
 }
@@ -140,21 +142,28 @@ fn usb(link: &serde_json::Value, signed_r2: bool) -> Check<(r2::Baseline, Ipv4Ad
     if !signed_r2 && baseline.id != jetson_pick::LS2_ID {
         return Err(BASE);
     }
-    let ip = link["telemetry"]["carrot_health"]["addresses"]
+    Ok((baseline, usb_ip(link)?))
+}
+
+fn usb_ip(link: &serde_json::Value) -> Check<Ipv4Addr> {
+    link["telemetry"]["carrot_health"]["addresses"]
         .as_array()
         .ok_or(BASE)?
         .iter()
         .filter_map(|e| e["address"].as_str()?.parse::<Ipv4Addr>().ok())
         .find(|ip| matches!(ip.octets(), [192, 168, 60, 2..=254]))
-        .ok_or(BASE)?;
-    Ok((baseline, ip))
+        .ok_or(BASE)
 }
 
-fn peer(signed_r2: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
+fn peer(signed_r2: bool, probe: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
     if !r2::parked() {
         return Err(PARK);
     }
-    let session = usb(&crate::egpu_library::fresh_jetlink_status(), signed_r2)?;
+    let link = crate::egpu_library::fresh_jetlink_status();
+    if signed_r2 && probe && link["orin_nx4_mode"] == jetson_pick::R2_ID {
+        return Ok((r2::live_r2_probe(&link).ok_or(BASE)?, usb_ip(&link)?));
+    }
+    let session = usb(&link, signed_r2)?;
     if r2::live() != Some(session.0) {
         return Err(BASE);
     }
@@ -410,7 +419,8 @@ async fn install(
 ) -> Check<Outcome> {
     let _lock = r2::operation_lock().map_err(|_| FAIL)?;
     let signed_r2 = r.files[1].name == "nx4-parallax-px42102.tar.gz" && r.serial > 2;
-    let (original, ip) = peer(signed_r2)?;
+    let probe = matches!(source, Source::Pull(_)) && prepared_files.is_none();
+    let (original, ip) = peer(signed_r2, probe)?;
     if let Source::Parked(_, expected) = source {
         if !signed_r2 || original.id != expected {
             return Err(BASE);
@@ -422,7 +432,7 @@ async fn install(
         }
     };
     let unchanged = || {
-        if peer(signed_r2)? != (original, ip) {
+        if peer(signed_r2, probe)? != (original, ip) {
             return Err(BASE);
         }
         Ok(())
@@ -482,12 +492,16 @@ async fn install(
         if first != "READY" {
             return Err(reason(&first));
         }
-        if attempt == 0 {
+        // Public r2 may confirm ALREADY, never transfer bytes or enter HOLD.
+        if attempt == 0 || original.id == jetson_pick::R2_ID {
             drop(tx);
             timeout(Duration::from_secs(10), child.wait())
                 .await
                 .map_err(|_| FAIL)?
                 .map_err(|_| FAIL)?;
+            if original.id == jetson_pick::R2_ID {
+                return Err(NEED_LS2);
+            }
             match source {
                 Source::Pull(_) => return Err(NEEDS_DOWNLOAD),
                 Source::Parked(folder, _) => {
@@ -967,6 +981,19 @@ mod tests {
             data["files"][2]["size"] = size.into();
             assert!(parse(&data.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn r2_is_not_a_transfer_baseline_even_for_a_signed_release() {
+        let link = json!({"state":"ready","transport":"usb","peer":{"protocol":2,"carrot_host":"jetson"},
+          "generation":"0123456789abcdef0123456789abcdef","orin_hello_error":false,
+          "orin_nx4_local":true,"orin_nx4_mode":jetson_pick::R2_ID,"sha256":jetson_pick::R2_SHA,
+          "grid8_profile":jetson_pick::R2_ID,
+          "telemetry":{"carrot_health":{"severity":"ok","addresses":[{"address":"192.168.60.34"}]}}});
+        assert_eq!(usb_ip(&link).unwrap().octets(), [192, 168, 60, 34]);
+        assert_eq!(usb(&link, true), Err(BASE));
+        assert_eq!(usb(&link, false), Err(BASE));
+        assert_eq!(failure(NEED_LS2, false), ("deferred", NEED_LS2));
     }
 
     #[test]

@@ -287,6 +287,7 @@ pub struct ModelStatusWriter {
     path: std::path::PathBuf,
     next: f64,
     previous: Option<(bool, String, Option<&'static str>)>,
+    generation: String,
     profile: Option<Profile>,
 }
 impl ModelStatusWriter {
@@ -295,6 +296,7 @@ impl ModelStatusWriter {
             path: path.to_owned(),
             next: 0.0,
             previous: None,
+            generation: String::new(),
             profile: None,
         }
     }
@@ -325,7 +327,11 @@ impl ModelStatusWriter {
             .link_warning
             .filter(|warning| (0.0..LINK_WARNING_SECS).contains(&(now - warning.observed_at)));
         let current = (active, error, warning.map(|warning| warning.kind));
-        if self.previous.as_ref() == Some(&current) && self.profile == profile && now < self.next {
+        if self.previous.as_ref() == Some(&current)
+            && self.profile == profile
+            && self.generation == status.generation
+            && now < self.next
+        {
             return Ok(());
         }
         openpilot_jetlink::status::write(
@@ -338,6 +344,7 @@ impl ModelStatusWriter {
             }),
         )?;
         self.previous = Some(current);
+        self.generation.clone_from(&status.generation);
         self.profile = profile;
         // Coalesce repeated warnings on the usual heartbeat, but refresh by the
         // displayed event's expiry so a newer event of the same kind isn't hidden.
@@ -423,6 +430,9 @@ mod tests {
         assert_eq!(read_json(&path)["link_warning"]["frame_id"], 28221);
         writer.update(&status, "", 24.2).unwrap();
         assert!(read_json(&path)["link_warning"].is_null());
+        status.generation = "new-owner".into();
+        writer.update(&status, "", 24.25).unwrap();
+        assert_eq!(read_json(&path)["generation"], "new-owner");
     }
 
     #[test]

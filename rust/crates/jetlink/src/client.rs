@@ -1288,11 +1288,16 @@ impl<T: Transport> Client<T> {
     /// open without binding an engine or publishing a driving socket. A real
     /// disconnect (or entering Park) starts a fresh HELLO, never a hot loop.
     fn wait_for_base(&mut self, until_park: bool, stage: &str) -> Result<Identity, Error> {
+        self.wait_for_park(until_park, stage)?;
+        Err(Error::Closed) // a different selector needs a new greeting
+    }
+
+    fn wait_for_park(&mut self, until_park: bool, stage: &str) -> Result<(), Error> {
         self.report("loading", stage, None, None);
         loop {
             self.require_setup()?;
             if until_park && self.app.as_ref().is_some_and(AppSelection::parked) {
-                return Err(Error::Closed);
+                return Ok(());
             }
             let deadline = Deadline::after(Duration::from_secs(1))?;
             let seq = self.send(12, b"{}", deadline)?;
@@ -1484,7 +1489,21 @@ impl<T: Transport> Client<T> {
             // capability. Treat that as a failed parked setup as well.
             app.orin_key = Some(policy.id().into());
             app.parked_setup = parked;
-            let pick = crate::jetson_pick::grid8_pick(&app.cache, &hello, parked, policy)?;
+            let pick = match crate::jetson_pick::grid8_pick(&app.cache, &hello, parked, policy) {
+                // Switching away from base revoked its approval. If D arrived
+                // before the new HELLO, keep this transport alive on telemetry
+                // only. Never run a new policy until its full parked warmup.
+                Err(Error::Contract("park before changing the Orin model"))
+                    if policy == Grid8::NooV8R2 && !parked && !isolated =>
+                {
+                    self.wait_for_park(true, "nx4-wait-park")?;
+                    let app = self.app.as_mut().ok_or(Error::Closed)?;
+                    app.parked_setup = true;
+                    crate::jetson_pick::grid8_pick(&app.cache, &hello, app.parked(), policy)?
+                }
+                result => result?,
+            };
+            let app = self.app.as_ref().ok_or(Error::Closed)?;
             if policy == Grid8::NooV8R2
                 && (app.isolated_probe() != (hello[PROBE_KEY] == true)
                     || (app.isolated_probe() && !parked))
@@ -1510,18 +1529,25 @@ impl<T: Transport> Client<T> {
             if hello["carrot_source_commit"] == NX4_BASE && hello.get(NX4_LINK).is_none() {
                 crate::parallax::LocalBoot::set_active(&app.cache, None)?;
             }
-            let parked = app.parked();
             app.orin_key = Some(crate::jetson_pick::base_choice(&app.cache)?);
             // A cancelled load can finish on the host after the driver leaves
             // park. Do not replace a prior approval with that engine in motion.
-            if crate::selection::approved(&app.cache)?
-                .is_some_and(|old| hello["loaded"] != old.sha256)
+            if let Some(old) =
+                crate::selection::approved(&app.cache)?.filter(|old| hello["loaded"] != old.sha256)
             {
-                if !parked {
-                    return Err(Error::Contract("park before changing the Orin model"));
+                if !app.parked() {
+                    if old.sha256 != crate::jetson_pick::R2_SHA
+                        || hello["loaded"] != crate::jetson_pick::LS2_SHA
+                        || isolated
+                    {
+                        return Err(Error::Contract("park before changing the Orin model"));
+                    }
+                    self.wait_for_park(true, "nx4-wait-park")?;
                 }
-                app.parked_setup = true;
+                self.app.as_mut().ok_or(Error::Closed)?.parked_setup = true;
+                self.require_setup()?;
             }
+            let parked = self.app.as_ref().ok_or(Error::Closed)?.parked();
             let mut installed = if let Some(until) = restore_until {
                 self.require_upload()?;
                 self.wait_ls2_inventory(&payload, &mut hello, until)?;
@@ -1866,6 +1892,17 @@ impl<T: Transport> Client<T> {
         let mut packed = session.resting_packed()?;
         self.session = Some(session);
         if aux_offered && self.aux.is_some() && self.jetson_peer && self.transport.gadget() {
+            if !isolated
+                && nx4_ccnc(&hello)
+                && nx4_mode(&hello).is_some()
+                && (grid8 == Some(Grid8::NooV8R2)
+                    || self.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA)
+            {
+                // If LOAD is still outstanding, reconnect before warmup. A
+                // failure of this HUD model says nothing about Grid8 approval.
+                self.prepare_strip()
+                    .map_err(|error| Error::StripPreload(Box::new(error)))?;
+            }
             self.prepare_front()?;
         }
         self.ready = true;
@@ -1892,7 +1929,9 @@ impl<T: Transport> Client<T> {
             10
         };
         let mut forecast_seen = false;
-        for frame in 0..frames {
+        let mut retried = false;
+        let mut frame = 0;
+        while frame < frames {
             if parked_warmup {
                 self.require_upload()?;
             }
@@ -1909,6 +1948,14 @@ impl<T: Transport> Client<T> {
                 Deadline::after(Duration::from_secs(3))?,
                 !synthetic || frame == 0,
             );
+            if matches!(answer, Err(Error::SlowFrame)) && !retried {
+                // Retry one cold start, never use a late synthetic forecast
+                // or splice the old history into the qualification run.
+                retried = true;
+                forecast_seen = false;
+                frame = 0;
+                continue;
+            }
             if let Err(error) = answer {
                 if springbok_setup {
                     let app = self.app.as_ref().ok_or(Error::Closed)?;
@@ -1924,6 +1971,7 @@ impl<T: Transport> Client<T> {
             if synthetic && answer?[px::PREFIX] == 2. {
                 forecast_seen = true;
             }
+            frame += 1;
         }
         if parallax && parked_warmup && !forecast_seen {
             return Err(Error::Contract("Grid8 warmup produced no valid forecast"));
@@ -2081,9 +2129,15 @@ impl<T: Transport> Client<T> {
         if !self.ready || self.dead {
             return Err(Error::Closed);
         }
-        let deadline = if self.session_contract().grid8 == Some(Grid8::NooV8R2) {
-            // Bound the actual USB wait too, including synthetic warmup and reset.
-            Deadline(deadline.0.min(crate::now_ns().saturating_add(50_000_000)))
+        let r2 = self.session_contract().grid8 == Some(Grid8::NooV8R2);
+        let deadline = if r2 {
+            // Allow one complete late reply to drain. The separate 50 ms
+            // cutoff below retires the entire prefix and tail before IPC.
+            Deadline(
+                deadline
+                    .0
+                    .min(crate::now_ns().saturating_add(crate::runtime::FRAME_BUDGET_NS)),
+            )
         } else {
             deadline
         };
@@ -2216,6 +2270,19 @@ impl<T: Transport> Client<T> {
             wire::word(&response.payload, 0),
             wire::word(&response.payload, 4),
         );
+        // The signed r2 host resets its policy and returns a header-only
+        // INFER_FAILED on its own 50 ms timeout. Earlier failures, mismatched
+        // replies and partial reads are still fatal.
+        if r2
+            && answered == frame
+            && status == 3
+            && response.payload.len() == 20
+            && trace.peer_us == Some([0; 3])
+            && send_started.elapsed() >= crate::runtime::WARM_FRAME
+        {
+            deadline.remaining()?;
+            return Err(Error::SlowFrame);
+        }
         if status != 0 {
             let name = match status {
                 1 => "NOT_READY",
@@ -2271,10 +2338,10 @@ impl<T: Transport> Client<T> {
         }
         output.extend(values);
         self.session_contract().check_output(&output)?;
-        if self.session_contract().grid8 == Some(Grid8::NooV8R2)
-            && send_started.elapsed() >= Duration::from_millis(50)
-        {
-            return Err(Error::Deadline);
+        let elapsed = send_started.elapsed();
+        if r2 && elapsed >= crate::runtime::WARM_FRAME {
+            deadline.remaining()?;
+            return Err(Error::SlowFrame);
         }
         if let Some(session) = &mut self.grid8 {
             // Check the unfiltered tail on a queue clear, before discarding
@@ -2284,9 +2351,13 @@ impl<T: Transport> Client<T> {
                     return Err(Error::Contract("Grid8 queue reset retained a prediction"));
                 }
             } else {
-                let elapsed = send_started.elapsed().as_nanos() as u64;
                 let reply = session
-                    .finish(frame, packed[px::BASE] as u8, elapsed, &output)
+                    .finish(
+                        frame,
+                        packed[px::BASE] as u8,
+                        elapsed.as_nanos() as u64,
+                        &output,
+                    )
                     .ok_or(Error::Contract("Grid8 reply identity"))?;
                 if reply.forecast.is_none() {
                     output[px::PREFIX..].fill(0.);
@@ -2317,7 +2388,19 @@ impl<T: Transport> Client<T> {
         Ok(output)
     }
     fn sideband_allowed(&self, send_time: Duration) -> bool {
-        !self.jetson_peer || !self.transport.gadget() || send_time < crate::runtime::WARM_FRAME
+        if !self.jetson_peer || !self.transport.gadget() {
+            return true;
+        }
+        let session = self.session_contract();
+        // Leave about 25 ms for the Orin reply and 10 ms for local IPC.
+        let limit = if session.grid8 == Some(Grid8::NooV8R2)
+            || session.spec.sha256 == crate::jetson_pick::LS2_SHA
+        {
+            Duration::from_millis(15)
+        } else {
+            crate::runtime::WARM_FRAME
+        };
+        send_time < limit
     }
 }
 impl<T: Transport> Backend for Client<T> {
@@ -2380,7 +2463,8 @@ impl<T: Transport> Backend for Client<T> {
             // A failed parked load or warmup returns to V8 on the next
             // connection. Never charge a cancellation to a newer web pick.
             if let Some(app) = self.app.as_ref().filter(|app| {
-                app.parked_setup
+                !matches!(err, Error::StripPreload(_))
+                    && app.parked_setup
                     && app.orin_key.as_deref().and_then(Grid8::from_id).is_some()
                     && app.parked()
             }) {
@@ -2444,7 +2528,12 @@ impl<T: Transport> Backend for Client<T> {
         trace: &mut FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         let result = self.infer_inner(frame, warped, packed, deadline, reset, trace);
-        if result.is_err() {
+        if matches!(result, Err(Error::SlowFrame)) {
+            if let Some(session) = &mut self.grid8 {
+                session.reset();
+            }
+            self.last_frame = Some(frame);
+        } else if result.is_err() {
             trace.mark_failed();
             self.close();
         }
@@ -3049,7 +3138,21 @@ mod tests {
             }
         }
         assert!(client.sideband_allowed(Duration::from_micros(3195)));
+        assert!(client.sideband_allowed(Duration::from_micros(19830)));
         assert!(!client.sideband_allowed(Duration::from_micros(120809)));
+        for policy in [None, Some(Grid8::NooV8R2)] {
+            let spec = match policy {
+                Some(p) => p.spec()?,
+                None => crate::jetson_pick::ls2_spec()?,
+            };
+            client.session = Some(crate::session_contract::SessionContract::negotiated(
+                serde_json::to_value(spec)?,
+                wire::Version::V2,
+                policy,
+            )?);
+            assert!(client.sideband_allowed(Duration::from_micros(3195)));
+            assert!(!client.sideband_allowed(Duration::from_micros(19830)));
+        }
         Ok(())
     }
 

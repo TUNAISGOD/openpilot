@@ -19,6 +19,12 @@ struct Model<'a> {
     size: u64,
 }
 
+// Both verified NX4 runtimes ship this file. LOAD is a digest/size lookup,
+// never a camera image, an upload or permission to run a scoped BSD job.
+const STRIP_SHA: &str = "4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb";
+const STRIP_SIZE: usize = 146_119;
+const PRELOAD_TIMEOUT: Duration = Duration::from_secs(12);
+
 // The two files in device-inputs/recog. Never send arbitrary data from a
 // replaced asset or use a filename as proof of a prepared model.
 const MODELS: [Model<'static>; 2] = [
@@ -147,13 +153,36 @@ impl Session {
 }
 
 impl<T: Transport> Client<T> {
+    pub(super) fn prepare_strip(&mut self) -> Result<(), Error> {
+        // The first cached LOAD imports ORT in the same interpreter that
+        // serves USB. Complete it before modeld can submit a primary frame.
+        self.require_setup()?;
+        let payload = aux::encode(&json!({"sha256":STRIP_SHA,"nbytes":STRIP_SIZE}), &[])?;
+        let deadline = Deadline::after(PRELOAD_TIMEOUT)?;
+        let seq = self.send(aux::MSG_LOAD, &payload, deadline)?;
+        loop {
+            let msg = self.expect(aux::MSG_STATE, seq, deadline)?;
+            self.require_setup()?;
+            let (head, blob) = aux::decode(&msg.payload)?;
+            if head["sha256"] != STRIP_SHA || !blob.is_empty() {
+                return Err(Error::Contract("invalid StripNet setup reply"));
+            }
+            match head["state"].as_str() {
+                Some("loading") => continue,
+                // Leave feature activation and retries to the ordinary hub.
+                Some("ready" | "failed" | "need_upload") => return Ok(()),
+                _ => return Err(Error::Contract("unexpected StripNet setup state")),
+            }
+        }
+    }
+
     pub(super) fn prepare_front(&mut self) -> Result<(), Error> {
         let root = std::env::var_os("OPENPILOT_BASEDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/data/openpilot".into());
         let dir = root.join("openpilot/selfdrive/carrot/xiaoge/assets/recog");
         let params = Path::new("/data/params/d");
-        let deadline = Deadline::after(Duration::from_secs(12))?;
+        let deadline = Deadline::after(PRELOAD_TIMEOUT)?;
         self.prepare_front_models(&MODELS, &dir, params, deadline)
     }
 
@@ -300,11 +329,13 @@ mod tests {
     #[derive(Default)]
     struct Wire {
         sent: Vec<Vec<u8>>,
+        send_deadline: Option<Deadline>,
         replies: VecDeque<Message>,
         after_send: Option<Box<dyn Fn(u32) + Send>>,
     }
     impl Transport for Wire {
-        fn send(&mut self, bytes: &[u8], _: Deadline) -> Result<(), Error> {
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+            self.send_deadline = Some(deadline);
             let header = Header::decode(bytes[..32].try_into().unwrap())?;
             assert_eq!(header.sequence as usize, self.sent.len() + 1);
             self.sent
@@ -348,6 +379,38 @@ mod tests {
             },
             payload,
         }
+    }
+
+    #[test]
+    fn preinstalled_strip_load_is_drained_before_primary_without_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        for state_name in ["ready", "need_upload", "failed", "loading"] {
+            let mut client = Client::app(Wire::default(), dir.path().into());
+            client
+                .transport
+                .replies
+                .push_back(state(1, STRIP_SHA, state_name));
+            if state_name == "loading" {
+                client
+                    .transport
+                    .replies
+                    .push_back(state(1, STRIP_SHA, "ready"));
+            }
+            let start = crate::now_ns();
+            client.prepare_strip().unwrap();
+            assert!(client.transport.send_deadline.unwrap().0 >= start + 12_000_000_000);
+            assert!(client.transport.replies.is_empty());
+            assert_eq!(client.transport.sent.len(), 1);
+            let (head, blob) = aux::decode(&client.transport.sent[0]).unwrap();
+            assert_eq!(head, json!({"sha256":STRIP_SHA,"nbytes":146119}));
+            assert!(blob.is_empty());
+        }
+        let mut client = Client::app(Wire::default(), dir.path().into());
+        client
+            .transport
+            .replies
+            .push_back(state(1, MODELS[0].sha, "ready"));
+        assert!(client.prepare_strip().is_err());
     }
 
     fn fixture<'a>(dir: &Path, data: &[u8], sha: &'a str) -> (Client<Wire>, Model<'a>) {

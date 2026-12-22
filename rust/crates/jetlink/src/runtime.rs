@@ -72,7 +72,7 @@ enum Complete {
     Connected(Box<Model>),
     Inferred {
         model: Box<Model>,
-        output: Box<DrivingPrediction>,
+        output: Option<Box<DrivingPrediction>>,
         frame: u32,
         completed_ns: u64,
         stages: Stages,
@@ -124,6 +124,8 @@ pub struct FrameInput {
     pub source_sof: u64,
     pub prepare_only: bool,
     pub camera_ready: bool,
+    /// Local history boundary only. Observation mode alone cannot distinguish R from P.
+    pub reverse: bool,
     pub desire: [f32; 8],
     pub traffic: [f32; 2],
     pub action: [f32; 2],
@@ -201,6 +203,7 @@ pub struct Runtime {
     selected_sha: String,
     grid8: Option<(Grid8, u64)>,
     grid8_current: bool,
+    r2_reverse: bool,
     abandoned: bool,
     path: PathBuf,
     transition: Transition,
@@ -262,6 +265,7 @@ impl Runtime {
             selected_sha: contract::SHA256.into(),
             grid8: None,
             grid8_current: false,
+            r2_reverse: false,
             abandoned: false,
             path: path.to_owned(),
             transition: Transition::default(),
@@ -323,12 +327,10 @@ impl Runtime {
             }
         }
     }
-    fn lost(&mut self, error: impl std::fmt::Display) {
+    fn retire(&mut self, error: impl std::fmt::Display) {
         self.status.lane_audit = None;
         self.status.parallax = None;
-        if self.grid8.take().is_some() {
-            self.navigation_model = false;
-        }
+        self.status.validated = false;
         self.grid8_current = false;
         let active = self.status.decision.source == Source::Jetlink;
         let active_frame = self
@@ -351,12 +353,49 @@ impl Runtime {
         self.shadow_streak = 0;
         self.speed.clear();
         self.status.decision = self.transition.update(false, self.controls, Outcome::Lost);
+    }
+    fn retry_delay(&self) -> Duration {
+        // Only poll the local owner socket. Its USB reconnect/backoff is
+        // independent and a newly ready Jetson must qualify from fresh data.
+        if self.jetson_peer {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+    fn lost(&mut self, error: impl std::fmt::Display) {
+        if self.status.decision.source == Source::Native && self.pending.is_none() {
+            // No active handoff to attribute. Do not keep refreshing an
+            // idle, disconnected owner's generation and latency in the HUD.
+            self.status.generation.clear();
+            self.status.frame = 0;
+            self.status.execution_ms = 0.;
+        }
+        self.retire(error);
+        if self.grid8.take().is_some() {
+            self.navigation_model = false;
+        }
         self.cancel();
         self.model = None;
         self.identity = None;
         self.abandoned = true;
-        self.retry_at = Instant::now() + Duration::from_secs(5);
+        self.retry_at = Instant::now() + self.retry_delay();
         // A cancelled worker is drained before any new work is submitted.
+    }
+    fn retire_r2_frame(&mut self) {
+        // Keep active-loss notification and the supervisor's disengagement
+        // fault. Only the local RPC and the USB owner survive this handoff.
+        if self.status.decision.source == Source::Jetlink {
+            self.status.delay_mono_time = crate::now_ns();
+            self.diagnostics.record(self.trace, "primary_slow", None);
+        }
+        self.retire(Error::SlowFrame);
+        if let Some(pending) = self.pending.as_mut() {
+            pending.handed_off = true;
+        }
+        if let Some(model) = self.model.as_mut() {
+            model.adapter.reset();
+        }
     }
     fn warn_link(&mut self, kind: &'static str, frame_id: u32, execution_ms: Option<f64>) {
         self.status.link_warning = Some(LinkWarning {
@@ -392,8 +431,12 @@ impl Runtime {
                 None
             }
             Ok(Complete::Connected(model)) => {
-                self.status.link_warning = None;
+                // A fast socket reconnect must not shorten or renew the HUD
+                // warning. Its original timestamp determines the expiry.
+                self.r2_reverse = false;
                 self.status.delay_mono_time = 0;
+                self.status.frame = 0;
+                self.status.execution_ms = 0.;
                 self.jetson_peer = model.client.jetson_peer;
                 self.status.generation = crate::rpc::encode_generation(model.client.generation);
                 self.identity = Some(model.client.identity.clone());
@@ -421,7 +464,7 @@ impl Runtime {
                 None
             }
             Ok(Complete::Inferred {
-                model,
+                mut model,
                 output,
                 frame,
                 completed_ns,
@@ -440,6 +483,25 @@ impl Runtime {
                 let sent_by = pending.source;
                 let late_standby = standby && completed_ns > pending.standby_deadline().0;
                 let discard = pending.handed_off || late_standby;
+                let on_time = self.started.elapsed() < WARM_FRAME;
+                if self.grid8_profile() == Some(Grid8::NooV8R2)
+                    && (discard
+                        || output.is_none()
+                        || elapsed >= WARM_FRAME
+                        || (sent_by == Source::Jetlink && !on_time))
+                {
+                    model.adapter.reset();
+                    self.model = Some(model);
+                    if !pending.handed_off {
+                        self.retire_r2_frame();
+                    }
+                    return None;
+                }
+                // A retired r2 reply can leave this same RPC connected. Only
+                // a matched, usable result can clear its diagnostic.
+                if self.grid8_profile() == Some(Grid8::NooV8R2) {
+                    self.detail.clear();
+                }
                 if late_standby {
                     self.handoff_to_standby();
                 } else if !discard
@@ -512,7 +574,7 @@ impl Runtime {
                         .is_some_and(|p| self.selected_sha == p.model())
                     && frame == self.frame
                     && elapsed < WARM_FRAME
-                    && self.started.elapsed() < WARM_FRAME;
+                    && on_time;
                 self.status.parallax = if self.grid8_current {
                     model.adapter.policy
                 } else {
@@ -528,13 +590,13 @@ impl Runtime {
                 if discard {
                     None
                 } else {
-                    Some(*output)
+                    output.map(|prediction| *prediction)
                 }
             }
             Err(error) => {
                 if self.connecting {
                     self.detail = error.to_string().chars().take(240).collect();
-                    self.retry_at = Instant::now() + Duration::from_secs(5);
+                    self.retry_at = Instant::now() + self.retry_delay();
                 } else if self
                     .pending
                     .as_ref()
@@ -619,6 +681,7 @@ impl Runtime {
             source_sof,
             prepare_only,
             camera_ready,
+            reverse,
             desire,
             traffic,
             action,
@@ -683,23 +746,14 @@ impl Runtime {
                 Err(error) => self.lost(error),
             }
         }
-        if self.status.decision.source == Source::Jetlink
-            && self.model.as_ref().is_some_and(|model| model.client.dead())
-        {
+        if self.model.as_ref().is_some_and(|model| model.client.dead()) {
             self.lost(Error::Closed);
-            self.status.validated = false;
             return;
         }
-        let ready = self
-            .model
-            .as_ref()
-            .is_some_and(|model| !model.client.dead())
-            && camera_ready
-            && self.small_runs >= 3
-            && self.pending.is_none();
-        // P gear, lost calibration and missing time-aligned motion are never
-        // camera samples for r2. Keep the connection, fall back to native and
-        // require RESET_QUEUES on the first fully qualified camera pair.
+        let ready =
+            self.model.is_some() && camera_ready && self.small_runs >= 3 && self.pending.is_none();
+        // Mode-zero r2 observation still needs real synchronized cameras,
+        // calibration and fresh motion. Reset after any missing pair.
         let r2 = self.grid8_profile() == Some(Grid8::NooV8R2);
         let (r2_sample, legacy_sample) = if r2 {
             (
@@ -727,9 +781,12 @@ impl Runtime {
         let Some(mut model) = self.model.take() else {
             return;
         };
-        if self.status.decision.reset_required {
+        // A contiguous R -> D (or R -> N -> D) sequence has no camera
+        // gap. Drop reverse history before packing the first non-R sample.
+        if self.status.decision.reset_required || (r2 && self.r2_reverse && !reverse) {
             model.adapter.reset();
         }
+        self.r2_reverse = r2 && reverse;
         // A camera gap (`prepare_only`) is not a reason to restart the peer
         // model. carrot's model.py runs the full recurrent graph for each
         // received pair and lets the gap show in pose validity. Resetting here
@@ -926,7 +983,9 @@ impl Runtime {
                 });
             match self.results.recv_timeout(wait) {
                 Ok(result) => Ok(Some(result)),
-                Err(mpsc::RecvTimeoutError::Timeout) if standby => {
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if standby || self.grid8_profile() == Some(Grid8::NooV8R2) =>
+                {
                     // Check once more for a worker completion racing the
                     // timeout. The worker timestamp enforces the original cutoff.
                     match self.results.try_recv() {
@@ -949,14 +1008,26 @@ impl Runtime {
                     || (self.grid8.is_some() && self.grid8_receipt().is_none())
                 {
                     self.trace.stage("frame_deadline_or_identity");
-                    self.frame_failed(Error::Deadline);
+                    if self.grid8_profile() == Some(Grid8::NooV8R2)
+                        && self.status.frame == self.frame
+                        && self.grid8_current
+                        && self.deadline.remaining().is_ok()
+                    {
+                        self.retire_r2_frame();
+                    } else {
+                        self.frame_failed(Error::Deadline);
+                    }
                     native
                 } else {
                     output
                 }
             }
             Ok(None) if self.deadline.remaining().is_ok() => {
-                self.handoff_to_standby();
+                if standby {
+                    self.handoff_to_standby();
+                } else {
+                    self.retire_r2_frame();
+                }
                 native
             }
             Ok(None) | Err(_) => {
@@ -993,9 +1064,13 @@ impl Runtime {
                 || (self.grid8_current && frame_start.elapsed() >= WARM_FRAME))
         {
             self.trace.stage("publication_deadline");
-            self.diagnostics
-                .record(self.trace, "primary_failed", Some(&Error::Deadline));
-            self.lost("Jetlink publication exceeded its frame budget");
+            if self.grid8_profile() == Some(Grid8::NooV8R2) && self.deadline.remaining().is_ok() {
+                self.retire_r2_frame();
+            } else {
+                self.diagnostics
+                    .record(self.trace, "primary_failed", Some(&Error::Deadline));
+                self.lost("Jetlink publication exceeded its frame budget");
+            }
             return false;
         }
         !(self.status.decision.loss_latched && crate::now_ns() > self.deadline.0)
@@ -1063,10 +1138,11 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Option<Complete>, Er
                 let replied = Instant::now();
                 trace.stage("parse");
                 let output = Box::new(model.adapter.parse(&values, deadline)?);
-                Ok::<_, Error>((output, replied))
+                Ok::<_, Error>((Some(output), replied))
             })();
             let (output, replied) = match parsed {
                 Ok(output) => output,
+                Err(Error::SlowFrame) => (None, Instant::now()),
                 Err(error) => {
                     diagnostics.record(trace, "primary_failed", Some(&error));
                     return Err(error);
@@ -1177,6 +1253,7 @@ mod tests {
                     source_sof: 0,
                     prepare_only: false,
                     camera_ready,
+                    reverse: false,
                     desire: [0.; 8],
                     traffic: [0.; 2],
                     action: [0.; 2],
@@ -1261,7 +1338,7 @@ mod tests {
     fn complete(model: Box<Model>, frame: u32, completed_ns: u64, elapsed_ms: u64) -> Complete {
         Complete::Inferred {
             model,
-            output: Box::new(prediction(PEER)),
+            output: Some(Box::new(prediction(PEER))),
             frame,
             completed_ns,
             stages: Stages {
@@ -1270,6 +1347,187 @@ mod tests {
                 roundtrip: Duration::from_millis(elapsed_ms),
                 parse: Duration::ZERO,
             },
+        }
+    }
+
+    #[test]
+    fn idle_r2_owner_eof_reconnects_without_waiting_for_a_drive_frame() {
+        let mut test = TestRuntime::new();
+        let (mut old, peer) = model();
+        old.client.session.grid8 = Some(Grid8::NooV8R2);
+        test.runtime.connecting = true;
+        test.runtime.collect(Ok(Complete::Connected(old)), false);
+        test.runtime.status.execution_ms = 38.76;
+        drop(peer);
+        test.begin(FRAME, false);
+        assert!(test.runtime.model.is_none());
+        assert_eq!(test.runtime.grid8_profile(), None);
+        assert!(test.runtime.status.generation.is_empty());
+        assert_eq!(test.runtime.status.execution_ms, 0.);
+        assert!(test.runtime.retry_at <= Instant::now() + Duration::from_millis(250));
+        assert!(!test.fault_exists());
+        test.runtime.retry_at = Instant::now();
+        test.begin(FRAME + 1, false);
+        assert!(matches!(test.work.try_recv(), Ok(Work::Connect(_))));
+        let (mut next, _peer) = model();
+        next.client.session.spec = crate::jetson_pick::ls2_spec().unwrap();
+        next.client.generation = [9; 16];
+        test.results.send(Ok(Complete::Connected(next))).unwrap();
+        test.begin(FRAME + 2, false);
+        assert_eq!(test.runtime.selected_sha(), crate::jetson_pick::LS2_SHA);
+        assert_eq!(
+            test.runtime.status.generation,
+            crate::rpc::encode_generation([9; 16])
+        );
+        assert!(!test.runtime.status.validated);
+    }
+
+    #[test]
+    fn r2_joins_in_park_keeps_history_in_drive_and_resets_once_after_reverse() {
+        use crate::{
+            parallax::{Motion, SideSampler},
+            px420_wire as px,
+        };
+        let mut test = TestRuntime::new();
+        let (mut model, _peer) = model();
+        let profile = Grid8::NooV8R2;
+        model.client.session = crate::session_contract::SessionContract::negotiated(
+            serde_json::to_value(profile.spec().unwrap()).unwrap(),
+            crate::wire::Version::V2,
+            Some(profile),
+        )
+        .unwrap();
+        model.adapter = Adapter::for_session(&model.client.session).unwrap();
+        test.runtime.connecting = true;
+        test.runtime.collect(Ok(Complete::Connected(model)), false);
+        test.runtime.small_runs = 3;
+        let receipt = test.runtime.grid8;
+        let mut side = SideSampler::default();
+        let join = SpeedGate::JOIN_FRAMES as u32;
+        for index in 0..=join + 6 {
+            let frame = FRAME + index;
+            let reverse = (join + 3..=join + 4).contains(&index);
+            let drive = index >= join + 2 && !reverse;
+            let motion = Motion {
+                mode: if drive { 2 } else { 0 },
+                speed: 0.,
+                curvature: 0.,
+                left: false,
+                right: false,
+                left_blindspot: false,
+                right_blindspot: false,
+                frame,
+                eof: u64::from(frame) * 50_000_000,
+            };
+            test.runtime.begin_with_parallax(
+                FrameInput {
+                    controls: ControlState {
+                        join_allowed: !drive,
+                        warm_join: false,
+                    },
+                    frame,
+                    source_sof: motion.eof - 1,
+                    camera_ready: true,
+                    reverse,
+                    prepare_only: false,
+                    desire: [0.; 8],
+                    traffic: [1., 0.],
+                    action: [0.; 2],
+                    navigation: [0.; 47],
+                    navigation_mode: 1,
+                    speed: 0.,
+                    route_id: 0,
+                    route_changed_ns: 0,
+                },
+                |_| Ok(()),
+                || {
+                    side.sample(
+                        motion,
+                        &[0; 4],
+                        [2, 2, 2],
+                        [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                    )
+                },
+            );
+            let Work::Infer {
+                mut model, packed, ..
+            } = test.work.try_recv().unwrap()
+            else {
+                panic!("expected a synchronized r2 frame");
+            };
+            assert_eq!(packed[px::BASE], f32::from(motion.mode));
+            assert_eq!(packed[px::ROUTE], 0.);
+            if index > join {
+                assert_eq!(model.adapter.reset_next(), index == join + 5);
+            }
+            model
+                .adapter
+                .parse(&vec![0.; px::REPLY], Deadline::after(WARM_FRAME).unwrap())
+                .unwrap();
+            test.results
+                .send(Ok(complete(model, frame, crate::now_ns(), 28)))
+                .unwrap();
+            if index >= join {
+                assert!(test.runtime.finish(None).is_some());
+                assert_eq!(test.runtime.status.decision.phase, Phase::Active);
+                assert_eq!(test.runtime.status.execution_ms, 28.);
+                assert_eq!(test.runtime.status.frame, frame);
+                assert_eq!(test.runtime.grid8_receipt(), receipt);
+                assert!(
+                    test.runtime.status.parallax.is_none() && test.runtime.grid8_scene().is_none()
+                );
+            }
+        }
+        assert!(!test.fault_exists());
+    }
+
+    #[test]
+    fn r2_control_cutoff_retires_the_prefix_but_preserves_the_rpc_for_reset() {
+        for wait in [false, true] {
+            let mut test = TestRuntime::new();
+            test.activate();
+            test.submit(FRAME, FRAME_BUDGET_NS);
+            let (mut model, _peer) = model();
+            model.client.session.grid8 = Some(Grid8::NooV8R2);
+            model.adapter.policy = Some(crate::parallax::Action {
+                mode: 2,
+                acceleration: 0.2,
+                curvature: 0.003,
+                should_stop: false,
+            });
+            let runtime = &mut test.runtime;
+            runtime.cancel = Some(model.client.cancel_handle().unwrap());
+            runtime.jetson_peer = true;
+            runtime.selected_sha = Grid8::NooV8R2.model().into();
+            runtime.grid8 = Some((Grid8::NooV8R2, 123));
+            runtime.status.validated = true;
+            runtime.started = Instant::now() - WARM_FRAME;
+            let result = complete(model, FRAME, crate::now_ns(), 50);
+            if wait {
+                assert!(runtime.finish(None).is_none());
+                assert!(runtime.pending.as_ref().unwrap().handed_off);
+                assert!(runtime.collect(Ok(result), false).is_none());
+            } else {
+                test.results.send(Ok(result)).unwrap();
+                assert!(runtime.finish(None).is_none());
+            }
+            assert!(runtime.grid8_receipt().is_none() && runtime.grid8_noo().is_none());
+            assert!(runtime.status.parallax.is_none() && !runtime.status.validated);
+            assert_eq!(runtime.status.decision.source, Source::Native);
+            assert_eq!(runtime.grid8_profile(), Some(Grid8::NooV8R2));
+            assert!(runtime.model.as_ref().unwrap().adapter.reset_next());
+            assert!(runtime.cancel.is_some() && !runtime.abandoned);
+            assert_ne!(runtime.status.delay_mono_time, 0);
+            assert!(!runtime.detail.is_empty());
+            let handoff = runtime.status.handoff_mono_time;
+            let recovered = runtime.model.take().unwrap();
+            test.submit(FRAME + 1, FRAME_BUDGET_NS);
+            let result = complete(recovered, FRAME + 1, crate::now_ns(), 28);
+            assert!(test.runtime.collect(Ok(result), false).is_some());
+            assert!(test.runtime.detail.is_empty());
+            assert_eq!(test.runtime.status.handoff_mono_time, handoff);
+            assert_eq!(test.runtime.status.decision.source, Source::Native);
+            assert!(test.fault_exists());
         }
     }
 
@@ -1352,6 +1610,7 @@ mod tests {
                     source_sof: 0,
                     prepare_only: false,
                     camera_ready: true,
+                    reverse: false,
                     desire: [0.; 8],
                     traffic: [1., 0.],
                     action: [0.; 2],
@@ -1543,11 +1802,19 @@ mod tests {
         }
         test.runtime.lost(Error::Deadline);
         assert_eq!(test.runtime.status.link_warning.unwrap().execution_ms, None);
+        let warning = test.runtime.status.link_warning.unwrap();
+        let handoff = test.runtime.status.handoff_mono_time;
+        assert_ne!(handoff, 0);
         test.runtime.retry_at = Instant::now();
         test.begin(28182, false);
         assert!(matches!(test.work.try_recv(), Ok(Work::Connect(_))));
         test.runtime.collect(Ok(Complete::Connected(model)), false);
-        assert!(test.runtime.status.link_warning.is_none());
+        let retained = test.runtime.status.link_warning.unwrap();
+        assert_eq!(retained.observed_at, warning.observed_at);
+        assert_eq!(retained.frame_id, warning.frame_id);
+        assert_eq!(retained.kind, "unstable");
+        assert_eq!(test.runtime.status.handoff_mono_time, handoff);
+        assert!(test.fault_exists());
     }
 
     #[test]

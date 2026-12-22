@@ -9,6 +9,7 @@ use std::{
 };
 pub const MAX_PACKET: usize = 1 << 20;
 pub const REQUEST_BYTES: usize = 29;
+pub(crate) const SLOW_FRAME: u8 = b'S';
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub ready: bool,
@@ -227,7 +228,22 @@ impl ProxyClient {
         Some(slot.camera_mut())
     }
     pub fn dead(&self) -> bool {
-        self.stream.is_none()
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let Some(stream) = &self.stream else {
+            return true;
+        };
+        // The owner expires an idle modeld socket after one second. During
+        // camera qualification no inference may run to discover the EOF.
+        let mut fds = [PollFd::new(stream, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .is_ok_and(|n| n != 0)
+            && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
     }
     pub fn cancel_handle(&self) -> Result<UnixStream, Error> {
         Ok(self.stream.as_ref().ok_or(Error::Closed)?.try_clone()?)
@@ -253,7 +269,7 @@ impl ProxyClient {
         trace: &mut crate::fault::FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         let result = self.infer_inner(frame, warped, packed, deadline, reset, trace);
-        if result.is_err() {
+        if result.is_err() && !matches!(result, Err(Error::SlowFrame)) {
             trace.mark_failed();
             self.close();
         }
@@ -297,6 +313,14 @@ impl ProxyClient {
         trace.stage("ipc_receive");
         let reply = recv_packet(stream, deadline)?;
         trace.stage("ipc_validate");
+        if self.session.grid8 == Some(crate::px420_wire::Profile::NooV8R2)
+            && reply.len() == 21
+            && reply[0] == SLOW_FRAME
+            && reply[1..17] == self.generation
+            && reply[17..21] == frame.to_le_bytes()
+        {
+            return Err(Error::SlowFrame);
+        }
         if reply.len() != 21 + self.session.spec.reply_count()? * 4
             || reply[0] != b'R'
             || reply[1..17] != self.generation

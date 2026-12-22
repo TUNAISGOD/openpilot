@@ -48,6 +48,7 @@ pub fn motion(
     wide: FrameMeta,
     now: f64,
     mode: u8,
+    r2: bool,
 ) -> Option<Motion> {
     // controlsState.curvature and carControl.currentCurvature are written
     // from the same measured curvature on each controlsd tick.
@@ -70,7 +71,7 @@ pub fn motion(
     {
         return None;
     }
-    sample(inputs.car, inputs.control, main, mode)
+    sample(inputs.car, inputs.control, main, mode, r2)
 }
 
 fn sample(
@@ -78,15 +79,26 @@ fn sample(
     cc: car_control::Reader<'_>,
     main: FrameMeta,
     mode: u8,
+    r2: bool,
 ) -> Option<Motion> {
+    use car_state::GearShifter::{Drive, Neutral, Park, Reverse};
+    let driving = match cs.get_gear_shifter().ok()? {
+        Drive => true,
+        Park | Neutral | Reverse if r2 => false,
+        _ => return None,
+    };
     let mut speed = cs.get_v_ego();
+    // Grid8 takes a nonnegative speed. Never turn reverse motion into a
+    // forward driving request, even with stale enabled/longActive bits.
+    if !driving && speed.is_finite() {
+        speed = speed.max(0.);
+    }
     if (-0.002..0.).contains(&speed) && cs.get_standstill() && cs.get_v_ego_raw() == 0. {
         speed = 0.;
     }
     let curvature = cc.get_current_curvature();
     if !cs.get_can_valid()
         || cs.get_can_timeout()
-        || cs.get_gear_shifter().ok()? != car_state::GearShifter::Drive
         || !speed.is_finite()
         || speed < 0.
         || !curvature.is_finite()
@@ -102,7 +114,25 @@ fn sample(
         }
         _ => return None,
     };
-    let requested = selected
+    let requested = selected && control_allowed(cs, cc);
+    Some(Motion {
+        mode: if requested { mode } else { 0 },
+        speed,
+        curvature,
+        left: cs.get_left_blinker(),
+        right: cs.get_right_blinker(),
+        left_blindspot: cs.get_left_blindspot(),
+        right_blindspot: cs.get_right_blindspot(),
+        frame: main.frame_id,
+        eof: main.timestamp_eof,
+    })
+}
+
+/// Shared by PX selection and the independent r2 NOO route/readout.
+pub fn control_allowed(cs: car_state::Reader<'_>, cc: car_control::Reader<'_>) -> bool {
+    cs.get_can_valid()
+        && !cs.get_can_timeout()
+        && cs.get_gear_shifter() == Ok(car_state::GearShifter::Drive)
         && cc.get_enabled()
         && cc.get_long_active()
         && !cs.get_gas_pressed()
@@ -119,18 +149,7 @@ fn sample(
                     .get_type()
                     .is_ok_and(|t| t != car_state::button_event::Type::Cancel)
             })
-        });
-    Some(Motion {
-        mode: if requested { mode } else { 0 },
-        speed,
-        curvature,
-        left: cs.get_left_blinker(),
-        right: cs.get_right_blinker(),
-        left_blindspot: cs.get_left_blindspot(),
-        right_blindspot: cs.get_right_blindspot(),
-        frame: main.frame_id,
-        eof: main.timestamp_eof,
-    })
+        })
 }
 
 #[cfg(test)]
@@ -156,6 +175,7 @@ mod tests {
                 cc.reborrow_as_reader(),
                 FrameMeta::default(),
                 2,
+                false,
             )
             .unwrap();
             assert_eq!((m.left, m.right), (bits & 1 != 0, bits & 2 != 0));
@@ -166,7 +186,14 @@ mod tests {
             assert_eq!(m.mode, 0);
         }
         cs.set_can_timeout(true);
-        assert!(sample(cs.into_reader(), cc.into_reader(), FrameMeta::default(), 2).is_none());
+        assert!(sample(
+            cs.into_reader(),
+            cc.into_reader(),
+            FrameMeta::default(),
+            2,
+            false
+        )
+        .is_none());
     }
 
     #[test]
@@ -192,7 +219,8 @@ mod tests {
         ] {
             cs.set_parallax_auto_state(section);
             let car = cs.reborrow_as_reader();
-            let motion = sample(car, cc.reborrow_as_reader(), FrameMeta::default(), 3).unwrap();
+            let motion =
+                sample(car, cc.reborrow_as_reader(), FrameMeta::default(), 3, false).unwrap();
             let request = Request::new(motion.mode, car);
             assert_eq!(request.wire_mode().unwrap_or(0), wire);
             if wire != 0 {
@@ -208,9 +236,15 @@ mod tests {
             .get(0)
             .set_type(car_state::button_event::Type::Cancel);
         assert_eq!(
-            sample(cs.into_reader(), cc.into_reader(), FrameMeta::default(), 3)
-                .unwrap()
-                .mode,
+            sample(
+                cs.into_reader(),
+                cc.into_reader(),
+                FrameMeta::default(),
+                3,
+                false
+            )
+            .unwrap()
+            .mode,
             0
         );
     }
@@ -236,6 +270,7 @@ mod tests {
                 control.reborrow_as_reader(),
                 frame,
                 3,
+                false,
             )
         };
         for (state, mode) in [(0, 0), (2, 0), (1, 3)] {
@@ -264,6 +299,64 @@ mod tests {
     }
 
     #[test]
+    fn r2_observes_park_neutral_reverse_without_a_policy_request() {
+        use car_state::GearShifter::{Drive, Neutral, Park, Reverse, Unknown};
+        let mut car = Builder::new_default();
+        let mut control = Builder::new_default();
+        let mut cs = car.init_root::<car_state::Builder>();
+        let mut cc = control.init_root::<car_control::Builder>();
+        cs.set_can_valid(true);
+        cs.set_parallax_connection(17);
+        cc.set_enabled(true);
+        cc.set_long_active(true);
+        let frame = FrameMeta {
+            frame_id: 42,
+            timestamp_eof: 1234,
+            ..Default::default()
+        };
+        let query = |cs: &car_state::Builder<'_>, mode, r2| {
+            sample(
+                cs.reborrow_as_reader(),
+                cc.reborrow_as_reader(),
+                frame,
+                mode,
+                r2,
+            )
+        };
+        for mode in 0..=3 {
+            cs.set_carrot_cruise(if mode == 3 { 0 } else { 1 });
+            cs.set_parallax_auto_state(if mode == 3 { 1 } else { 0 });
+            for gear in [Park, Reverse, Neutral, Drive] {
+                cs.set_gear_shifter(gear);
+                cs.set_v_ego(if gear == Reverse { -1.5 } else { 0. });
+                let m = query(&cs, mode, true).unwrap();
+                assert_eq!(
+                    control_allowed(cs.reborrow_as_reader(), cc.reborrow_as_reader()),
+                    gear == Drive
+                );
+                assert_eq!((m.frame, m.eof, m.speed), (42, 1234, 0.));
+                if gear == Drive {
+                    assert_eq!(m.mode, mode);
+                } else {
+                    assert!(query(&cs, mode, false).is_none());
+                    assert_eq!(m.mode, 0);
+                    assert!(Request::new(m.mode, cs.reborrow_as_reader())
+                        .wire_mode()
+                        .is_none());
+                }
+            }
+        }
+        cs.set_gear_shifter(Unknown);
+        assert!(query(&cs, 3, true).is_none());
+        cs.set_gear_shifter(Park);
+        cs.set_v_ego(f32::NEG_INFINITY);
+        assert!(query(&cs, 3, true).is_none());
+        cs.set_v_ego(0.);
+        cs.set_can_timeout(true);
+        assert!(query(&cs, 3, true).is_none());
+    }
+
+    #[test]
     fn manual_policy_requires_carrot_cruise_and_normal_control_permissions() {
         let mut car = Builder::new_default();
         let mut control = Builder::new_default();
@@ -279,6 +372,7 @@ mod tests {
                 control.reborrow_as_reader(),
                 FrameMeta::default(),
                 mode,
+                false,
             )
             .map(|motion| motion.mode)
         };
@@ -300,5 +394,17 @@ mod tests {
         }
         assert_eq!(query(&cs, &cc, 0), Some(0));
         assert_eq!(query(&cs, &cc, 4), None);
+        for flag in 0..5 {
+            cs.set_gas_pressed(flag == 0);
+            cs.set_brake_pressed(flag == 1);
+            cs.set_steering_pressed(flag == 2);
+            cc.set_enabled(flag != 3);
+            cc.set_long_active(flag != 4);
+            assert!(!control_allowed(
+                cs.reborrow_as_reader(),
+                cc.reborrow_as_reader()
+            ));
+            assert_eq!(query(&cs, &cc, 2), Some(0));
+        }
     }
 }

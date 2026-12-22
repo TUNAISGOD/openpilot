@@ -464,16 +464,19 @@ pub fn run(
                 extra_frame.metadata,
                 process::monotonic(),
                 mode,
+                r2,
             )
             .map(|motion| (mode, motion))
         };
-        // NOO v8 reads the independent motion inputs even with PX disabled.
-        // No mode-zero packet can authorize a PX proposal.
+        // The r2 prefix can contain a map steering correction even with PX
+        // disabled. Require control permission for the route and readout,
+        // but keep the synchronized base-model history in observation mode.
         let noo_motion = noo_v8.then(parallax_motion).flatten();
+        let noo_allowed = !r2 || parallax::control_allowed(sources.car, sources.control);
         let speed = noo_motion.map_or(0., |(_, motion)| motion.speed);
         let nav = grid8_navigation
             .update(noo_v8, speed)
-            .filter(|_| noo_motion.is_some());
+            .filter(|_| noo_motion.is_some() && noo_allowed);
         let (peer_navigation, navigation_mode) = if noo_v8 {
             (nav.as_ref().map_or([0.; 47], |n| n.command), 1)
         } else {
@@ -487,6 +490,9 @@ pub fn run(
                 source_sof: frame.metadata.timestamp_sof,
                 prepare_only: dropped.prepare_only,
                 camera_ready: calibration.seen() && !runtime.uses_usb(),
+                reverse: r2
+                    && sources.car.get_gear_shifter()
+                        == Ok(openpilot_cereal::car_capnp::car_state::GearShifter::Reverse),
                 desire,
                 traffic,
                 action: [lateral as f32, longitudinal as f32],

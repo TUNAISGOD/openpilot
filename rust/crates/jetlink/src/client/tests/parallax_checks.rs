@@ -257,6 +257,217 @@ fn grid8_compact_response_crosses_real_owner_proxy_socket() {
 }
 
 #[test]
+fn interrupted_strip_preload_closes_before_warmup_without_rejecting_r2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let r2 = grid::Profile::NooV8R2;
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    selection::remember(cache, &jetson_pick::ls2_spec().unwrap()).unwrap();
+    let mut client = usb(
+        cache,
+        nx4_peer(r2.id()),
+        serde_json::to_value(r2.spec().unwrap()).unwrap(),
+        grid::REPLY,
+        true,
+    );
+    client.set_aux(Arc::new(crate::aux::Hub::default()));
+    // HELLO and model ready, then EOF with the AUX load outstanding.
+    client.transport.replies.truncate(2);
+    assert!(matches!(client.connect(), Err(Error::StripPreload(_))));
+    assert!(client.transport.closed && !client.ready);
+    assert_eq!(client.transport.sent.len(), 3);
+    let header = Header::decode(client.transport.sent[2][..32].try_into().unwrap()).unwrap();
+    assert_eq!(header.kind, crate::aux::MSG_LOAD);
+    assert!(!px::profile(cache).failed);
+    assert_eq!(
+        selection::approved(cache).unwrap(),
+        Some(jetson_pick::ls2_spec().unwrap())
+    );
+}
+
+#[test]
+fn unapproved_r2_waits_in_drive_then_qualifies_in_park_on_the_same_usb() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let r2 = grid::Profile::NooV8R2;
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    selection::remember(cache, &jetson_pick::ls2_spec().unwrap()).unwrap();
+    let mut client = usb(
+        cache,
+        nx4_peer(r2.id()),
+        serde_json::to_value(r2.spec().unwrap()).unwrap(),
+        grid::REPLY,
+        true,
+    );
+    qualify_after_return_to_park(&mut client, 37);
+    assert_eq!(px::profile(cache).current_id, Some(r2.id()));
+    assert_eq!(
+        selection::approved(cache).unwrap(),
+        Some(r2.spec().unwrap())
+    );
+}
+
+#[test]
+fn ls2_return_from_r2_waits_for_park_before_replacing_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    selection::remember(cache, &Grid8::NooV8R2.spec().unwrap()).unwrap();
+    std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+    let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    let mut client = v8_ls2(cache, peer, true);
+    qualify_after_return_to_park(&mut client, 10);
+    assert_eq!(
+        selection::approved(cache).unwrap(),
+        Some(jetson_pick::ls2_spec().unwrap())
+    );
+}
+
+fn qualify_after_return_to_park(client: &mut Client<AppWire>, warmup: usize) {
+    let status = client.status.clone();
+    // The selector was switched while parked. D is selected before the
+    // new HELLO and remains so for a STATE roundtrip.
+    let parked = std::sync::atomic::AtomicBool::new(false);
+    client.app.as_mut().unwrap().parked = Arc::new(move || {
+        use std::sync::atomic::Ordering;
+        if status.lock().unwrap()["telemetry"]["carrot_health"]["age_s"] == 0. {
+            parked.store(true, Ordering::Release);
+        }
+        parked.load(Ordering::Acquire)
+    });
+    for msg in client.transport.replies.iter_mut().skip(1) {
+        msg.header.sequence += 1;
+    }
+    client
+        .transport
+        .replies
+        .insert(1, json_reply(13, 2, json!({"carrot_health":{"age_s":0.}})));
+    client.connect().unwrap();
+    assert_eq!(client.transport.sent.len(), 3 + warmup);
+    assert_eq!(packet(&client.transport.sent[1]).0, 12);
+    assert_eq!(packet(&client.transport.sent[2]).0, 3);
+    assert!(!client.transport.closed);
+}
+
+#[test]
+fn r2_slow_replies_drain_and_reset_without_dropping_the_owner_or_socket() {
+    use std::sync::{atomic::Ordering, Mutex};
+    struct Delayed {
+        wire: AppWire,
+        resets: Arc<Mutex<Vec<u32>>>,
+    }
+    impl Transport for Delayed {
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+            let header = Header::decode(bytes[..32].try_into().unwrap())?;
+            if header.kind == 8 && wire::word(bytes, 36) & 1 != 0 {
+                self.resets.lock().unwrap().push(header.sequence);
+            }
+            self.wire.send(bytes, deadline)
+        }
+        fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+            let msg = self.wire.receive(deadline)?;
+            if msg.header.sequence == 77 {
+                // A transport timeout with no complete response is fatal.
+                assert!(deadline.remaining()? <= Duration::from_millis(150));
+                return Err(Error::Deadline);
+            }
+            if matches!(msg.header.sequence, 3 | 73 | 75) {
+                std::thread::sleep(Duration::from_millis(55));
+                deadline.remaining()?;
+            }
+            Ok(msg)
+        }
+        fn close(&mut self) {
+            self.wire.close();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let r2 = grid::Profile::NooV8R2;
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    let mut wire = usb(
+        cache,
+        nx4_peer(r2.id()),
+        serde_json::to_value(r2.spec().unwrap()).unwrap(),
+        grid::REPLY,
+        true,
+    )
+    .transport;
+    for msg in wire.replies.iter_mut().skip(2) {
+        msg.header.sequence += 1;
+    }
+    // One cold synthetic frame, then a complete new 37-frame warmup.
+    wire.replies.insert(2, reply(3, 0, 0, &[0.; grid::REPLY]));
+    for frame in 0..=36 {
+        let mut row = [0.; grid::REPLY];
+        if matches!(frame, 31 | 32) {
+            row[grid::PREFIX..grid::ACTION_END].copy_from_slice(&[2., -0.5, 0.002, 0.]);
+            row[grid::ACTION_END..grid::ACTION_END + 5].copy_from_slice(&[0., 5., 10., 15., 20.]);
+        }
+        wire.replies.push_back(if frame == 34 {
+            reply(41 + frame, frame, 3, &[])
+        } else {
+            reply(41 + frame, frame, 0, &row)
+        });
+    }
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let mut client = Client::app(
+        Delayed {
+            wire,
+            resets: resets.clone(),
+        },
+        cache.into(),
+    );
+    client.app.as_mut().unwrap().parked = Arc::new(|| true);
+    let path = cache.join("owner.sock");
+    let mut server = crate::owner::Server::spawn(client, &path).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !server.ready.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < until,
+            "{}",
+            server.error.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut proxy = crate::rpc::ProxyClient::connect(&path).unwrap();
+    let warped = vec![0; contract::WARPED_BYTES];
+    let mut packed = proxy.session.resting_packed().unwrap();
+    for frame in 0..36 {
+        warmup_motion(&mut packed, frame);
+        if frame < 31 {
+            packed[grid::BASE] = 0.;
+        }
+        let result = proxy.infer(
+            frame,
+            &warped,
+            &packed,
+            Deadline::after(Duration::from_millis(145)).unwrap(),
+            frame == 0,
+        );
+        match frame {
+            31 => assert_eq!(result.unwrap()[grid::PREFIX], 2.),
+            32 | 34 => assert!(matches!(result, Err(Error::SlowFrame))),
+            _ => assert!(result.unwrap()[grid::PREFIX..].iter().all(|x| *x == 0.)),
+        }
+        assert!(!proxy.dead());
+        assert!(server.ready.load(Ordering::Acquire));
+    }
+    // Cold start, retry, synthetic clear, first P frame, both late replies.
+    assert_eq!(*resets.lock().unwrap(), [3, 4, 40, 41, 74, 76]);
+    warmup_motion(&mut packed, 36);
+    let deadline = Deadline::after(Duration::from_millis(145)).unwrap();
+    // serve must release the cancellation duplicate before Server::stop.
+    assert!(matches!(
+        proxy.infer(36, &warped, &packed, deadline, false),
+        Err(Error::Closed)
+    ));
+    assert!(proxy.dead());
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
 fn r2_cannot_borrow_the_split_inventory_or_saved_approval() {
     let profile = Grid8::NooV8R2;
     let spec = serde_json::to_value(profile.spec().unwrap()).unwrap();

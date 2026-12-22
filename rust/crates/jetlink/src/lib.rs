@@ -46,6 +46,12 @@ pub enum Error {
     Peer(String),
     #[error("Jetlink deadline exceeded")]
     Deadline,
+    /// A complete, matched r2 reply was drained after the control cutoff.
+    /// No model output is available, but the stream is still synchronized.
+    #[error("Jetlink r2 frame missed the control deadline")]
+    SlowFrame,
+    #[error("StripNet preload: {0}")]
+    StripPreload(#[source] Box<Error>),
     #[error("Jetlink session closed")]
     Closed,
     #[error(transparent)]

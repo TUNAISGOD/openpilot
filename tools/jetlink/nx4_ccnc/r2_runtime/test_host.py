@@ -115,6 +115,26 @@ class Host:
     reply, tail = self.request(body, raw)
     assert reply[1] == ok and len(tail) == 2 and b'test' in tail[-1]
 
+  def observation(self, samples):
+    # The USB protocol carries mode and motion, not the gear. Replay
+    # contiguous camera exposures with no route or PX request through the
+    # actual r2 session, then authorize one D tick and withdraw it immediately.
+    before = self.engine.device_state.reset.call_count
+    for i, (body, raw) in enumerate(samples[6:]):  # recording frames 20..53
+      request = bytearray(body[:replay.MIN_SIZE])
+      head = np.frombuffer(request, '<f4', replay.PIXELS, replay.HEADER.size + replay.CAMERA_BYTES)
+      head[replay.BASE] = 2 if i == 32 else 0
+      head[replay.BASE + 1] = head[replay.SPEED] = 0
+      head[replay.ROUTE:] = 0
+      (_, status, gpu, _, _), tail = self.request(request, raw)
+      assert status == self.p.Status.OK and gpu == 100 and len(tail) == 1
+      row, = tail
+      if i == 32:
+        assert row[2066] == 2
+      else:
+        assert not row[2066:].any()
+    assert self.engine.device_state.reset.call_count == before + 1
+
 
 def check_install_probe(bundle, root, raw):
   # Load the exact PX421 server entry point used on the Jetson. Exercise the
@@ -177,6 +197,7 @@ def main():
         assert host.clear.call_count == 20
         assert [call.args for call in host.clear.call_args_list] == [
           (host.engine.inputs[name].device_ptr, 4, host.engine.stream) for name in replay.NAV_STATE] * 10
+        host.observation(samples)
         host.negative(samples)
       finally:
         host.loaded.policy.close()

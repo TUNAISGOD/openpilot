@@ -261,7 +261,8 @@ mod tests {
 
 fn error_kind(error: &Error) -> &'static str {
     match error {
-        Error::Deadline => "deadline",
+        Error::Deadline | Error::SlowFrame => "deadline",
+        Error::StripPreload(error) => error_kind(error),
         Error::Closed => "closed",
         Error::Io(error)
             if matches!(

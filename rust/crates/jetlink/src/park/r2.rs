@@ -60,6 +60,11 @@ pub struct Baseline {
 
 // PX421 and NOO v8 share the same SHA. Both negotiated identities must agree.
 pub fn verified(link: &Value, private: bool) -> Option<Baseline> {
+    // An active public r2 is never a maintenance, lease or restore baseline.
+    identify(link, private).filter(|b| private || b.id != NooV8R2.id())
+}
+
+fn identify(link: &Value, private: bool) -> Option<Baseline> {
     if link["state"] != "ready"
         || link["transport"] != "usb"
         || link["peer"]["protocol"] != 2
@@ -76,7 +81,7 @@ pub fn verified(link: &Value, private: bool) -> Option<Baseline> {
         "base" if link["grid8_profile"].is_null() && link["sha256"] == LS2_SHA => LS2_ID,
         mode => {
             let profile = Profile::from_id(mode)?;
-            if !(matches!(profile, Px421 | NooV8) || private && profile == NooV8R2)
+            if !matches!(profile, Px421 | NooV8 | NooV8R2)
                 || link["grid8_profile"] != profile.id()
                 || link["sha256"] != profile.model()
             {
@@ -108,7 +113,16 @@ impl Baseline {
 pub fn live() -> Option<Baseline> {
     let now = now_ns() as f64 / 1e9;
     let link = status::read_fresh(Path::new(status::LINK_STATUS), now);
-    let b = verified(&link, false)?;
+    confirmed(verified(&link, false)?, now)
+}
+
+/// For the signed SSH version query only. Never arms a return or takes a lease.
+pub fn live_r2_probe(link: &Value) -> Option<Baseline> {
+    let b = identify(link, false).filter(|b| b.id == NooV8R2.id())?;
+    confirmed(b, now_ns() as f64 / 1e9)
+}
+
+fn confirmed(b: Baseline, now: f64) -> Option<Baseline> {
     (parked()
         && b.validated(&status::read_fresh(Path::new(status::MODEL_STATUS), now))
         && parallax::return_ready(Path::new(NORMAL), b.id, false).is_ok())
@@ -304,7 +318,18 @@ mod tests {
         next["orin_nx4_mode"] = NooV8R2.id().into();
         next["sha256"] = NooV8R2.model().into();
         assert!(verified(&next, false).is_none());
+        let probe = identify(&next, false).unwrap();
+        assert_eq!(probe.id, NooV8R2.id());
+        model["grid8_profile"] = NooV8R2.id().into();
+        model["sha256"] = NooV8R2.model().into();
+        assert!(!probe.validated(&model));
+        model["generation"] = next["generation"].clone();
+        assert!(probe.validated(&model));
+        let mut wrong_sha = next.clone();
+        wrong_sha["sha256"] = NooV8.model().into();
+        assert!(identify(&wrong_sha, false).is_none());
         next["isolated_r2_check"] = true.into();
+        assert!(identify(&next, false).is_none());
         assert_eq!(verified(&next, true).unwrap().id, NooV8R2.id());
     }
 

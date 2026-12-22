@@ -259,10 +259,11 @@ impl Session {
         self.pending = None;
     }
 
-    /// Explicitly clear all five r2 feedback queues across a dropped camera tick.
+    /// A retired reply clears last, so even a contiguous camera tick must
+    /// reset all five remote queues. The first-frame guard still applies.
     pub fn needs_camera_reset(&self, frame: u32, packed: &[f32]) -> bool {
         self.profile == Profile::NooV8R2
-            && self.last.is_some_and(|(prev, time, _)| {
+            && self.last.is_none_or(|(prev, time, _)| {
                 prev.checked_add(1) != Some(frame)
                     || !packed.get(BASE + 6..BASE + 10).is_some_and(|limbs| {
                         counter(limbs)

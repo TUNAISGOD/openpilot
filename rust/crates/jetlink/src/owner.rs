@@ -178,13 +178,25 @@ fn infer_request_traced(
     let link = Deadline::after(FRAME_TIMEOUT)?;
     let exchange_started = Instant::now();
     trace.stage("peer_exchange");
-    let output = backend.infer_traced(frame, warped, &packed, link, payload[29] == 1, trace)?;
+    let result = backend.infer_traced(frame, warped, &packed, link, payload[29] == 1, trace);
     let exchange = exchange_started.elapsed();
     trace.stage("owner_output_validation");
-    backend.session_contract().check_output(&output)?;
+    let (kind, output) = match result {
+        Err(Error::SlowFrame)
+            if backend.session_contract().grid8 == Some(crate::px420_wire::Profile::NooV8R2) =>
+        {
+            // A local receipt only. Never synthesize a zero driving prediction.
+            (rpc::SLOW_FRAME, Vec::new())
+        }
+        result => {
+            let output = result?;
+            backend.session_contract().check_output(&output)?;
+            (b'R', output)
+        }
+    };
     deadline.remaining()?;
     let mut response = Vec::with_capacity(21 + output.len() * 4);
-    response.push(b'R');
+    response.push(kind);
     response.extend(generation);
     response.extend(frame.to_le_bytes());
     for value in output {
@@ -294,6 +306,12 @@ impl Server {
                     &worker_connection,
                     &failures,
                 );
+                // A post-reply selector change exits serve before its normal
+                // per-client cleanup. Release the cancellation clone now so
+                // modeld sees EOF without waiting for the manager to stop us.
+                if let Ok(mut slot) = worker_connection.lock() {
+                    slot.take();
+                }
                 if let Err(error) = &result {
                     if let Ok(mut slot) = worker_error.lock() {
                         *slot = error.to_string().chars().take(240).collect();
