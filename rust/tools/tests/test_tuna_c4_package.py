@@ -163,13 +163,121 @@ class TUNAReleaseTest(unittest.TestCase):
         self.assertEqual(package.git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}").stdout.strip(), b"tuna/TUNA-RUST")
 
     def test_release_download_waits_for_early_network(self):
-        with mock.patch.object(installer.subprocess, "run") as run:
-            installer.download_release(self.workspace / "sample", 123, self.manifest["url"])
-        args = run.call_args.args[0]
-        self.assertIn("--retry-all-errors", args)
-        self.assertGreater(int(args[args.index("--retry") + 1]), 1)
-        self.assertEqual(args[args.index("--proto-redir") + 1], "=https")
-        self.assertLess(run.call_args.kwargs["timeout"], 900)
+        archive = self.workspace / "sample"
+        codes = iter([6, 7, 18, 28, 0])
+
+        def attempt(cmd, timeout):
+            self.assertLess(timeout, 900)
+            self.assertNotIn("--retry", cmd)
+            self.assertEqual(cmd[cmd.index("--proto-redir") + 1], "=https")
+            code = next(codes)
+            self.assertEqual("-C" in cmd, code in (28, 0))
+            if code == 18:
+                archive.write_bytes(b"partial")
+            return subprocess.CompletedProcess(cmd, code)
+
+        with mock.patch.object(installer.subprocess, "run", side_effect=attempt), mock.patch("time.sleep") as sleep:
+            installer.download_release(archive, 123, self.manifest["url"])
+        self.assertEqual(sleep.call_count, 4)
+        self.assertEqual(archive.read_bytes(), b"partial")
+        with mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess([], 6)) as run, \
+                mock.patch("time.monotonic", side_effect=[0, 54]), self.assertRaises(subprocess.CalledProcessError):
+            installer.download_release(archive, 123, self.manifest["url"])
+        run.assert_called_once()
+
+    def test_resume_restarts_only_after_range_failure(self):
+        archive = self.workspace / "sample"
+        for code in (33, 36, 22, 23):
+            archive.write_bytes(b"part")
+            with mock.patch.object(installer.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], code), subprocess.CompletedProcess([], 0),
+            ]) as run:
+                if code in (33, 36):
+                    installer.download_release(archive, 123, self.manifest["url"])
+                    self.assertFalse(archive.exists())
+                    self.assertNotIn("-C", run.call_args_list[1].args[0])
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        installer.download_release(archive, 123, self.manifest["url"])
+                    self.assertEqual(archive.read_bytes(), b"part")
+                    run.assert_called_once()
+                args = run.call_args_list[0].args[0]
+                self.assertEqual(args[args.index("-C") + 1], "-")
+
+    def download_fixture(self, data):
+        download = self.store / "download"
+        download.mkdir()
+        (download / "target.sha256").write_text(self.manifest["archive"]["sha256"] + "\n")
+        path = download / package.ARCHIVE
+        path.write_bytes(data)
+        return path
+
+    def test_main_resumes_partial_with_exact_space_and_reuses_pending(self):
+        content = (self.output / package.ARCHIVE).read_bytes()
+        archive = self.download_fixture(content[:20])
+        required = len(content) - 20 + sum(e["size"] for e in self.manifest["binaries"].values())
+        argv = ["helper", "prepare", "--root", str(self.root)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(shutil, "disk_usage") as usage:
+            usage.return_value.free = required - 1
+            with self.assertRaisesRegex(package.PackageError, "insufficient space"):
+                installer.main()
+            usage.return_value.free = required
+            def resume(path, size, url):
+                self.assertEqual(path.read_bytes(), content[:20])
+                self.assertEqual(size, len(content))
+                with path.open("ab") as f:
+                    f.write(content[20:])
+            with mock.patch.object(installer, "download_release", side_effect=resume) as download:
+                self.assertEqual(installer.main(), 0)
+                self.assertFalse(archive.parent.exists())
+                self.download_fixture(b"leftover")
+                self.assertEqual(installer.main(), 0)
+                self.assertFalse(archive.parent.exists())
+                download.assert_called_once()
+
+    def test_full_download_checks_digest_and_survives_local_staging_failure(self):
+        content = (self.output / package.ARCHIVE).read_bytes()
+        archive = self.download_fixture(b"!" + content[1:])
+        def prepare():
+            return installer.prepare(self.root, self.store, self.release, self.data)
+        with self.assertRaisesRegex(package.PackageError, "SHA-256"):
+            prepare()
+        self.assertFalse(archive.parent.exists())
+        self.download_fixture(content)
+        with mock.patch.object(installer, "unpack_package", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            prepare()
+        self.assertEqual(archive.read_bytes(), content)
+        with mock.patch.object(installer, "sync_move", side_effect=OSError("I/O")), self.assertRaises(OSError):
+            prepare()
+        self.assertEqual(archive.read_bytes(), content)
+        self.assertFalse((archive.parent / "bin").exists())
+        prepare()
+        self.assertFalse(archive.parent.exists())
+
+    def test_changed_target_and_unsafe_or_oversized_cache_never_resume(self):
+        external = self.workspace / "external"
+        external.write_bytes(b"untouched")
+        archive = self.download_fixture(b"old")
+        marker = archive.parent / "target.sha256"
+        def check_empty(path, size, url):
+            self.assertFalse(installer.exists(path))
+            raise OSError("offline")
+        with mock.patch.object(installer, "download_release", side_effect=check_empty):
+            for kind in ("target", "marker", "archive", "oversized"):
+                if kind == "target":
+                    marker.write_text("0" * 64 + "\n")
+                elif kind == "marker":
+                    marker.unlink()
+                    marker.symlink_to(external)
+                elif kind == "archive":
+                    archive.symlink_to(external)
+                else:
+                    archive.write_bytes(b"!" * (self.manifest["archive"]["size"] + 1))
+                with self.assertRaisesRegex(OSError, "offline"):
+                    installer.prepare(self.root, self.store, self.release, self.data)
+                self.assertEqual(external.read_bytes(), b"untouched")
+                self.assertFalse(marker.is_symlink())
+                self.assertEqual(marker.read_text().strip(), self.manifest["archive"]["sha256"])
 
     def test_unrelated_assets_cannot_replace_a_tracked_lfs_pointer(self):
         key = "openpilot/selfdrive/carrot/web/assets/test.svg"

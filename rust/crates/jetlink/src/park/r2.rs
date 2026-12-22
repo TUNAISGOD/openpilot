@@ -35,15 +35,21 @@ pub fn operation_lock() -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn allowed(parked: bool, mode: io::Result<String>) -> bool {
-    parked && mode.is_ok_and(|mode| matches!(mode.as_str(), "0" | "0\n"))
+pub const MODE_BLOCKED: &str = "JetlinkMode!=0";
+
+fn mode_zero(mode: io::Result<String>) -> bool {
+    mode.is_ok_and(|mode| matches!(mode.as_str(), "0" | "0\n"))
+}
+
+pub fn park_status() -> (bool, &'static str) {
+    if !mode_zero(fs::read_to_string("/data/params/d/JetlinkMode")) {
+        return (false, MODE_BLOCKED);
+    }
+    super::maintenance_park_status()
 }
 
 pub fn parked() -> bool {
-    allowed(
-        super::maintenance_parked(),
-        fs::read_to_string("/data/params/d/JetlinkMode"),
-    )
+    park_status().0
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -303,12 +309,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_mode_motion_and_nonzero_mode_are_rejected() {
-        assert!(allowed(true, Ok("0".into())));
-        assert!(!allowed(false, Ok("0".into())));
-        assert!(!allowed(true, Err(io::ErrorKind::NotFound.into())));
+    fn missing_and_nonzero_modes_are_rejected() {
+        assert!(mode_zero(Ok("0".into())));
+        assert!(mode_zero(Ok("0\n".into())));
+        assert!(!mode_zero(Err(io::ErrorKind::NotFound.into())));
         for mode in ["", "1", "2", "0x0", "off"] {
-            assert!(!allowed(true, Ok(mode.into())));
+            assert!(!mode_zero(Ok(mode.into())));
         }
     }
 

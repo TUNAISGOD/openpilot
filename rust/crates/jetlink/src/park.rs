@@ -37,10 +37,15 @@ static MAINTENANCE: std::sync::Mutex<Seen> = std::sync::Mutex::new(Seen {
     car: None,
     selfdrive: None,
 });
-pub fn maintenance_parked() -> bool {
-    MAINTENANCE
+pub fn maintenance_park_status() -> (bool, &'static str) {
+    let reason = MAINTENANCE
         .lock()
-        .is_ok_and(|seen| seen.parked(Instant::now()))
+        .map_or("park-lock", |seen| seen.reason(Instant::now()));
+    (reason == "OK", reason)
+}
+
+pub fn maintenance_parked() -> bool {
+    maintenance_park_status().0
 }
 
 static IN_PARK: AtomicBool = AtomicBool::new(false);
@@ -63,14 +68,37 @@ struct Seen {
 }
 
 impl Seen {
-    fn parked(&self, now: Instant) -> bool {
+    fn reason(&self, now: Instant) -> &'static str {
         let fresh = |at: Instant| now.saturating_duration_since(at) < FRESH;
-        match (self.car, self.selfdrive) {
-            (Some((car_at, park, standstill, v_ego)), Some((selfdrive_at, engaged))) => {
-                fresh(car_at) && fresh(selfdrive_at) && decide(park, standstill, v_ego, engaged)
-            }
-            _ => false,
+        let (car_at, park, standstill, v_ego) = match self.car {
+            Some(v) => v,
+            None => return "carState 없음/무효",
+        };
+        if !fresh(car_at) {
+            return "carState 지연(>=500ms)";
         }
+        let (selfdrive_at, engaged) = match self.selfdrive {
+            Some(v) => v,
+            None => return "selfdriveState 없음/무효",
+        };
+        if !fresh(selfdrive_at) {
+            return "selfdriveState 지연(>=500ms)";
+        }
+        if decide(park, standstill, v_ego, engaged) {
+            "OK"
+        } else if !park {
+            "P단 아님"
+        } else if !standstill {
+            "standstill=false"
+        } else if engaged {
+            "주행 보조 활성"
+        } else {
+            "|vEgo|>=0.01"
+        }
+    }
+
+    fn parked(&self, now: Instant) -> bool {
+        self.reason(now) == "OK"
     }
 }
 
@@ -195,5 +223,32 @@ mod tests {
         seen.selfdrive = Some((now, false));
         seen.car = Some((old, true, true, 0.0));
         assert!(!seen.parked(now), "stale carState");
+    }
+
+    #[test]
+    fn reason_names_each_blocking_signal() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(1);
+        let mut seen = Seen::default();
+        assert_eq!(seen.reason(now), "carState 없음/무효");
+        seen.car = Some((old, true, true, 0.0));
+        assert_eq!(seen.reason(now), "carState 지연(>=500ms)");
+        seen.car = Some((now, true, true, 0.0));
+        assert_eq!(seen.reason(now), "selfdriveState 없음/무효");
+        seen.selfdrive = Some((old, false));
+        assert_eq!(seen.reason(now), "selfdriveState 지연(>=500ms)");
+        seen.selfdrive = Some((now, false));
+        assert_eq!(seen.reason(now), "OK");
+        seen.car = Some((now, false, true, 0.0));
+        assert_eq!(seen.reason(now), "P단 아님");
+        seen.car = Some((now, true, false, 0.0));
+        assert_eq!(seen.reason(now), "standstill=false");
+        seen.car = Some((now, true, true, 0.02));
+        assert_eq!(seen.reason(now), "|vEgo|>=0.01");
+        seen.car = Some((now, true, true, f32::NAN));
+        assert_eq!(seen.reason(now), "|vEgo|>=0.01");
+        seen.car = Some((now, true, true, 0.0));
+        seen.selfdrive = Some((now, true));
+        assert_eq!(seen.reason(now), "주행 보조 활성");
     }
 }

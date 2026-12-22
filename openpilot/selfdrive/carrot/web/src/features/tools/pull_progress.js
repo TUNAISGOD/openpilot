@@ -19,6 +19,8 @@ const labels = {
   unpaired: ["연동되지 않음", "Not paired", "未配对"],
   unknown: ["상태 확인 필요", "Status unavailable", "状态未知"],
   safety: ["P단과 전원을 유지해 주세요.", "Keep the vehicle in Park and power on.", "请保持 P 挡和供电。"],
+  downloadingSafety: ["주행 중에는 다운로드와 파일 검증만 진행합니다. 설치하려면 P단에 정차하세요.", "Only files are downloaded and verified while driving. Park before installing.", "下载期间仅保存文件，安装需在 P 挡进行。"],
+  retry: ["이어하기 / 재시도", "Resume / Retry", "继续 / 重试"],
   hide: ["최소화", "Minimize", "最小化"], close: ["닫기", "Close", "关闭"],
   resume: ["업데이트 현황 보기", "View update progress", "查看更新进度"],
   offline: ["연결이 끊겼습니다. 도구에서 업데이트 상태를 다시 확인하세요.", "Connection lost. Check the update in Tools.", "连接中断，请在工具中检查更新状态。"],
@@ -51,10 +53,17 @@ export function pullView(job, lang = "ko") {
   const comma = device("comma", job.comma_update, job.done && !result.ok ? "failed" : "checking");
   const jetson = device("jetson", job.jetson_progress, result.jetson_pending ? "deferred" : "waiting");
   const issue = [comma, jetson].some(d => d.state === "error") || result.jetson_pending || (job.done && !result.ok);
-  const note = job.disconnected ? t("offline") : !finished ? t("safety") : issue ?
+  const canRetry = Boolean(finished && issue && !job.disconnected &&
+    [comma.phase, jetson.phase].some(p => p === "deferred" || p === "failed"));
+  // Jetson verification also runs after USB transfer, when Park is mandatory.
+  const onlyDownloading =
+    (["downloading", "verifying"].includes(comma.phase) && ["waiting", "unpaired"].includes(jetson.phase)) ||
+    (["staged", "current"].includes(comma.phase) &&
+      (jetson.phase === "downloading" || (jetson.phase === "verifying" && jetson.percent < 55)));
+  const note = job.disconnected ? t("offline") : !finished ? t(onlyDownloading ? "downloadingSafety" : "safety") : issue ?
     (result.jetson_pending && result.jetson_update || t("details")) : comma.phase === "staged" ? t("parked") : "";
   return { devices: [comma, jetson], title: t(!finished ? "running" : issue ? "attention" : "finished"),
-    note, button: t(finished ? "close" : "hide"), resume: t("resume"), finished };
+    note, button: t(finished ? "close" : "hide"), retryLabel: t("retry"), canRetry, resume: t("resume"), finished };
 }
 
 const icons = {
@@ -76,7 +85,10 @@ export function pullMarkup() {
       <div class="pull-detail">${icon("check")}<span></span><small></small></div>
     </section>`).join("")}
     <div class="pull-note">${icon("info")}<span></span></div>
-    <button type="button" class="pull-close"></button>`;
+    <div class="pull-actions">
+      <button type="button" class="pull-retry" hidden></button>
+      <button type="button" class="pull-close"></button>
+    </div>`;
 }
 
 export function paintPull(dialog, view) {
@@ -97,10 +109,18 @@ export function paintPull(dialog, view) {
   }
   dialog.querySelector(".pull-note").hidden = !view.note;
   dialog.querySelector(".pull-note span").textContent = view.note;
-  dialog.querySelector("button").textContent = view.button;
+  const retry = dialog.querySelector(".pull-retry");
+  if (retry) {
+    retry.hidden = !view.canRetry;
+    retry.textContent = view.retryLabel;
+  }
+  dialog.querySelector(".pull-close").textContent = view.button;
 }
 
-let dialog, reopen, last;
+let dialog, reopen, last, retryHandler;
+export function setPullRetryHandler(handler) {
+  retryHandler = typeof handler === "function" ? handler : null;
+}
 export function showPull(job, lang, open = false) {
   const view = pullView(job, lang);
   if (!dialog) {
@@ -114,8 +134,13 @@ export function showPull(job, lang, open = false) {
     reopen.className = "pull-reopen";
     reopen.hidden = true;
     document.getElementById("toolsProgress").after(reopen);
-    dialog.querySelector("button").onclick = () => dialog.close();
-    dialog.onclose = () => { reopen.hidden = last.finished; };
+    dialog.querySelector(".pull-close").onclick = () => dialog.close();
+    dialog.querySelector(".pull-retry").onclick = () => {
+      if (!dialog.open || !last.canRetry || !retryHandler) return;
+      retryHandler();
+      dialog.close();
+    };
+    dialog.onclose = () => { reopen.hidden = dialog.open || last.finished; };
     reopen.onclick = () => { reopen.hidden = true; dialog.showModal(); };
   }
   last = view;
@@ -123,7 +148,7 @@ export function showPull(job, lang, open = false) {
   reopen.textContent = view.resume + " · " + view.devices.filter(d => d.percent != null)
     .map(d => d.name + " " + d.percent + "%").join(" / ");
   if (open && !dialog.open) dialog.showModal();
-  reopen.hidden = dialog.open || view.finished;
+  reopen.hidden = dialog.open || (view.finished && !view.canRetry);
 }
 export function reopenRunningPull() {
   if (!dialog || last.finished) return false;

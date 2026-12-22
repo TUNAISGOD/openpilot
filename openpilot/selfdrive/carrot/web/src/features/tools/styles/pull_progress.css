@@ -51,7 +51,9 @@
 .pull-sheet small { margin-left: auto; color: #bdc9dc; font-size: 12px; font-variant-numeric: tabular-nums; }
 .pull-sheet .pull-note { margin: 20px 0; color: #c7d2e3; font-size: 14px; align-items: flex-start; }
 .pull-sheet .pull-note svg { margin-top: 1px; }
-.pull-sheet button.pull-close, button.pull-reopen {
+.pull-sheet .pull-actions { display: flex; flex-direction: column; gap: 10px; }
+.pull-sheet button.pull-retry[hidden] { display: none; }
+.pull-sheet button.pull-retry, .pull-sheet button.pull-close, button.pull-reopen {
   width: 100%;
   min-height: 48px;
   padding: 10px;
@@ -61,6 +63,11 @@
   color: #fff;
   font: 700 16px/1.4 system-ui, sans-serif;
   cursor: pointer;
+}
+.pull-sheet button.pull-retry {
+  background: #ffae68;
+  border-color: #ffae68;
+  color: #151a22;
 }
 button.pull-reopen { font-size: 14px; color: #ffbc80; }
 .pull-sheet button:focus-visible, button.pull-reopen:focus-visible { outline: 2px solid #ffae68; outline-offset: 2px; }

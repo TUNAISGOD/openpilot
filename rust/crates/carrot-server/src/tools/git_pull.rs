@@ -15,6 +15,9 @@ async fn comma_current(root: &Path, before: &str, target: &str) -> bool {
 }
 
 pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failure> {
+    let manual = manual && context.streaming();
+    // Capture this before fetching or staging the comma package, which can take minutes.
+    let started_parked = manual && openpilot_jetlink::park::r2::parked();
     let (prepared, target) = context.prepare_pull().await?;
     if prepared.code != 0 {
         return context.result(prepared, None);
@@ -23,7 +26,6 @@ pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failur
     if before.code != 0 {
         return context.result(before, None);
     }
-    let manual = manual && context.streaming();
     let stage = context.stage_update(target.trim(), None, false, true);
     let staged = if manual && before.output.trim() != target.trim() {
         let total = pull_progress::comma_size(context, target.trim()).await;
@@ -112,7 +114,7 @@ pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failur
         context.pull_progress(JETSON, "unpaired", 0, None);
     } else if ok && manual {
         context.pull_progress(JETSON, "checking", 1, None);
-        let result = super::jetson_pull::run(context, target.trim()).await;
+        let result = super::jetson_pull::run(context, target.trim(), started_parked).await;
         let status = match result {
             Ok((phase, message)) => {
                 context.pull_progress(JETSON, phase, 100, None);

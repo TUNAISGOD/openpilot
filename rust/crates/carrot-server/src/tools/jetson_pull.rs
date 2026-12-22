@@ -7,7 +7,13 @@ use super::{
 use openpilot_jetlink::{jetson_pick, park::r2};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, path::Path, process::Stdio, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -21,6 +27,9 @@ const V1: &str =
     include_str!("../../../../../tools/jetlink/nx4_ccnc/pull_update/initial-release.json");
 const PARK: &str =
     "젯슨 보류 · P단 정차, 주행 보조 해제 및 JetlinkMode 0를 확인한 뒤 Git Pull을 다시 실행하세요.";
+const PARK_DOWNLOADED: &str =
+    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차와 주행 보조 해제 후 이어하기 / 재시도를 누르세요.";
+const NEEDS_DOWNLOAD: &str = "NEEDS_DOWNLOAD";
 const BASE: &str =
     "젯슨 보류 · 검증된 기존 모델과 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
 const FAIL: &str = "젯슨 업데이트 미확인 · 재부팅 전 젯슨 연결과 서비스 상태를 확인하세요.";
@@ -36,7 +45,7 @@ fn failure(message: &'static str, updated: bool) -> Outcome {
         return ("unknown", FAIL);
     }
     match message {
-        PARK | BASE => ("deferred", message),
+        PARK | PARK_DOWNLOADED | BASE => ("deferred", message),
         _ => ("failed", message),
     }
 }
@@ -165,7 +174,12 @@ fn after_install(original: r2::Baseline, signed_r2: bool) -> r2::Baseline {
 
 async fn verified(path: &Path, a: &Asset) -> Check<tokio::fs::File> {
     use tokio::io::AsyncSeekExt;
-    let mut f = tokio::fs::File::open(path).await.map_err(|_| PACKAGE)?;
+    let mut f = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(|_| PACKAGE)?;
     let meta = f.metadata().await.map_err(|_| PACKAGE)?;
     if !meta.is_file() || meta.len() != a.size {
         return Err(PACKAGE);
@@ -186,6 +200,42 @@ async fn verified(path: &Path, a: &Asset) -> Check<tokio::fs::File> {
     Ok(f)
 }
 
+async fn partial_size(tmp: &Path, size: u64) -> Check<u64> {
+    match tokio::fs::symlink_metadata(tmp).await {
+        Ok(m) if m.is_file() && m.nlink() == 1 && m.len() <= size => Ok(m.len()),
+        Ok(_) => tokio::fs::remove_file(tmp)
+            .await
+            .map(|()| 0)
+            .map_err(|_| PACKAGE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(_) => Err(PACKAGE),
+    }
+}
+
+async fn cache_verified(tmp: &Path, path: &Path, file: &tokio::fs::File) -> Check<()> {
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .await
+        .map_err(|_| PACKAGE)?;
+    tokio::fs::rename(tmp, path).await.map_err(|_| PACKAGE)
+}
+
+async fn download_status(
+    command: &mut Command,
+    path: &Path,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    progress: impl FnMut(u64),
+) -> Check<std::process::ExitStatus> {
+    if *stopped.borrow_and_update() {
+        return Err(PACKAGE);
+    }
+    command.kill_on_drop(true);
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => Err(PACKAGE),
+        result = observe(path, command.status(), progress) => result.map_err(|_| PACKAGE),
+    }
+}
+
 async fn asset(
     ctx: &Context,
     a: &Asset,
@@ -202,49 +252,133 @@ async fn asset(
         ctx.pull_progress(JETSON, "verifying", end, None);
         return Ok(f);
     }
-    // Keep space for the staged comma package and its rollback. Downloads
-    // live only for this operation. The operator-seeded cache is read-only.
+    // A previous pull may have stopped between the last byte and the rename.
+    let tmp = dir.join(format!("{}.part", a.sha256));
+    let mut existing = partial_size(&tmp, a.size).await?;
+    if existing == a.size {
+        if let Ok(file) = verified(&tmp, a).await {
+            cache_verified(&tmp, &path, &file).await?;
+            ctx.pull_progress(JETSON, "verifying", end, None);
+            return Ok(file);
+        }
+        tokio::fs::remove_file(&tmp).await.map_err(|_| PACKAGE)?;
+        existing = 0;
+    }
     let space = rustix::fs::statvfs(&dir).map_err(|_| PACKAGE)?;
-    if space.f_bavail.saturating_mul(space.f_frsize) < a.size + (1 << 30) {
+    let needed = a.size.saturating_sub(existing) + (1 << 30);
+    if space.f_bavail.saturating_mul(space.f_frsize) < needed {
         return Err("콤마4 저장 공간 부족 · 다운로드 후 1 GiB 이상이 필요합니다.");
     }
-    let tmp = dir.join("download.part");
     let url = format!(
         "https://github.com/TUNAISGOD/openpilot/releases/download/nx4-jetson-{serial}/{}",
         a.name
     );
-    let mut curl = Command::new("/usr/bin/curl");
-    curl.kill_on_drop(true)
-        .args([
+    loop {
+        let resume = existing > 0;
+        let progress = |bytes| {
+            let percent = start + scaled(bytes, a.size, (end - start) * 9 / 10);
+            ctx.pull_progress(JETSON, "downloading", percent, Some((bytes, a.size)));
+        };
+        progress(existing);
+        let mut curl = Command::new("/usr/bin/curl");
+        curl.args([
             "-q",
             "-fsSL",
             "--proto",
             "=https",
             "--proto-redir",
             "=https",
+            "--speed-time",
+            "60",
+            "--speed-limit",
+            "10240",
             "--max-time",
-            "240",
+            "600",
             "--max-filesize",
             &a.size.to_string(),
-            "-o",
-        ])
-        .arg(&tmp)
-        .arg(url);
-    ctx.pull_progress(JETSON, "downloading", start, Some((0, a.size)));
-    let status = observe(&tmp, curl.status(), |bytes| {
-        let percent = start + scaled(bytes, a.size, (end - start) * 9 / 10);
-        ctx.pull_progress(JETSON, "downloading", percent, Some((bytes, a.size)));
-    })
-    .await
-    .map_err(|_| PACKAGE)?;
-    if !status.success() {
+        ]);
+        if resume {
+            curl.args(["-C", "-"]);
+        }
+        curl.arg("-o").arg(&tmp).arg(&url);
+        let status = download_status(&mut curl, &tmp, ctx.runner.stopped.clone(), progress).await?;
+        if status.success() {
+            break;
+        }
+        let code = status.code();
+        // Retry from zero only when the server refuses to resume the transfer.
+        if resume && matches!(code, Some(33 | 36)) {
+            tokio::fs::remove_file(&tmp).await.map_err(|_| PACKAGE)?;
+            existing = 0;
+            continue;
+        }
+        let detail = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        let _ = ctx.append(&format!(
+            "Jetson · {} 다운로드 실패(curl 종료 {detail}), 다음 재시도 시 이어받기\n",
+            a.name
+        ));
         return Err(PACKAGE);
     }
     ctx.pull_progress(JETSON, "verifying", start + (end - start) * 9 / 10, None);
-    let file = verified(&tmp, a).await?;
-    tokio::fs::remove_file(tmp).await.map_err(|_| PACKAGE)?;
+    let Ok(file) = verified(&tmp, a).await else {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(PACKAGE);
+    };
+    cache_verified(&tmp, &path, &file).await?;
     ctx.pull_progress(JETSON, "verifying", end, None);
     Ok(file)
+}
+
+async fn prune_cache(dir: &Path, keep: &[Asset]) {
+    if !tokio::fs::symlink_metadata(dir)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return;
+    }
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let sha = name.strip_suffix(".part").unwrap_or(name);
+        let owned = name == "download.part"
+            || (sha.len() == 64
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        if owned && !keep.iter().any(|a| a.sha256 == sha) {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+async fn prepare_all(ctx: &Context, r: &Release) -> Check<Vec<tokio::fs::File>> {
+    let dir = Path::new(ROOT).join("cache");
+    tokio::fs::create_dir_all(&dir).await.map_err(|_| PACKAGE)?;
+    if !tokio::fs::symlink_metadata(&dir)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(PACKAGE);
+    }
+    prune_cache(&dir, &r.files).await;
+    let total = r.files.iter().map(|a| a.size).sum::<u64>();
+    let mut prepared = 0;
+    let mut files = Vec::with_capacity(r.files.len());
+    for a in &r.files {
+        if *ctx.runner.stopped.borrow() {
+            return Err(PACKAGE);
+        }
+        ctx.append(&format!("Jetson · {} 다운로드/검증 중\n", a.name))
+            .map_err(|_| FAIL)?;
+        files.push(asset(ctx, a, r.serial, prepared, total).await?);
+        prepared += a.size;
+    }
+    Ok(files)
 }
 
 async fn line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Check<String> {
@@ -269,7 +403,9 @@ async fn install(
     source: Source<'_>,
     raw: &str,
     sig: &str,
-    r: Release,
+    r: &Release,
+    prepared_files: Option<&mut Vec<tokio::fs::File>>,
+    entered_hold: &mut bool,
     updated: &mut bool,
 ) -> Check<Outcome> {
     let _lock = r2::operation_lock().map_err(|_| FAIL)?;
@@ -292,9 +428,11 @@ async fn install(
         Ok(())
     };
     let total = r.files.iter().map(|a| a.size).sum::<u64>();
-    let mut files = Vec::new();
+    let mut local_files = Vec::new();
+    let files = prepared_files.unwrap_or(&mut local_files);
+    let start_attempt = if files.len() == r.files.len() { 1 } else { 0 };
     // Probe before downloading. A missing local cache on an up-to-date pair is normal.
-    for attempt in 0..2 {
+    for attempt in start_attempt..2 {
         unchanged()?;
         let mut child = Command::new("/usr/bin/ssh")
             .kill_on_drop(true)
@@ -350,17 +488,13 @@ async fn install(
                 .await
                 .map_err(|_| FAIL)?
                 .map_err(|_| FAIL)?;
-            let mut prepared = 0;
-            for a in &r.files {
-                files.push(match source {
-                    Source::Pull(ctx) => {
-                        ctx.append(&format!("Jetson · {} 검증 중\n", a.name))
-                            .map_err(|_| FAIL)?;
-                        asset(ctx, a, r.serial, prepared, total).await?
+            match source {
+                Source::Pull(_) => return Err(NEEDS_DOWNLOAD),
+                Source::Parked(folder, _) => {
+                    for a in &r.files {
+                        files.push(verified(&folder.join(&a.name), a).await?);
                     }
-                    Source::Parked(folder, _) => verified(&folder.join(&a.name), a).await?,
-                });
-                prepared += a.size;
+                }
             }
             continue;
         }
@@ -429,6 +563,7 @@ async fn install(
                             return Err(FAIL);
                         }
                         held = Some(lease);
+                        *entered_hold = true;
                     }
                     if !r2::parked() {
                         return Err(PARK);
@@ -487,16 +622,26 @@ async fn install(
     Err(FAIL)
 }
 
-pub(super) async fn run(ctx: &Context, target: &str) -> Result<Outcome, Outcome> {
+pub(super) async fn run(
+    ctx: &Context,
+    target: &str,
+    started_parked: bool,
+) -> Result<Outcome, Outcome> {
     let mut updated = false;
-    let result = run_checked(ctx, target, &mut updated).await;
+    let result = run_checked(ctx, target, started_parked, &mut updated).await;
     result.map_err(|message| failure(message, updated))
 }
 
-async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<Outcome> {
-    if !r2::parked() {
-        return Err(PARK);
-    }
+fn installation_allowed(started_parked: bool, parked_now: bool) -> bool {
+    started_parked && parked_now
+}
+
+async fn run_checked(
+    ctx: &Context,
+    target: &str,
+    started_parked: bool,
+    updated: &mut bool,
+) -> Check<Outcome> {
     if target.len() != 40
         || !target
             .bytes()
@@ -534,20 +679,95 @@ async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<O
             return Err(INVALID);
         }
     }
-    supervise(Source::Pull(ctx), &raw, &sig, release, updated).await
+    // Phase A: If parked, probe first to avoid downloading when already current.
+    // While driving (or if JetlinkMode != 0 is checked first), never touch USB.
+    let (parked, start_reason) = r2::park_status();
+    if start_reason == r2::MODE_BLOCKED {
+        let _ = ctx.append("Jetson 보류 사유: JetlinkMode!=0\n");
+        return Err(PARK);
+    }
+    let mut entered_hold = false;
+    if installation_allowed(started_parked, parked) {
+        match supervise(
+            Source::Pull(ctx),
+            &raw,
+            &sig,
+            &release,
+            None,
+            &mut entered_hold,
+            updated,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                prune_cache(&Path::new(ROOT).join("cache"), &[]).await;
+                return Ok(outcome);
+            }
+            Err(NEEDS_DOWNLOAD) => {}
+            Err(PARK) if !*ctx.runner.stopped.borrow() => {
+                let (_, reason) = r2::park_status();
+                let _ = ctx.append(&format!(
+                    "Jetson · 확인 중 정차 조건 해제({reason}) — 파일 다운로드·검증만 먼저 진행합니다.\n"
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        let _ = ctx.append(&format!(
+            "Jetson · 정차 조건 미충족(시작 시 정차: {started_parked}, 현재: {start_reason}) — 파일 다운로드·검증만 먼저 진행합니다.\n"
+        ));
+    }
+    // Phase A download runs outside the 100 ms park-cancel loop so moving or
+    // single-wheel speed jitter never aborts HTTPS downloads.
+    let mut files = prepare_all(ctx, &release).await?;
+    // Never auto-start USB transfer/service restart for a Pull started while driving.
+    let (parked_now, reason_now) = r2::park_status();
+    if !installation_allowed(started_parked, parked_now) {
+        let _ = ctx.append(&format!(
+            "Jetson · 다운로드·검증 완료, 수동 정차 설치 대기(시작 시 정차: {started_parked}, 현재: {reason_now})\n"
+        ));
+        return Err(PARK_DOWNLOADED);
+    }
+    // Phase B: USB transfer, GPU probe, service restart remain strictly parked-only.
+    let result = supervise(
+        Source::Pull(ctx),
+        &raw,
+        &sig,
+        &release,
+        Some(&mut files),
+        &mut entered_hold,
+        updated,
+    )
+    .await;
+    match &result {
+        Ok(_) => prune_cache(&Path::new(ROOT).join("cache"), &[]).await,
+        Err(PARK) if !*updated && !entered_hold => {
+            let (_, reason) = r2::park_status();
+            let _ = ctx.append(&format!("Jetson 보류 사유: {reason}\n"));
+            return Err(PARK_DOWNLOADED);
+        }
+        Err(PARK) if !*updated && entered_hold => {
+            let (_, reason) = r2::park_status();
+            let _ = ctx.append(&format!("Jetson 보류 사유(유지 잠금 진입 후): {reason}\n"));
+        }
+        _ => {}
+    }
+    result
 }
 
 async fn supervise(
     source: Source<'_>,
     raw: &str,
     sig: &str,
-    release: Release,
+    release: &Release,
+    files: Option<&mut Vec<tokio::fs::File>>,
+    entered_hold: &mut bool,
     updated: &mut bool,
 ) -> Check<Outcome> {
     let stopped = || matches!(source, Source::Pull(ctx) if *ctx.runner.stopped.borrow());
     let work = timeout(
         Duration::from_secs(1200),
-        install(source, raw, sig, release, updated),
+        install(source, raw, sig, release, files, entered_hold, updated),
     );
     tokio::pin!(work);
     loop {
@@ -580,11 +800,14 @@ pub async fn install_parked_r2(folder: &Path, expected: &str) -> Check<Outcome> 
         return Err(INVALID);
     }
     let mut updated = false;
+    let mut entered_hold = false;
     let result = supervise(
         Source::Parked(folder, expected),
         &raw,
         sig,
-        release,
+        &release,
+        None,
+        &mut entered_hold,
         &mut updated,
     )
     .await;
@@ -595,9 +818,83 @@ pub async fn install_parked_r2(folder: &Path, expected: &str) -> Check<Outcome> 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_interrupts_download_and_keeps_partial_bytes() {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.part");
+        std::fs::write(&path, b"partial").unwrap();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send_replace(true);
+        };
+        let download = download_status(&mut command, &path, stopped.clone(), |_| {});
+        let (result, ()) = tokio::join!(timeout(Duration::from_secs(2), download), cancel);
+        assert_eq!(result.unwrap(), Err(PACKAGE));
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial");
+        let mut never = Command::new("/bin/true");
+        assert_eq!(
+            download_status(&mut never, &path, stopped, |_| {}).await,
+            Err(PACKAGE)
+        );
+    }
+
+    #[test]
+    fn driving_pull_cannot_auto_install_even_after_parking() {
+        assert!(!installation_allowed(false, true));
+        assert!(!installation_allowed(false, false));
+        assert!(!installation_allowed(true, false));
+        assert!(installation_allowed(true, true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_reuses_verified_handle_rejects_links_and_only_prunes_owned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"ready";
+        let asset = Asset {
+            name: "fixture".into(),
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        };
+        let path = dir.path().join(&asset.sha256);
+        let tmp = path.with_extension("part");
+        let other = dir.path().join("keep");
+        std::fs::write(&other, bytes).unwrap();
+        std::os::unix::fs::symlink(&other, &tmp).unwrap();
+        assert!(verified(&tmp, &asset).await.is_err());
+        assert_eq!(partial_size(&tmp, asset.size).await.unwrap(), 0);
+        assert!(!tmp.is_symlink());
+        std::fs::write(&tmp, b"oversized").unwrap();
+        assert_eq!(partial_size(&tmp, asset.size).await.unwrap(), 0);
+        std::fs::write(&tmp, &bytes[..2]).unwrap();
+        assert_eq!(partial_size(&tmp, asset.size).await.unwrap(), 2);
+        let stale = dir.path().join(format!("{}.part", "f".repeat(64)));
+        std::fs::write(&stale, bytes).unwrap();
+        prune_cache(dir.path(), std::slice::from_ref(&asset)).await;
+        assert!(!stale.exists() && tmp.exists());
+        std::fs::write(&tmp, bytes).unwrap();
+        let mut file = verified(&tmp, &asset).await.unwrap();
+        cache_verified(&tmp, &path, &file).await.unwrap();
+        assert!(!tmp.exists() && path.exists());
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, bytes);
+        prune_cache(dir.path(), &[]).await;
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), bytes);
+    }
+
     #[test]
     fn distinguishes_prerequisites_from_transfer_or_install_errors() {
-        for issue in [PARK, BASE, reason("ERROR park"), reason("ERROR usb")] {
+        for issue in [
+            PARK,
+            PARK_DOWNLOADED,
+            BASE,
+            reason("ERROR park"),
+            reason("ERROR usb"),
+        ] {
             assert_eq!(failure(issue, false), ("deferred", issue));
         }
         for issue in [
@@ -613,7 +910,7 @@ mod tests {
 
     #[test]
     fn losing_park_after_updated_is_unconfirmed_instead_of_deferred() {
-        for issue in [PARK, BASE, FAIL] {
+        for issue in [PARK, PARK_DOWNLOADED, BASE, FAIL] {
             assert_eq!(failure(issue, true), ("unknown", FAIL));
         }
     }

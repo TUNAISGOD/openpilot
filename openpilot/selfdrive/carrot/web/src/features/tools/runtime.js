@@ -1,4 +1,4 @@
-import { reopenRunningPull, showPull, waitForPullDismissal } from "./pull_progress.js";
+import { reopenRunningPull, setPullRetryHandler, showPull, waitForPullDismissal } from "./pull_progress.js";
 import { localVoice } from './local_voice.js';
 "use strict";
 
@@ -1175,26 +1175,43 @@ function initToolsPage() {
     bindToolsDeviceInfoCopy(document, dialog.imeiCopyText);
   });
 
-  bindOnce("btnGitPull", async () => {
-    if (reopenRunningPull()) return;
+  let gitPullInFlight = false;
+  async function executeGitPull() {
+    if (reopenRunningPull() || gitPullInFlight) return;
+    gitPullInFlight = true;
+    let pendingRetry = false;
+    // Record the click before closing the dialog releases runTool's waiter.
+    setPullRetryHandler(() => { pendingRetry = true; });
     try {
-      const result = await runTool("git_pull", { jetson_update: true });
-      await refreshToolsMetaInfo();
-      await refreshGitPullStatus({ force: true });
-      if (result?.jetson_pending) {
-        await appAlert(result.jetson_update, { title: "Jetson" });
-        return;
-      }
-      if (!didGitPullUpdate(result)) return;
-      if (await appConfirm(UI_STRINGS[LANG].confirm_reboot || "Reboot now?", {
-        title: UI_STRINGS[LANG].reboot || "Reboot",
-      })) {
-        await runTool("reboot");
-      }
-    } catch (e) {
-      showError("git_pull", e);
+      do {
+        pendingRetry = false;
+        try {
+          const result = await runTool("git_pull", { jetson_update: true });
+          if (pendingRetry) continue;
+          await refreshToolsMetaInfo();
+          await refreshGitPullStatus({ force: true });
+          if (pendingRetry) continue;
+          if (result?.jetson_pending) {
+            await appAlert(result.jetson_update, { title: "Jetson" });
+            return;
+          }
+          if (!didGitPullUpdate(result)) return;
+          if (await appConfirm(UI_STRINGS[LANG].confirm_reboot || "Reboot now?", {
+            title: UI_STRINGS[LANG].reboot || "Reboot",
+          })) {
+            await runTool("reboot");
+          }
+        } catch (e) {
+          if (!pendingRetry) showError("git_pull", e);
+        }
+      } while (pendingRetry);
+    } finally {
+      gitPullInFlight = false;
+      // A minimized result can be reopened after this invocation has finished.
+      setPullRetryHandler(executeGitPull);
     }
-  });
+  }
+  bindOnce("btnGitPull", executeGitPull);
 
   bindOnce("btnGitSync", async () => {
     if (!await appConfirm(UI_STRINGS[LANG].git_sync_confirm || "Run git sync?", { title: "git sync" })) return;

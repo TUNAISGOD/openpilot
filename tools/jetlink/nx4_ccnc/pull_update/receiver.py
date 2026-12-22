@@ -77,7 +77,7 @@ class Wire:
 
   def transfer(self, folder, files):
     self.send('READY')
-    until = time.monotonic() + 180
+    until = time.monotonic() + 600
     for index, item in enumerate(files):
       todo = item['size']
       digest = hashlib.sha256()

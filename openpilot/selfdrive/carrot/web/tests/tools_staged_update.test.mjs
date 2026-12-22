@@ -69,14 +69,14 @@ test("legacy results without native staging flags retain their original message"
 
 test("manual pull requests a paired update, no extra installation prompt and no reboot on deferral", async () => {
   const source = readFileSync(new URL("../src/features/tools/runtime.js", import.meta.url), "utf8");
-  const start = source.indexOf('bindOnce("btnGitPull"');
+  const start = source.indexOf("let gitPullInFlight");
   const handler = source.slice(start, source.indexOf('bindOnce("btnGitSync"', start));
   for (const pending of [true, false, undefined]) {
     const actions = [];
     let click;
     let minimized = true;
     vm.runInNewContext(handler, {
-      reopenRunningPull: () => minimized,
+      reopenRunningPull: () => minimized, setPullRetryHandler() {},
       bindOnce: (_, fn) => { click = fn; },
       runTool: async (name, body) => {
         actions.push([name, body?.jetson_update]);
@@ -92,5 +92,37 @@ test("manual pull requests a paired update, no extra installation prompt and no 
     minimized = false;
     await click();
     assert.deepEqual(actions, pending ? [["git_pull", true]] : [["git_pull", true], ["reboot", undefined]]);
+  }
+});
+
+test("retry during dismissal runs one more Pull without stale Jetson or error alerts", async () => {
+  const source = readFileSync(new URL("../src/features/tools/runtime.js", import.meta.url), "utf8");
+  const handler = source.slice(source.indexOf("let gitPullInFlight"), source.indexOf('bindOnce("btnGitSync"'));
+  for (const when of ["deferred", "failed", "refresh"]) {
+    let click, retry, runs = 0, alerts = 0;
+    vm.runInNewContext(handler, {
+      bindOnce: (_, fn) => { click = fn; },
+      setPullRetryHandler: fn => { retry = fn; },
+      reopenRunningPull: () => false,
+      async runTool(action, body) {
+        assert.equal(action, "git_pull");
+        assert.equal(body.jetson_update, true);
+        if (++runs === 1) {
+          await click(); // A second ordinary click must not start another job.
+          if (when !== "refresh") { retry(); retry(); }
+          if (when === "failed") throw new Error("interrupted transfer");
+          return { jetson_pending: true, jetson_update: "deferred" };
+        }
+        return { jetson_pending: false };
+      },
+      refreshToolsMetaInfo() { if (when === "refresh" && runs === 1) retry(); },
+      refreshGitPullStatus() {}, didGitPullUpdate: () => false,
+      appAlert() { alerts++; }, showError() { alerts++; },
+    });
+    await click();
+    assert.equal(runs, 2);
+    assert.equal(alerts, 0);
+    await retry(); // Reopened from a minimized result after the handler returned.
+    assert.equal(runs, 3);
   }
 });

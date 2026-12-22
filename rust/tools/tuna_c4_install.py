@@ -173,16 +173,49 @@ def install_record(commit, data, manifest):
     }
 
 
+def partial_size(archive, size):
+    try:
+        info = archive.lstat()
+    except FileNotFoundError:
+        return 0
+    # Never let curl follow a link or append to an oversized/invalid file.
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > size:
+        archive.unlink()
+        return 0
+    return info.st_size
+
+
 def download_release(archive, size, url):
-    # The first legacy update runs before Wi-Fi and DNS necessarily come up.
-    # A failed transfer is retried, but a bad digest is never accepted.
-    subprocess.run([
-        "curl", "--fail", "--silent", "--show-error", "--location",
-        "--proto", "=https", "--proto-redir", "=https",
-        "--retry", "12", "--retry-all-errors", "--retry-delay", "4", "--retry-max-time", "55",
-        "--connect-timeout", "20", "--max-time", "600",
-        "--max-filesize", str(size), "--output", str(archive), url,
-    ], check=True, timeout=680)
+    # At boot Wi-Fi/DNS may still be coming up. Retry in Python so each new
+    # curl resumes from the bytes actually on disk, even after a short read.
+    deadline = time.monotonic() + 55
+    retries = 12
+    restarted = False
+    while True:
+        existing = partial_size(archive, size)
+        if existing == size:
+            return  # unpack_package still checks the full digest.
+        cmd = [
+            "curl", "-q", "--fail", "--silent", "--show-error", "--location",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--speed-time", "60", "--speed-limit", "10240",
+            "--connect-timeout", "20", "--max-time", "600",
+            "--max-filesize", str(size),
+        ]
+        if existing:
+            cmd.extend(["-C", "-"])
+        cmd.extend(["--output", str(archive), url])
+        code = subprocess.run(cmd, timeout=680).returncode
+        if code == 0:
+            return
+        if existing and code in (33, 36) and not restarted:
+            archive.unlink(missing_ok=True)
+            restarted = True
+            continue
+        if code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92) or not retries or time.monotonic() + 4 > deadline:
+            raise subprocess.CalledProcessError(code, cmd)
+        retries -= 1
+        time.sleep(4)
 
 
 def check_os_transition(manifest, system=Path("/")):
@@ -198,28 +231,42 @@ def prepare(root, store, commit, data):
     check_os_transition(manifest)
     pending = store / "pending"
     wanted = install_record(commit, data, manifest)
+    download = store / "download"
     if same_generation(pending, wanted, verify_hashes=True):
+        remove(download)
         return pending, wanted
     remove(pending)
-    download = store / "download"
-    remove(download)
-    download.mkdir()
+    marker = download / "target.sha256"
+    target = (manifest["archive"]["sha256"] + "\n").encode()
+    if (download.is_symlink() or not download.is_dir() or marker.is_symlink()
+            or not marker.is_file() or marker.read_bytes() != target):
+        remove(download)
+        download.mkdir()
+        write_file(marker, target)
+    stage = download / "bin"
+    remove(stage)
+    archive = download / ARCHIVE
     size = manifest["archive"]["size"]
-    needed = size + sum(entry["size"] for entry in manifest["binaries"].values())
+    existing = partial_size(archive, size)
+    needed = size - existing + sum(entry["size"] for entry in manifest["binaries"].values())
+    if shutil.disk_usage(store).free < needed:
+        raise PackageError(f"insufficient space for the runtime archive and executables ({needed} bytes)")
+    print(f"TUNA C4: downloading the release for {commit[:12]}", flush=True)
+    download_release(archive, size, manifest["url"])
+    print("TUNA C4: verifying the ARM64 package", flush=True)
+    stage.mkdir()
     try:
-        if shutil.disk_usage(store).free < needed:
-            raise PackageError(f"insufficient space for the runtime archive and executables ({needed} bytes)")
-        print(f"TUNA C4: downloading the release for {commit[:12]}", flush=True)
-        archive = download / ARCHIVE
-        download_release(archive, size, manifest["url"])
-        print("TUNA C4: verifying the ARM64 package", flush=True)
-        stage = download / "bin"
-        stage.mkdir()
-        unpack_package(archive, manifest, stage)
+        try:
+            unpack_package(archive, manifest, stage)
+        except (PackageError, tarfile.TarError, EOFError):
+            # Discard corrupt content, but keep the archive on local I/O errors.
+            remove(download)
+            raise
         write_json(stage / RECEIPT, wanted)
         sync_move(stage, pending)
     finally:
-        remove(download)
+        remove(stage)
+    remove(download)
     return pending, wanted
 
 
@@ -496,7 +543,6 @@ def main():
     with (store / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover(root, transaction)
-        remove(store / "download")
         commit = git(root, "rev-parse", "--verify", "--end-of-options", f"{args.target}^{{commit}}").stdout.decode().strip()
         if args.command == "prepare":
             prepare(root, store, commit, blob(root, commit, MANIFEST))

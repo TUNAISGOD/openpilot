@@ -296,6 +296,15 @@ class Protocol(Temporary):
           self.assertEqual(wire.transfer(dest, files), payload is not None)
         self.assertEqual(seen, [b'READY\n'])
 
+  def test_transfer_budget_is_shared_across_files_and_still_times_out(self):
+    wire = rx.Wire(0, 1)
+    files = [{'name': name, 'size': 1, 'sha256': hashlib.sha256(b'a').hexdigest()} for name in ('a', 'b')]
+    with patch.object(wire, 'send'), patch.object(time, 'monotonic', side_effect=[0, 224, 601]), \
+            patch.object(rx.select, 'select', return_value=([0], [], [])), patch.object(os, 'read', return_value=b'a'):
+      with self.assertRaisesRegex(pkg.Refused, 'timeout'):
+        wire.transfer(self.root, files)
+    self.assertEqual((self.root / 'a').read_bytes(), b'a')
+
   def test_silent_peer_timeout(self):
     with channel() as (wire, _), self.assertRaisesRegex(pkg.Refused, 'timeout'):
       wire.read(1, time.monotonic() + .02)
