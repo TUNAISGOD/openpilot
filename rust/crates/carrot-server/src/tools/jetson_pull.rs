@@ -29,7 +29,20 @@ const PARK: &str =
     "젯슨 보류 · P단 정차, 주행 보조 해제 및 JetlinkMode 0를 확인한 뒤 Git Pull을 다시 실행하세요.";
 const PARK_DOWNLOADED: &str =
     "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차와 주행 보조 해제 후 이어하기 / 재시도를 누르세요.";
+const USB_DOWNLOADED: &str =
+    "젯슨 파일 다운로드·검증 완료 · USB 대기. LS2 / CCNC USB 연결이 준비되면 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
+const MODE_DOWNLOADED: &str =
+    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차 상태에서 JetlinkMode를 0으로 바꾼 뒤 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
 const NEEDS_DOWNLOAD: &str = "NEEDS_DOWNLOAD";
+// Display only: notice kinds and reasons, translated by pull_progress.js.
+const USB_PENDING: &str = "usb_pending";
+const PARK_LOST: &str = "park_lost";
+const USB_REASON: &str = "LS2 / CCNC USB 대기 중";
+const LS2_REASON: &str = "LS2 전환 필요";
+const DRIVING_REASON: &str = "운행 중 시작";
+const PARK_BLIP: &str = "정차 조건 일시 해제";
+// Files are on the comma and verified. The USB transfer starts from here.
+const DOWNLOADED: u64 = 55;
 const BASE: &str =
     "젯슨 보류 · 검증된 기존 모델과 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
 const NEED_LS2: &str =
@@ -47,7 +60,9 @@ fn failure(message: &'static str, updated: bool) -> Outcome {
         return ("unknown", FAIL);
     }
     match message {
-        PARK | PARK_DOWNLOADED | BASE | NEED_LS2 => ("deferred", message),
+        PARK | PARK_DOWNLOADED | MODE_DOWNLOADED | USB_DOWNLOADED | BASE | NEED_LS2 => {
+            ("deferred", message)
+        }
         _ => ("failed", message),
     }
 }
@@ -264,6 +279,11 @@ async fn download_status(
     }
 }
 
+/// Downloads stay below [`DOWNLOADED`]. From there on Park is mandatory.
+fn download_percent(bytes: u64, total: u64) -> u64 {
+    5 + scaled(bytes, total, DOWNLOADED - 6)
+}
+
 async fn asset(
     ctx: &Context,
     a: &Asset,
@@ -273,8 +293,8 @@ async fn asset(
 ) -> Check<tokio::fs::File> {
     let dir = Path::new(ROOT).join("cache");
     let path = dir.join(&a.sha256);
-    let start = 5 + scaled(prepared, total, 50);
-    let end = 5 + scaled(prepared + a.size, total, 50);
+    let start = download_percent(prepared, total);
+    let end = download_percent(prepared + a.size, total);
     ctx.pull_progress(JETSON, "verifying", start, None);
     if let Ok(f) = verified(&path, a).await {
         ctx.pull_progress(JETSON, "verifying", end, None);
@@ -305,7 +325,8 @@ async fn asset(
         let resume = existing > 0;
         let progress = |bytes| {
             let percent = start + scaled(bytes, a.size, (end - start) * 9 / 10);
-            ctx.pull_progress(JETSON, "downloading", percent, Some((bytes, a.size)));
+            let counts = (prepared + bytes.min(a.size), total);
+            ctx.pull_progress(JETSON, "downloading", percent, Some(counts));
         };
         progress(existing);
         let mut curl = Command::new("/usr/bin/curl");
@@ -537,7 +558,7 @@ async fn install(
         }
         let mut sent = 0;
         if let Source::Pull(ctx) = source {
-            ctx.pull_progress(JETSON, "transferring", 55, Some((0, total)));
+            ctx.pull_progress(JETSON, "transferring", DOWNLOADED, Some((0, total)));
         }
         for (f, a) in files.iter_mut().zip(&r.files) {
             let mut remaining = a.size;
@@ -557,7 +578,7 @@ async fn install(
                     ctx.pull_progress(
                         JETSON,
                         "transferring",
-                        55 + scaled(sent, total, 30),
+                        DOWNLOADED + scaled(sent, total, 30),
                         Some((sent, total)),
                     );
                 }
@@ -712,76 +733,272 @@ async fn run_checked(
             return Err(INVALID);
         }
     }
-    // Phase A: If parked, probe first to avoid downloading when already current.
-    // While driving (or if JetlinkMode != 0 is checked first), never touch USB.
-    let (parked, start_reason) = r2::park_status();
-    if start_reason == r2::MODE_BLOCKED {
-        let _ = ctx.append("Jetson 보류 사유: JetlinkMode!=0\n");
-        return Err(PARK);
+    let live = Live {
+        ctx,
+        raw: &raw,
+        sig: &sig,
+        release: &release,
+    };
+    let result = flow(&live, started_parked, updated).await;
+    if result.is_ok() {
+        prune_cache(&Path::new(ROOT).join("cache"), &[]).await;
     }
-    let mut entered_hold = false;
-    if installation_allowed(started_parked, parked) {
-        match supervise(
-            Source::Pull(ctx),
-            &raw,
-            &sig,
-            &release,
+    result
+}
+
+/// What [`flow`] needs from the vehicle, the USB link and the network.
+trait Steps {
+    type Files;
+    fn park(&self) -> (bool, &'static str);
+    fn stopped(&self) -> bool;
+    fn log(&self, line: &str);
+    fn note(&self, notice: Option<&'static str>, reason: Option<&'static str>);
+    /// Shows [`DOWNLOADED`] with the verified size, before a deferral.
+    fn downloaded(&self);
+    /// Asks the paired receiver for its version. Never transfers a file.
+    async fn probe(&self, hold: &mut bool, updated: &mut bool) -> Check<Outcome>;
+    async fn download(&self) -> Check<Self::Files>;
+    async fn install(
+        &self,
+        files: &mut Self::Files,
+        hold: &mut bool,
+        updated: &mut bool,
+    ) -> Check<Outcome>;
+}
+
+struct Live<'a> {
+    ctx: &'a Context,
+    raw: &'a str,
+    sig: &'a str,
+    release: &'a Release,
+}
+
+impl Steps for Live<'_> {
+    type Files = Vec<tokio::fs::File>;
+
+    fn park(&self) -> (bool, &'static str) {
+        r2::park_status()
+    }
+
+    fn stopped(&self) -> bool {
+        *self.ctx.runner.stopped.borrow()
+    }
+
+    fn log(&self, line: &str) {
+        let _ = self.ctx.append(line);
+    }
+
+    fn note(&self, notice: Option<&'static str>, reason: Option<&'static str>) {
+        self.ctx.pull_note(notice, reason);
+    }
+
+    fn downloaded(&self) {
+        let total = self.release.files.iter().map(|a| a.size).sum::<u64>();
+        self.ctx
+            .pull_progress(JETSON, "waiting", DOWNLOADED, Some((total, total)));
+    }
+
+    async fn probe(&self, hold: &mut bool, updated: &mut bool) -> Check<Outcome> {
+        let source = Source::Pull(self.ctx);
+        supervise(
+            source,
+            self.raw,
+            self.sig,
+            self.release,
             None,
-            &mut entered_hold,
+            hold,
             updated,
         )
         .await
-        {
-            Ok(outcome) => {
-                prune_cache(&Path::new(ROOT).join("cache"), &[]).await;
-                return Ok(outcome);
+    }
+
+    async fn download(&self) -> Check<Self::Files> {
+        prepare_all(self.ctx, self.release).await
+    }
+
+    async fn install(
+        &self,
+        files: &mut Self::Files,
+        hold: &mut bool,
+        updated: &mut bool,
+    ) -> Check<Outcome> {
+        let source = Source::Pull(self.ctx);
+        supervise(
+            source,
+            self.raw,
+            self.sig,
+            self.release,
+            Some(files),
+            hold,
+            updated,
+        )
+        .await
+    }
+}
+
+type Note = (Option<&'static str>, Option<&'static str>);
+
+/// Why an install may not start now. Park can be back when this is read.
+fn park_note(started_parked: bool, (parked, reason): (bool, &'static str)) -> Note {
+    match (started_parked, parked) {
+        // JetlinkMode is a setting. Park itself was not lost.
+        _ if reason == r2::MODE_BLOCKED => (None, Some(reason)),
+        (true, true) => (Some(PARK_LOST), Some(PARK_BLIP)),
+        (true, false) => (Some(PARK_LOST), Some(reason)),
+        (false, true) => (None, Some(DRIVING_REASON)),
+        (false, false) => (None, Some(reason)),
+    }
+}
+
+/// The files are ready but the install is refused: what has to change first.
+fn downloaded_message(reason: &str) -> &'static str {
+    if reason == r2::MODE_BLOCKED {
+        MODE_DOWNLOADED
+    } else {
+        PARK_DOWNLOADED
+    }
+}
+
+/// Downloads outside the 100 ms park-cancel loop, so moving or single-wheel
+/// speed jitter never aborts HTTPS. Park changes only update the notice.
+async fn download_with_notice<S: Steps>(
+    steps: &S,
+    started_parked: bool,
+    usb_pending: bool,
+) -> Check<S::Files> {
+    let current = || {
+        let park = steps.park();
+        if !installation_allowed(started_parked, park.0) {
+            park_note(started_parked, park)
+        } else if usb_pending {
+            (Some(USB_PENDING), Some(USB_REASON))
+        } else {
+            (None, None)
+        }
+    };
+    let mut shown = current();
+    steps.note(shown.0, shown.1);
+    let work = steps.download();
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let next = current();
+                if next != shown {
+                    steps.note(next.0, next.1);
+                    shown = next;
+                }
             }
-            Err(NEEDS_DOWNLOAD) => {}
-            Err(PARK) if !*ctx.runner.stopped.borrow() => {
-                let (_, reason) = r2::park_status();
-                let _ = ctx.append(&format!(
+        }
+    }
+}
+
+async fn flow<S: Steps>(steps: &S, started_parked: bool, updated: &mut bool) -> Check<Outcome> {
+    let refused = || {
+        steps.log("Jetson 보류 사유: JetlinkMode!=0\n");
+        steps.note(None, Some(r2::MODE_BLOCKED));
+        Err(PARK)
+    };
+    // Phase A: If parked, probe first to avoid downloading when already current.
+    // While driving (or if JetlinkMode != 0 is checked first), never touch USB.
+    let (parked, start_reason) = steps.park();
+    if start_reason == r2::MODE_BLOCKED {
+        return refused();
+    }
+    let mut entered_hold = false;
+    let mut usb_pending = false;
+    let mut outdated = false;
+    if installation_allowed(started_parked, parked) {
+        match steps.probe(&mut entered_hold, updated).await {
+            Err(NEEDS_DOWNLOAD) => outdated = true,
+            Err(PARK) if !steps.stopped() => {
+                let (_, reason) = steps.park();
+                if reason == r2::MODE_BLOCKED {
+                    return refused();
+                }
+                steps.log(&format!(
                     "Jetson · 확인 중 정차 조건 해제({reason}) — 파일 다운로드·검증만 먼저 진행합니다.\n"
                 ));
             }
-            Err(err) => return Err(err),
+            // The Jetson is still booting or in its USB handshake. Only this case
+            // downloads ahead: NEED_LS2 needs a model change by the driver, and
+            // INVALID or a receiver refusal would not improve by waiting.
+            Err(BASE) if !steps.stopped() => {
+                if steps.park().1 == r2::MODE_BLOCKED {
+                    return refused();
+                }
+                usb_pending = true;
+                steps.log("Jetson · USB 연결 준비 대기 — 파일 다운로드·검증을 먼저 진행합니다.\n");
+            }
+            Err(NEED_LS2) => {
+                steps.note(None, Some(LS2_REASON));
+                return Err(NEED_LS2);
+            }
+            result => return result,
         }
     } else {
-        let _ = ctx.append(&format!(
+        steps.log(&format!(
             "Jetson · 정차 조건 미충족(시작 시 정차: {started_parked}, 현재: {start_reason}) — 파일 다운로드·검증만 먼저 진행합니다.\n"
         ));
     }
-    // Phase A download runs outside the 100 ms park-cancel loop so moving or
-    // single-wheel speed jitter never aborts HTTPS downloads.
-    let mut files = prepare_all(ctx, &release).await?;
+    let mut files = download_with_notice(steps, started_parked, usb_pending).await?;
     // Never auto-start USB transfer/service restart for a Pull started while driving.
-    let (parked_now, reason_now) = r2::park_status();
-    if !installation_allowed(started_parked, parked_now) {
-        let _ = ctx.append(&format!(
-            "Jetson · 다운로드·검증 완료, 수동 정차 설치 대기(시작 시 정차: {started_parked}, 현재: {reason_now})\n"
+    let park = steps.park();
+    if !installation_allowed(started_parked, park.0) {
+        steps.log(&format!(
+            "Jetson · 다운로드·검증 완료, 수동 정차 설치 대기(시작 시 정차: {started_parked}, 현재: {})\n",
+            park.1
         ));
-        return Err(PARK_DOWNLOADED);
+        let (notice, reason) = park_note(started_parked, park);
+        steps.note(notice, reason);
+        steps.downloaded();
+        return Err(downloaded_message(park.1));
     }
+    // If the first probe got no answer, ask before sending: a current Jetson
+    // needs nothing, and an active r2 needs LS2 first.
+    let result = if outdated {
+        Err(NEEDS_DOWNLOAD)
+    } else {
+        steps.probe(&mut entered_hold, updated).await
+    };
     // Phase B: USB transfer, GPU probe, service restart remain strictly parked-only.
-    let result = supervise(
-        Source::Pull(ctx),
-        &raw,
-        &sig,
-        &release,
-        Some(&mut files),
-        &mut entered_hold,
-        updated,
-    )
-    .await;
-    match &result {
-        Ok(_) => prune_cache(&Path::new(ROOT).join("cache"), &[]).await,
-        Err(PARK) if !*updated && !entered_hold => {
-            let (_, reason) = r2::park_status();
-            let _ = ctx.append(&format!("Jetson 보류 사유: {reason}\n"));
-            return Err(PARK_DOWNLOADED);
+    let result = if result == Err(NEEDS_DOWNLOAD) {
+        steps.note(None, None);
+        steps.install(&mut files, &mut entered_hold, updated).await
+    } else {
+        result
+    };
+    match result {
+        Ok(_) => steps.note(None, None),
+        Err(PARK) if !*updated => {
+            let park = steps.park();
+            // A server shutdown also ends here, with Park still held.
+            if !steps.stopped() {
+                let (notice, reason) = park_note(started_parked, park);
+                steps.note(notice, reason);
+            }
+            if entered_hold {
+                steps.log(&format!(
+                    "Jetson 보류 사유(유지 잠금 진입 후): {}\n",
+                    park.1
+                ));
+            } else {
+                steps.log(&format!("Jetson 보류 사유: {}\n", park.1));
+                steps.downloaded();
+                return Err(downloaded_message(park.1));
+            }
         }
-        Err(PARK) if !*updated && entered_hold => {
-            let (_, reason) = r2::park_status();
-            let _ = ctx.append(&format!("Jetson 보류 사유(유지 잠금 진입 후): {reason}\n"));
+        Err(BASE) if !*updated && !entered_hold => {
+            steps.log("Jetson · 다운로드·검증 완료, USB 연결 준비 대기\n");
+            steps.note(Some(USB_PENDING), Some(USB_REASON));
+            steps.downloaded();
+            return Err(USB_DOWNLOADED);
+        }
+        Err(NEED_LS2) if !*updated && !entered_hold => {
+            steps.note(None, Some(LS2_REASON));
+            steps.downloaded();
         }
         _ => {}
     }
@@ -882,6 +1099,351 @@ mod tests {
         assert!(installation_allowed(true, true));
     }
 
+    type Park = (bool, &'static str);
+    const OK: Park = (true, "OK");
+    const DRIVE: Park = (false, "P단 아님");
+
+    /// Scripted steps over a real job record. `park` is what flow() sees next,
+    /// and the last value stays.
+    struct Script {
+        job: std::cell::RefCell<crate::Value>,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        park: std::cell::RefCell<Vec<Park>>,
+        probes: std::cell::RefCell<Vec<Check<Outcome>>>,
+        // Result, park afterwards, whether HOLD was entered, whether UPDATED arrived.
+        install: (Check<Outcome>, Park, bool, bool),
+        // Park during and after the download.
+        moved: Option<Park>,
+        download: Check<()>,
+        stopped: bool,
+    }
+
+    const DONE: Outcome = ("done", "설치 완료");
+
+    impl Script {
+        fn new(probes: &[Check<Outcome>]) -> Self {
+            let mut job = crate::Value::object([]);
+            super::super::pull_progress::start(&mut job, true).unwrap();
+            Self {
+                job: job.into(),
+                calls: Vec::new().into(),
+                park: vec![OK].into(),
+                probes: probes.to_vec().into(),
+                install: (Ok(DONE), OK, true, true),
+                moved: None,
+                download: Ok(()),
+                stopped: false,
+            }
+        }
+
+        fn progress(&self, phase: &str, percent: u64) {
+            let mut job = self.job.borrow_mut();
+            super::super::pull_progress::update(&mut job, JETSON, phase, percent, None).unwrap();
+        }
+
+        async fn run(&self, started: Park) -> Outcome {
+            super::super::pull_progress::started(&mut self.job.borrow_mut(), started.0, started.1)
+                .unwrap();
+            let mut updated = false;
+            let result = flow(self, started.0, &mut updated).await;
+            let outcome = result.unwrap_or_else(|message| failure(message, updated));
+            self.progress(outcome.0, 100);
+            outcome
+        }
+
+        #[track_caller]
+        fn shows(
+            &self,
+            phase: &str,
+            percent: u64,
+            mode: &str,
+            notice: Option<&str>,
+            reason: Option<&str>,
+        ) {
+            let job = self.job.borrow();
+            let j = job.get(JETSON);
+            assert!(j.get("phase").text_eq(phase), "{j:?}");
+            assert!(j.get("percent").number_eq(percent as i64), "{j:?}");
+            assert!(j.get("start_mode").text_eq(mode), "{j:?}");
+            for (key, value) in [("notice", notice), ("reason", reason)] {
+                match value {
+                    Some(value) => assert!(j.get(key).text_eq(value), "{key} {j:?}"),
+                    None => assert!(matches!(j.get(key), crate::Value::Null), "{key} {j:?}"),
+                }
+            }
+        }
+    }
+
+    impl Steps for Script {
+        type Files = ();
+        fn park(&self) -> Park {
+            let mut park = self.park.borrow_mut();
+            if park.len() > 1 {
+                park.remove(0)
+            } else {
+                park[0]
+            }
+        }
+        fn stopped(&self) -> bool {
+            self.stopped
+        }
+        fn log(&self, _: &str) {}
+        fn note(&self, notice: Option<&'static str>, reason: Option<&'static str>) {
+            super::super::pull_progress::note(&mut self.job.borrow_mut(), notice, reason).unwrap();
+        }
+        fn downloaded(&self) {
+            self.progress("waiting", DOWNLOADED);
+        }
+        async fn probe(&self, _: &mut bool, _: &mut bool) -> Check<Outcome> {
+            self.calls.borrow_mut().push("probe");
+            self.probes.borrow_mut().remove(0)
+        }
+        async fn download(&self) -> Check<()> {
+            self.calls.borrow_mut().push("download");
+            self.progress("downloading", 24);
+            if let Some(park) = self.moved {
+                *self.park.borrow_mut() = vec![park];
+            }
+            // Long enough for the once-a-second notice check.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            self.calls.borrow_mut().push(
+                if self
+                    .job
+                    .borrow()
+                    .get(JETSON)
+                    .get("notice")
+                    .text_eq(PARK_LOST)
+                {
+                    "park_lost"
+                } else if self
+                    .job
+                    .borrow()
+                    .get(JETSON)
+                    .get("notice")
+                    .text_eq(USB_PENDING)
+                {
+                    "usb_pending"
+                } else {
+                    "no notice"
+                },
+            );
+            self.progress("verifying", download_percent(1, 1));
+            self.download
+        }
+        async fn install(&self, _: &mut (), hold: &mut bool, updated: &mut bool) -> Check<Outcome> {
+            // Phase B never starts without Park, and shows no stale notice.
+            assert!(self.park().0);
+            assert!(matches!(
+                self.job.borrow().get(JETSON).get("notice"),
+                crate::Value::Null
+            ));
+            self.calls.borrow_mut().push("install");
+            self.progress("transferring", 70);
+            let (result, park, entered, done) = self.install;
+            (*hold, *updated) = (entered, done);
+            *self.park.borrow_mut() = vec![park];
+            result
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn usb_handshake_at_one_percent_downloads_first_then_installs_when_ready() {
+        let s = Script::new(&[Err(BASE), Err(NEEDS_DOWNLOAD)]);
+        assert_eq!(s.run(OK).await, DONE);
+        assert_eq!(
+            *s.calls.borrow(),
+            ["probe", "download", "usb_pending", "probe", "install"]
+        );
+        s.shows("done", 100, "parked", None, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn usb_still_absent_after_the_download_is_deferred_without_any_transfer() {
+        let s = Script::new(&[Err(BASE), Err(BASE)]);
+        assert_eq!(s.run(OK).await, ("deferred", USB_DOWNLOADED));
+        assert_eq!(
+            *s.calls.borrow(),
+            ["probe", "download", "usb_pending", "probe"]
+        );
+        s.shows(
+            "deferred",
+            55,
+            "parked",
+            Some("usb_pending"),
+            Some("LS2 / CCNC USB 대기 중"),
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn predownload_asks_the_version_again_before_sending() {
+        let s = Script::new(&[Err(BASE), Ok(CURRENT)]);
+        assert_eq!(s.run(OK).await, CURRENT);
+        s.shows("current", 100, "parked", None, None);
+        // An active r2 is never a transfer baseline, even with verified files.
+        let s = Script::new(&[Err(BASE), Err(NEED_LS2)]);
+        assert_eq!(s.run(OK).await, ("deferred", NEED_LS2));
+        assert!(!s.calls.borrow().contains(&"install"));
+        s.shows("deferred", 55, "parked", None, Some(LS2_REASON));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pull_started_while_driving_never_reaches_usb_even_after_parking() {
+        for (moved, reason) in [(OK, DRIVING_REASON), (DRIVE, "P단 아님")] {
+            let mut s = Script::new(&[]);
+            s.park = vec![DRIVE].into();
+            s.moved = Some(moved);
+            assert_eq!(s.run(DRIVE).await, ("deferred", PARK_DOWNLOADED));
+            assert_eq!(*s.calls.borrow(), ["download", "no notice"]);
+            s.shows("deferred", 55, "driving", None, Some(reason));
+        }
+        // Parked before the Jetson step, but the Pull itself began in D.
+        let s = Script::new(&[]);
+        assert_eq!(s.run(DRIVE).await, ("deferred", PARK_DOWNLOADED));
+        assert_eq!(*s.calls.borrow(), ["download", "no notice"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn losing_park_during_the_download_is_shown_and_defers_the_install() {
+        for probe in [Err(NEEDS_DOWNLOAD), Err(BASE), Err(PARK)] {
+            for lost in [DRIVE, (false, "|vEgo|>=0.01"), (false, "주행 보조 활성")] {
+                let mut s = Script::new(&[probe]);
+                s.moved = Some(lost);
+                assert_eq!(s.run(OK).await, ("deferred", PARK_DOWNLOADED));
+                assert_eq!(*s.calls.borrow(), ["probe", "download", "park_lost"]);
+                s.shows("deferred", 55, "parked", Some("park_lost"), Some(lost.1));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn park_blip_during_the_first_probe_asks_the_version_again() {
+        let s = Script::new(&[Err(PARK), Err(NEEDS_DOWNLOAD)]);
+        assert_eq!(s.run(OK).await, DONE);
+        assert_eq!(
+            *s.calls.borrow(),
+            ["probe", "download", "no notice", "probe", "install"]
+        );
+        let s = Script::new(&[Err(PARK), Ok(CURRENT)]);
+        assert_eq!(s.run(OK).await, CURRENT);
+        assert!(!s.calls.borrow().contains(&"install"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn park_or_usb_lost_before_hold_returns_to_55_and_after_hold_does_not() {
+        for (error, park, message, notice, reason) in [
+            (PARK, DRIVE, PARK_DOWNLOADED, "park_lost", "P단 아님"),
+            (PARK, OK, PARK_DOWNLOADED, "park_lost", PARK_BLIP),
+            (BASE, OK, USB_DOWNLOADED, "usb_pending", USB_REASON),
+        ] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.install = (Err(error), park, false, false);
+            assert_eq!(s.run(OK).await, ("deferred", message));
+            s.shows("deferred", 55, "parked", Some(notice), Some(reason));
+        }
+        let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+        s.install = (Err(PARK), DRIVE, true, false);
+        assert_eq!(s.run(OK).await, ("deferred", PARK));
+        s.shows(
+            "deferred",
+            70,
+            "parked",
+            Some("park_lost"),
+            Some("P단 아님"),
+        );
+        s.install = (Err(PARK), DRIVE, true, true);
+        *s.park.borrow_mut() = vec![OK];
+        *s.probes.borrow_mut() = vec![Err(NEEDS_DOWNLOAD)];
+        assert_eq!(s.run(OK).await, ("unknown", FAIL));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jetlink_mode_blocks_download_and_install_even_when_changed_during_the_probe() {
+        const MODE: Park = (false, r2::MODE_BLOCKED);
+        for started in [OK, MODE] {
+            let mut s = Script::new(&[]);
+            s.park = vec![MODE].into();
+            assert_eq!(s.run(started).await, ("deferred", PARK));
+            assert!(s.calls.borrow().is_empty());
+        }
+        for probe in [Err(PARK), Err(BASE)] {
+            let mut s = Script::new(&[probe]);
+            s.park = vec![OK, MODE].into();
+            assert_eq!(s.run(OK).await, ("deferred", PARK));
+            assert_eq!(*s.calls.borrow(), ["probe"]);
+            s.shows("deferred", 0, "parked", None, Some("JetlinkMode!=0"));
+        }
+        // Changed during the download: the files stay, the install is refused.
+        for (started, mode) in [(OK, "parked"), (DRIVE, "driving")] {
+            let mut s = Script::new(&[Err(BASE)]);
+            s.park = vec![started].into();
+            s.moved = Some(MODE);
+            assert_eq!(s.run(started).await, ("deferred", MODE_DOWNLOADED));
+            assert!(!s.calls.borrow().contains(&"install"));
+            assert_eq!(*s.calls.borrow().last().unwrap(), "no notice");
+            s.shows("deferred", 55, mode, None, Some(r2::MODE_BLOCKED));
+        }
+        // Changed between the download and HOLD, then after HOLD.
+        for (entered, percent, message) in [(false, 55, MODE_DOWNLOADED), (true, 70, PARK)] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.install = (Err(PARK), MODE, entered, false);
+            assert_eq!(s.run(OK).await, ("deferred", message));
+            s.shows("deferred", percent, "parked", None, Some(r2::MODE_BLOCKED));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_without_vehicle_state_only_downloads_and_is_not_called_driving() {
+        const NO_STATE: Park = (false, "carState 없음/무효");
+        for (moved, reason) in [(OK, DRIVING_REASON), (NO_STATE, NO_STATE.1)] {
+            let mut s = Script::new(&[]);
+            s.park = vec![NO_STATE].into();
+            s.moved = Some(moved);
+            assert_eq!(s.run(NO_STATE).await, ("deferred", PARK_DOWNLOADED));
+            assert_eq!(*s.calls.borrow(), ["download", "no notice"]);
+            s.shows("deferred", 55, "unknown", None, Some(reason));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_missing_usb_baseline_downloads_ahead() {
+        for (error, phase) in [
+            (NEED_LS2, "deferred"),
+            (INVALID, "failed"),
+            (FAIL, "failed"),
+            (reason("ERROR signature"), "failed"),
+            (reason("ERROR space"), "failed"),
+        ] {
+            let s = Script::new(&[Err(error)]);
+            assert_eq!(s.run(OK).await, (phase, error));
+            assert_eq!(*s.calls.borrow(), ["probe"]);
+        }
+        // A server shutdown must not start a new download either.
+        for error in [PARK, BASE] {
+            let mut s = Script::new(&[Err(error)]);
+            s.stopped = true;
+            assert_eq!(s.run(OK).await, ("deferred", error));
+            assert_eq!(*s.calls.borrow(), ["probe"]);
+        }
+        let mut s = Script::new(&[Err(BASE)]);
+        s.download = Err(PACKAGE);
+        assert_eq!(s.run(OK).await, ("failed", PACKAGE));
+        assert!(!s.calls.borrow().contains(&"install"));
+        s.shows(
+            "failed",
+            54,
+            "parked",
+            Some("usb_pending"),
+            Some(USB_REASON),
+        );
+    }
+
+    #[test]
+    fn downloads_stay_below_the_parked_only_range() {
+        assert_eq!(download_percent(0, 793), 5);
+        assert_eq!(download_percent(793, 793), 54);
+        assert!(download_percent(u64::MAX, 1) < DOWNLOADED);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn cache_reuses_verified_handle_rejects_links_and_only_prunes_owned_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -924,6 +1486,7 @@ mod tests {
         for issue in [
             PARK,
             PARK_DOWNLOADED,
+            USB_DOWNLOADED,
             BASE,
             reason("ERROR park"),
             reason("ERROR usb"),
@@ -943,7 +1506,7 @@ mod tests {
 
     #[test]
     fn losing_park_after_updated_is_unconfirmed_instead_of_deferred() {
-        for issue in [PARK, PARK_DOWNLOADED, BASE, FAIL] {
+        for issue in [PARK, PARK_DOWNLOADED, USB_DOWNLOADED, BASE, FAIL] {
             assert_eq!(failure(issue, true), ("unknown", FAIL));
         }
     }

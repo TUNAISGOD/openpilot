@@ -6,6 +6,19 @@ use std::{future::Future, os::unix::fs::MetadataExt, path::Path, time::Duration}
 pub(super) const COMMA: &str = "comma_update";
 pub(super) const JETSON: &str = "jetson_progress";
 
+// Optional display fields. They never decide whether an install may start.
+const START_MODE: &str = "start_mode";
+const NOTICE: &str = "notice";
+const REASON: &str = "reason";
+// Only these park reasons come from fresh vehicle state. Missing or late state,
+// a lock failure and JetlinkMode say nothing about how the car was standing.
+const MOVING: [&str; 4] = [
+    "P단 아님",
+    "standstill=false",
+    "|vEgo|>=0.01",
+    "주행 보조 활성",
+];
+
 pub(super) fn manual(action: &Value, payload: &Value) -> bool {
     matches!(payload.get("jetson_update"), Value::Bool(true))
         && matches!(Action::parse(action), Ok(Action::Pull))
@@ -25,6 +38,37 @@ pub(super) fn start(job: &mut Value, paired: bool) -> Result<(), Error> {
         JETSON,
         state(if paired { "waiting" } else { "unpaired" }, 0),
     )
+}
+
+pub(super) fn started(job: &mut Value, parked: bool, reason: &str) -> Result<(), Error> {
+    let mut status = job.get(JETSON).clone();
+    if matches!(status, Value::Object(_)) {
+        let mode = if parked {
+            "parked"
+        } else if MOVING.contains(&reason) {
+            "driving"
+        } else {
+            "unknown"
+        };
+        set(&mut status, START_MODE, Value::text(mode))?;
+        set(job, JETSON, status)?;
+    }
+    note(job, None, (!parked).then_some(reason))
+}
+
+pub(super) fn note(
+    job: &mut Value,
+    notice: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), Error> {
+    let mut status = job.get(JETSON).clone();
+    if matches!(status, Value::Object(_)) {
+        for (key, value) in [(NOTICE, notice), (REASON, reason)] {
+            set(&mut status, key, value.map_or(Value::Null, Value::text))?;
+        }
+        set(job, JETSON, status)?;
+    }
+    Ok(())
 }
 
 pub(super) fn copy(from: &Value, to: &mut Value) -> Result<(), Error> {
@@ -67,7 +111,7 @@ pub(super) fn interrupt(job: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn update(
+pub(super) fn update(
     job: &mut Value,
     key: &str,
     phase: &str,
@@ -86,6 +130,12 @@ fn update(
     if let Some((bytes, total)) = counts {
         set(&mut status, "bytes", Value::integer(bytes))?;
         set(&mut status, "total", Value::integer(total))?;
+    }
+    let prior = job.get(key);
+    for field in [START_MODE, NOTICE, REASON] {
+        if prior.has(field) {
+            set(&mut status, field, prior.get(field).clone())?;
+        }
     }
     set(job, key, status)?;
     // Keep legacy clients below 100 until Store::finish commits the result.
@@ -114,11 +164,20 @@ impl Context {
         percent: u64,
         counts: Option<(u64, u64)>,
     ) {
+        self.pull_change(|job| update(job, key, phase, percent, counts));
+    }
+
+    pub(super) fn pull_started(&self, parked: bool, reason: &str) {
+        self.pull_change(|job| started(job, parked, reason));
+    }
+
+    pub(super) fn pull_note(&self, notice: Option<&str>, reason: Option<&str>) {
+        self.pull_change(|job| note(job, notice, reason));
+    }
+
+    fn pull_change(&self, change: impl FnOnce(&mut Value) -> Result<(), Error>) {
         if let Some(id) = &self.id {
-            if let Err(error) = self
-                .jobs
-                .change(id, |job| update(job, key, phase, percent, counts))
-            {
+            if let Err(error) = self.jobs.change(id, change) {
                 eprintln!("Tools pull progress: {error}");
             }
         }
@@ -455,6 +514,83 @@ mod tests {
         assert!(job.get(JETSON).get("phase").text_eq("unknown"));
         assert!(job.get(JETSON).get("percent").number_eq(95));
         assert!(job.get("progress").number_eq(97));
+    }
+
+    #[test]
+    fn start_mode_notice_and_reason_survive_updates_stop_interrupt_and_reload() {
+        let shown = |job: &Value, mode: &str, notice: &str, reason: &str| {
+            let j = job.get(JETSON);
+            assert!(j.get("start_mode").text_eq(mode));
+            assert!(j.get("notice").text_eq(notice));
+            assert!(j.get("reason").text_eq(reason));
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = Store::new(path.clone());
+        let id = store
+            .create(
+                Value::text("git_pull"),
+                Value::object([("jetson_update", Value::Bool(true))]),
+                None,
+            )
+            .unwrap();
+        store
+            .change(&id, |job| {
+                start(job, true)?;
+                // A job without these fields never gains them from an update.
+                update(job, JETSON, "checking", 1, None)?;
+                assert!(!job.get(JETSON).has("start_mode"));
+                started(job, true, "OK")?;
+                assert!(job.get(JETSON).get("start_mode").text_eq("parked"));
+                assert!(matches!(job.get(JETSON).get("notice"), Value::Null));
+                assert!(matches!(job.get(JETSON).get("reason"), Value::Null));
+                note(job, Some("usb_pending"), Some("USB"))?;
+                for phase in ["checking", "downloading", "verifying"] {
+                    update(job, JETSON, phase, 20, Some((1, 2)))?;
+                    shown(job, "parked", "usb_pending", "USB");
+                }
+                for phase in ["deferred", "failed", "unknown"] {
+                    let mut stopped = job.clone();
+                    update(&mut stopped, JETSON, phase, 0, None)?;
+                    shown(&stopped, "parked", "usb_pending", "USB");
+                    assert!(stopped.get(JETSON).get("percent").number_eq(20));
+                }
+                update(job, COMMA, "staged", 100, None)?;
+                assert!(!job.get(COMMA).has("start_mode"));
+                started(job, false, "P단 아님")?;
+                assert!(job.get(JETSON).get("reason").text_eq("P단 아님"));
+                note(job, Some("park_lost"), Some("P단 아님"))
+            })
+            .unwrap();
+        store.persist();
+        // Reloading a running job after a restart runs interrupt().
+        let job = Store::new(path).get(&id).unwrap().unwrap();
+        assert!(job.get(JETSON).get("phase").text_eq("failed"));
+        shown(&job, "driving", "park_lost", "P단 아님");
+    }
+
+    #[test]
+    fn only_fresh_vehicle_state_records_a_driving_start() {
+        for (parked, reason, mode) in [
+            (true, "OK", "parked"),
+            (false, "P단 아님", "driving"),
+            (false, "standstill=false", "driving"),
+            (false, "|vEgo|>=0.01", "driving"),
+            (false, "주행 보조 활성", "driving"),
+            (false, "carState 없음/무효", "unknown"),
+            (false, "carState 지연(>=500ms)", "unknown"),
+            (false, "selfdriveState 없음/무효", "unknown"),
+            (false, "selfdriveState 지연(>=500ms)", "unknown"),
+            (false, "park-lock", "unknown"),
+            (false, openpilot_jetlink::park::r2::MODE_BLOCKED, "unknown"),
+        ] {
+            let mut job = Value::object([]);
+            start(&mut job, true).unwrap();
+            started(&mut job, parked, reason).unwrap();
+            let jetson = job.get(JETSON);
+            assert!(jetson.get(START_MODE).text_eq(mode), "{reason}");
+            assert_eq!(jetson.get(REASON).text_eq(reason), !parked, "{reason}");
+        }
     }
 
     #[test]

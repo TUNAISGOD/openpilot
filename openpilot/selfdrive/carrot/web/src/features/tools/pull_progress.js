@@ -26,10 +26,101 @@ const labels = {
   offline: ["연결이 끊겼습니다. 도구에서 업데이트 상태를 다시 확인하세요.", "Connection lost. Check the update in Tools.", "连接中断，请在工具中检查更新状态。"],
   details: ["도구의 상세 로그에서 원인을 확인하세요.", "See the Tools log for details.", "请查看工具日志。"],
   parked: ["주차 상태에서 재부팅하면 COMMA4에 적용됩니다.", "Reboot while parked to apply the COMMA4 update.", "停车后重启以应用更新。"],
+
+  modeParked: ["P단 정차 시작", "Started in Park", "P 挡停车时开始"],
+  modeDriving: ["운행 중(D/N/R) 시작", "Started in D/N/R", "行驶中(D/N/R)开始"],
+  predownloading: ["선다운로드 중 (USB 대기)", "Downloading first (waiting for USB)", "预先下载中（等待 USB）"],
+  preverifying: ["파일 검증 중 (USB 대기)", "Verifying files (waiting for USB)", "正在验证文件（等待 USB）"],
+  downloaded: ["다운로드·검증 완료 (재다운로드 없음)", "Downloaded and verified (no re-download)", "下载并验证完成（无需重新下载）"],
+  parkedDownloading: ["P단 정차 상태에서 시작했습니다. 다운로드 중에도 P단을 유지해 주세요.", "Started in Park. Stay in Park while files download.", "已在 P 挡停车时开始，下载期间请保持 P 挡。"],
+  parkedInstalling: ["P단 정차 유지 중 · 전송과 설치가 끝날 때까지 P단과 전원을 유지해 주세요.", "In Park. Keep Park and power on until transfer and installation finish.", "P 挡停车中 · 传输和安装完成前请保持 P 挡和供电。"],
+  titlePark: ["다운로드 완료 · P단 대기", "Downloaded · waiting for Park", "下载完成 · 等待 P 挡"],
+  titleUsb: ["다운로드 완료 · USB 대기", "Downloaded · waiting for USB", "下载完成 · 等待 USB"],
+  titleLs2: ["다운로드 완료 · LS2 전환 대기", "Downloaded · waiting for LS2", "下载完成 · 等待切换到 LS2"],
+  titleMode: ["다운로드 완료 · JetlinkMode 0 필요", "Downloaded · JetlinkMode must be 0", "下载完成 · 需将 JetlinkMode 设为 0"],
+  noteMode: ["JetlinkMode가 0이 아니어서 55%에서 설치를 보류했습니다. P단 정차 상태에서 0으로 바꾼 뒤 이어하세요.", "JetlinkMode is not 0, so installation was held at 55%. While parked, set it to 0 and resume.", "JetlinkMode 不为 0，已在 55% 暂缓安装。请在 P 挡停车时将其设为 0 后继续。"],
+  noteDriving: ["운행 중(D/N/R)에 시작해 안전을 위해 55%에서 설치를 보류했습니다.", "Started in D/N/R, so installation was held at 55% for safety.", "因在行驶中(D/N/R)开始，为安全起见在 55% 暂缓安装。"],
+  noteParkLost: ["P단에서 시작했지만 도중에 정차 조건이 풀려 55%에서 설치를 보류했습니다.", "Started in Park, but the parked condition was lost, so installation was held at 55%.", "虽在 P 挡开始，但途中停车条件解除，已在 55% 暂缓安装。"],
+  noteUsb: ["젯슨 USB 연결이 아직 준비되지 않아 55%에서 설치를 보류했습니다.", "The Jetson USB link is not ready yet, so installation was held at 55%.", "Jetson USB 连接尚未就绪，已在 55% 暂缓安装。"],
+  noteLs2: ["P단 정차 중 LS2 Nav v2 A0로 변경하고 CCNC 연결 후 이어하세요.", "While parked, switch to LS2 Nav v2 A0 and resume once CCNC is connected.", "请在 P 挡停车时切换到 LS2 Nav v2 A0，并在 CCNC 连接后继续。"],
+  retryPark: ["P단 정차 후 이어하기", "Resume in Park", "挂 P 挡停车后继续"],
+
+  usbKicker: ["USB 준비 대기 · 선다운로드", "Waiting for USB · downloading first", "等待 USB 就绪 · 预先下载"],
+  usbTitle: ["먼저 파일부터 받습니다", "Getting the files first", "先下载文件"],
+  usbBody: ["젯슨 USB 연결이 아직 준비되지 않아 1%에서 멈추지 않고 다운로드·검증을 먼저 진행합니다.", "The Jetson USB link is not ready yet. Instead of stopping at 1%, files are downloaded and verified first.", "Jetson USB 连接尚未就绪，不会停在 1%，而是先下载并验证文件。"],
+  usbHint: ["다운로드 완료 후 USB와 P단이 준비되어 있으면 바로 이어서 설치됩니다.", "If USB and Park are ready when the download ends, installation continues right away.", "下载完成时如 USB 和 P 挡均已就绪，将直接继续安装。"],
+  parkStartKicker: ["P단 정차 시작 확인됨", "Park confirmed at start", "已确认在 P 挡开始"],
+  parkKicker: ["P단 유지 확인됨", "Park confirmed", "已确认保持 P 挡"],
+  parkTitle: ["설치까지 자동 진행", "Continues through installation", "自动进行至安装完成"],
+  parkBody: ["P단 정차 상태에서 시작해 다운로드 → 검증 → USB 전송 → 설치 → 재연결까지 한 번에 진행합니다.", "Started in Park: download, verification, USB transfer, installation and reconnection run in one go.", "在 P 挡停车时开始，将一次完成下载 → 验证 → USB 传输 → 安装 → 重新连接。"],
+  parkHint: ["⚠️ 전송 중 기어 변경이나 전원 차단을 하지 마세요.", "⚠️ Do not shift gears or cut power during the transfer.", "⚠️ 传输期间请勿换挡或断电。"],
+  driveKicker: ["다운로드만 진행", "Download only", "仅下载"],
+  driveTitle: ["설치는 P단에서 따로 진행합니다", "Installation waits for Park", "安装需在 P 挡另行进行"],
+  driveBody: ["지금은 파일 다운로드와 검증만 진행하고 USB 전송과 설치는 시작하지 않습니다.", "Files are only downloaded and verified now. USB transfer and installation do not start.", "目前仅下载并验证文件，不会开始 USB 传输和安装。"],
+  lostBody: ["정차 조건이 풀려도 다운로드와 검증은 계속합니다. 끝날 때 P단이면 이어서 설치하고, 아니면 55%에서 보류합니다.", "Download and verification continue without Park. If the car is in Park when they end, installation continues; otherwise it is held at 55%.", "停车条件解除后仍继续下载和验证。完成时若在 P 挡则继续安装，否则在 55% 暂缓。"],
+  readyKicker: ["실패 아님 · 수동 설치 대기", "Not a failure · waiting for you", "并非失败 · 等待手动安装"],
+  readyUsbKicker: ["실패 아님 · USB 준비 대기", "Not a failure · waiting for USB", "并非失败 · 等待 USB 就绪"],
+  readyModeKicker: ["실패 아님 · JetlinkMode 0 대기", "Not a failure · waiting for JetlinkMode 0", "并非失败 · 等待 JetlinkMode 设为 0"],
+  modeTitle: ["JetlinkMode를 0으로 바꿔 주세요", "Set JetlinkMode to 0", "请将 JetlinkMode 设为 0"],
+  modeBody: ["다운로드와 검증은 계속합니다. 끝날 때까지 0이 아니면 55%에서 설치를 보류합니다.", "Download and verification continue. If it is still not 0 when they end, installation is held at 55%.", "下载和验证将继续。完成时若仍不为 0，将在 55% 暂缓安装。"],
+  readyTitle: ["파일 준비 완료", "Files ready", "文件已就绪"],
+  sizeReady: ["준비 완료", "ready", "已就绪"],
+  readyBody: ["파일 다운로드와 검증이 모두 끝났습니다. 다시 받지 않고 바로 USB 전송(55→100%)부터 이어갑니다.", "All files are downloaded and verified. Resuming goes straight to the USB transfer (55→100%) without downloading again.", "文件已全部下载并验证。继续时无需重新下载，直接从 USB 传输（55→100%）开始。"],
+  heldTitle: ["설치 조건을 확인해 주세요", "Check the installation conditions", "请检查安装条件"],
+  heldBody: ["아래 조건이 풀리면 이어하기 / 재시도를 누르세요.", "Resolve the condition below, then press Resume / Retry.", "解决以下条件后，请按继续 / 重试。"],
+  status: ["현재 상태", "Current status", "当前状态"],
+  heldFor: ["보류 사유", "Held because", "暂缓原因"],
+  startedDriving: ["시작: 운행 중 D/N/R", "Started: driving, D/N/R", "开始时：行驶中 D/N/R"],
+  startedParked: ["시작: P단 정차", "Started: in Park", "开始时：P 挡停车"],
 };
+// Exact reasons from the comma. Anything else is shown as received.
+const MODE_BLOCKED = "JetlinkMode!=0";
+const LS2_NEEDED = "LS2 전환 필요";
+const DRIVING_START = "운행 중 시작";
+const UNKNOWN_START = "시작 상태 미확인"; // Display only. The comma never sends it.
+const reasons = new Map([
+  ["P단 아님", ["P단 아님", "Not in Park", "不在 P 挡"]],
+  ["standstill=false", ["완전 정차 아님", "Not at a standstill", "未完全停稳"]],
+  ["|vEgo|>=0.01", ["속도>0", "Speed above 0", "车速>0"]],
+  ["주행 보조 활성", ["주행 보조 켜짐", "Driving assistance is on", "驾驶辅助已开启"]],
+  [MODE_BLOCKED, ["JetlinkMode가 0이 아님", "JetlinkMode is not 0", "JetlinkMode 不为 0"]],
+  ["carState 없음/무효", ["차량 상태 수신 안 됨 (carState)", "No vehicle state (carState)", "未收到车辆状态 (carState)"]],
+  ["carState 지연(>=500ms)", ["차량 상태 수신 지연 (carState)", "Vehicle state delayed (carState)", "车辆状态延迟 (carState)"]],
+  ["selfdriveState 없음/무효", ["주행 보조 상태 수신 안 됨 (selfdriveState)", "No assistance state (selfdriveState)", "未收到驾驶辅助状态 (selfdriveState)"]],
+  ["selfdriveState 지연(>=500ms)", ["주행 보조 상태 수신 지연 (selfdriveState)", "Assistance state delayed (selfdriveState)", "驾驶辅助状态延迟 (selfdriveState)"]],
+  ["park-lock", ["정차 상태 확인 불가", "Park status unavailable", "无法确认停车状态"]],
+  ["LS2 / CCNC USB 대기 중", ["LS2 / CCNC USB 대기 중", "Waiting for LS2 / CCNC USB", "正在等待 LS2 / CCNC USB"]],
+  [LS2_NEEDED, ["LS2 전환 필요", "Switch to LS2 required", "需要切换到 LS2"]],
+  [DRIVING_START, ["운행 중에 시작해 P단에서 재실행 필요", "Started while driving; resume in Park", "在行驶中开始，需在 P 挡重新执行"]],
+  [UNKNOWN_START, ["시작할 때 정차 상태를 확인하지 못해 P단에서 재실행 필요", "Park could not be confirmed at start; resume in Park", "开始时无法确认停车状态，需在 P 挡重新执行"]],
+  ["정차 조건 일시 해제", ["정차 조건 일시 해제", "Parked condition briefly lost", "停车条件短暂解除"]],
+]);
 const completed = new Set(["current", "staged", "done"]);
 const issues = new Set(["deferred", "failed", "unknown"]);
 const stages = new Set(["checking", "waiting", "downloading", "verifying", "transferring", "installing", "reconnecting", "unpaired", ...completed, ...issues]);
+
+// The companion card. Null when the main card already says everything.
+function sideCard(t, { jetson, mode, unknownStart, blocked, notice, raw, reason, size, finished, held, disconnected }) {
+  if (disconnected || jetson.phase === "unpaired") return null;
+  const start = mode && raw !== DRIVING_START ? `(${t(mode === "parked" ? "startedParked" : "startedDriving")})` : "";
+  const card = (tone, kicker, title, body, label, hint = "") =>
+    ({ tone, kicker: t(kicker), title: size && title === "readyTitle" ? `${size} ${t("sizeReady")}` : t(title),
+      body: t(body), label: label && reason ? t(label) + ": " : "", reason: label ? reason : "", hint });
+  if (held) return card(held === "usb" ? "sky" : "amber",
+    { usb: "readyUsbKicker", mode: "readyModeKicker" }[held] || "readyKicker",
+    "readyTitle", "readyBody", "heldFor", reason && start);
+  if (jetson.phase === "deferred") return reason ? card("amber", "deferred", "heldTitle", "heldBody", "heldFor", start) : null;
+  if (finished || jetson.state === "complete" || jetson.state === "error") return null;
+  if (blocked) return ["downloading", "verifying"].includes(jetson.phase) ?
+    card("amber", "driveKicker", "modeTitle", "modeBody", "status") : null;
+  if (notice === "usb_pending") return card("sky", "usbKicker", "usbTitle", "usbBody", "status", t("usbHint"));
+  if (notice === "park_lost") return card("amber", "driveKicker", "usbTitle", "lostBody", "status");
+  if (mode === "driving" || unknownStart) return card("amber", "driveKicker", "driveTitle", "driveBody",
+    jetson.phase === "waiting" ? "" : "status");
+  if (mode === "parked") return card("green", jetson.phase === "waiting" ? "parkStartKicker" : "parkKicker",
+    "parkTitle", "parkBody", "", t("parkHint"));
+  return null;
+}
 
 export function pullView(job, lang = "ko") {
   const index = lang === "ko" ? 0 : lang === "zh" ? 2 : 1;
@@ -52,7 +143,20 @@ export function pullView(job, lang = "ko") {
   const result = job.result || job;
   const comma = device("comma", job.comma_update, job.done && !result.ok ? "failed" : "checking");
   const jetson = device("jetson", job.jetson_progress, result.jetson_pending ? "deferred" : "waiting");
-  const issue = [comma, jetson].some(d => d.state === "error") || result.jetson_pending || (job.done && !result.ok);
+  const { start_mode, notice, reason: sent, total } = job.jetson_progress || {};
+  const unknownStart = start_mode === "unknown";
+  const raw = unknownStart && sent === DRIVING_START ? UNKNOWN_START : sent;
+  const blocked = raw === MODE_BLOCKED;
+  const mode = !blocked && ["parked", "driving"].includes(start_mode) ? start_mode : null;
+  const reason = typeof raw === "string" ? (reasons.get(raw)?.[index] ?? raw.slice(0, 120)) : "";
+  // The comma reports exactly 55% when every file is verified and no install began.
+  const held = jetson.phase !== "deferred" || jetson.percent !== 55 ? null :
+    blocked ? "mode" : notice === "usb_pending" ? "usb" : raw === LS2_NEEDED ? "ls2" : "park";
+  if (held) Object.assign(jetson, { state: "ready", status: t("downloaded") });
+  else if (notice === "usb_pending" && !finished && ["downloading", "verifying"].includes(jetson.phase)) {
+    jetson.status = t(jetson.phase === "downloading" ? "predownloading" : "preverifying");
+  }
+  const issue = [comma, jetson].some(d => d.state === "error") || held || result.jetson_pending || (job.done && !result.ok);
   const canRetry = Boolean(finished && issue && !job.disconnected &&
     [comma.phase, jetson.phase].some(p => p === "deferred" || p === "failed"));
   // Jetson verification also runs after USB transfer, when Park is mandatory.
@@ -60,10 +164,22 @@ export function pullView(job, lang = "ko") {
     (["downloading", "verifying"].includes(comma.phase) && ["waiting", "unpaired"].includes(jetson.phase)) ||
     (["staged", "current"].includes(comma.phase) &&
       (jetson.phase === "downloading" || (jetson.phase === "verifying" && jetson.percent < 55)));
-  const note = job.disconnected ? t("offline") : !finished ? t(onlyDownloading ? "downloadingSafety" : "safety") : issue ?
+  const inPark = mode === "parked" && notice !== "park_lost" && jetson.phase !== "unpaired";
+  const running = onlyDownloading ? (inPark ? "parkedDownloading" : "downloadingSafety") :
+    mode === "driving" || (unknownStart && !blocked) ? "downloadingSafety" :
+    inPark && jetson.state === "active" && jetson.percent >= 55 ? "parkedInstalling" : "safety";
+  const heldNote = held === "mode" ? "noteMode" : held === "usb" ? "noteUsb" : held === "ls2" ? "noteLs2" :
+    notice === "park_lost" ? "noteParkLost" : mode === "driving" ? "noteDriving" : null;
+  const note = job.disconnected ? t("offline") : !finished ? t(running) : held && heldNote ? t(heldNote) : issue ?
     (result.jetson_pending && result.jetson_update || t("details")) : comma.phase === "staged" ? t("parked") : "";
-  return { devices: [comma, jetson], title: t(!finished ? "running" : issue ? "attention" : "finished"),
-    note, button: t(finished ? "close" : "hide"), retryLabel: t("retry"), canRetry, resume: t("resume"), finished };
+  const heldTitle = { mode: "titleMode", usb: "titleUsb", ls2: "titleLs2", park: "titlePark" }[held];
+  const size = Number.isFinite(total) && total > 0 ? `${(total / 1e6).toFixed(1)} MB` : "";
+  return { devices: [comma, jetson],
+    title: t(!finished ? "running" : job.disconnected ? "attention" : heldTitle || (issue ? "attention" : "finished")),
+    mode: !mode || jetson.phase === "unpaired" ? null : { tone: mode === "parked" ? "green" : "amber", text: t(mode === "parked" ? "modeParked" : "modeDriving") },
+    side: sideCard(t, { jetson, mode, unknownStart, blocked, notice, raw, reason, size, finished, held, disconnected: job.disconnected }),
+    note, button: t(finished ? "close" : "hide"), retryLabel: t(held === "park" ? "retryPark" : "retry"),
+    canRetry, resume: t("resume"), finished };
 }
 
 const icons = {
@@ -77,7 +193,9 @@ const icon = key => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" str
 
 // Static markup only. All job strings are assigned with textContent.
 export function pullMarkup() {
-  return `<div class="pull-head"><div class="pull-kicker">${icon("branch")} Git Pull</div>
+  return `<div class="pull-layout"><div class="pull-card">
+    <div class="pull-head"><div class="pull-top"><div class="pull-kicker">${icon("branch")} Git Pull</div>
+    <span class="pull-mode" hidden></span></div>
     <h2 id="pull-title" aria-live="polite"></h2></div>
     ${["comma","jetson"].map(key => `<section data-device="${key}">
       <div class="pull-line"><span class="pull-icon">${icon(key)}</span><strong></strong><b></b></div>
@@ -88,12 +206,32 @@ export function pullMarkup() {
     <div class="pull-actions">
       <button type="button" class="pull-retry" hidden></button>
       <button type="button" class="pull-close"></button>
-    </div>`;
+    </div></div>
+    <aside class="pull-side" aria-live="polite" hidden>
+      <div><div class="pull-side-kicker"></div><p class="pull-side-title"></p><p class="pull-side-body"></p></div>
+      <p class="pull-side-foot"><span class="pull-side-label"></span><span class="pull-side-reason"></span> <span class="pull-side-hint"></span></p>
+    </aside></div>`;
+}
+
+// Polling repaints three times a second. Unchanged text is not announced again.
+function write(node, text) {
+  if (node.textContent !== text) node.textContent = text;
 }
 
 export function paintPull(dialog, view) {
-  const title = dialog.querySelector("h2");
-  if (title.textContent !== view.title) title.textContent = view.title;
+  write(dialog.querySelector("h2"), view.title);
+  const mode = dialog.querySelector(".pull-mode");
+  mode.hidden = !view.mode;
+  mode.dataset.tone = view.mode?.tone || "";
+  write(mode, view.mode?.text || "");
+  const side = dialog.querySelector(".pull-side");
+  side.hidden = !view.side;
+  side.dataset.tone = view.side?.tone || "";
+  dialog.dataset.side = view.side ? "true" : "false";
+  for (const key of ["kicker", "title", "body", "label", "reason", "hint"]) {
+    write(dialog.querySelector(".pull-side-" + key), view.side?.[key] || "");
+  }
+  dialog.querySelector(".pull-side-foot").hidden = !(view.side?.reason || view.side?.hint);
   for (const d of view.devices) {
     const row = dialog.querySelector(`[data-device="${d.key}"]`);
     row.dataset.state = d.state;
