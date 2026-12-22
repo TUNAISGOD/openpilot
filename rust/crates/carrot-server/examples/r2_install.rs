@@ -1,4 +1,4 @@
-//! Local-only signed 42102 installer. Does not stage a Git update.
+//! Local-only signed r2 release installer. Does not stage a Git update.
 use openpilot_jetlink::park;
 use std::{path::Path, time::Duration};
 

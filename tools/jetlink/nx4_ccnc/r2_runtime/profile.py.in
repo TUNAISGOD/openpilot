@@ -1,14 +1,19 @@
 # Included in the signed selector before its entry point. No runtime dependency
 # on the updater, its private directory, the ONNX, or the bench directory.
+# PX421_STORE keeps the shared camera plan, the CCNC cache and the 4.2.1 host
+# for rollback. STORE holds one PX429 host for both policies and the r2 plan.
 PX421_STORE = STORE
-ADDON = TOOLS / 'nx4_grid8_r2_v1'
-STORE = DATA / 'nx4-grid8-r2'
+READY_421 = READY
+READY = 'tuna_nx4_grid8_v429_bsd'
+ADDON = TOOLS / 'nx4_grid8_px429_v1'
+STORE = DATA / 'nx4-grid8-px429'
 R2 = 'springbock_noo_v8_r2'
 # The installed v2 receiver calls live() for every WIRE entry, even on
 # ALREADY. Split NOO is only a migration source in this selector.
 del WIRE[NOO]
-WIRE[R2] = 'carrot_springbock_noo_v8_r2_px420_bsd'
-PROBES[R2] = 'NX4_GRID8_R2_CCNC_OK'
+WIRE[PX] = 'carrot_parallax_v429_bsd'
+WIRE[R2] = 'carrot_springbock_noo_v8_r2_px429_bsd'
+PROBES.update({PX: 'NX4_GRID8_PX429_CCNC_OK', R2: 'NX4_GRID8_PX429_R2_CCNC_OK', 'base': 'NX4_GRID8_PX429_LS2_OK'})
 R2_MODEL = '0e42a00ec008efcce119cbafecf3f4924102316671b2625ca919a4bf8f5ba030'
 R2_SIZE = 840876760
 R2_SPEC = '971d000842c000f152a1cf8d592e11c16b27ad74f2dfc66f4fda53e4b6aa1b23'
@@ -21,13 +26,13 @@ R2_BENCH = os.environ.pop(PROBE_ENV, '') == '1'
 R2_ENGINE = ENGINE.with_name(R2_MODEL[:16] + '.' + TAG + '.plan')
 
 
-def runtime_files(manifest):
+def source_files(manifest):
   # Keep the exact pinned source index. Copy the Python host, PX weights,
-  # native helpers, CCNC model and metadata without the old TensorRT engines,
-  # updater binaries, UI assets or the AGNOS symlink.
+  # native helpers, CCNC model and metadata without updater binaries, UI
+  # assets or the AGNOS symlink.
   trusted(manifest)
   raw = manifest.read_bytes()
-  require(hashlib.sha256(raw).hexdigest() == MANIFESTS[NOO], 'PX420 host manifest')
+  require(hashlib.sha256(raw).hexdigest() == MANIFESTS[PX], 'PX421 host manifest')
   files = json.loads(raw)['files']
   return {name: sha for name, sha in files.items()
           if not sha.startswith('link:') and '/tests/' not in name
@@ -35,14 +40,20 @@ def runtime_files(manifest):
                or name.endswith(('.py', '.json', '.c', '.capnp', '.npz')))}
 
 
-def r2_runtime_marks(root, full):
+def runtime_files(manifest):
+  files = source_files(manifest)
+  require(OVERLAY.keys() <= files.keys(), 'PX429 files')
+  return {**files, **OVERLAY}
+
+
+def host_marks(root, full):
   runtime = root / 'runtime'
   trusted(runtime)
-  files = runtime_files(root / 'px420-source.json')
+  files = runtime_files(root / 'px421-source.json')
   for name in ('turn.plan', 'curb.plan'):
     require(not os.path.lexists(runtime / LIB / name), 'unexpected split engine')
   if full:
-    require(inventory(runtime) == files, 'r2 runtime changed')
+    require(inventory(runtime) == files, 'PX429 runtime changed')
     for path in runtime.rglob('*'):
       trusted(path)
   # The same inode/size/ctime check as PX421, extended to every copied file.
@@ -54,13 +65,26 @@ def r2_runtime_marks(root, full):
   return marks
 
 
+def check_previous(full):
+  # The verified 4.2.1 installation. Its plan is also the PX429 camera plan.
+  check_cache(PX421_STORE, PX, full=full)
+  if full:
+    check_runtime(PX421_STORE, PX)
+
+
+def validate_host(root, full):
+  for path in (root, root / 'prepared.json'):
+    trusted(path)
+  proof = json.loads((root / 'prepared.json').read_bytes())
+  require(proof['runtime'] == host_marks(root, full), 'PX429 runtime changed')
+
+
 def validate_r2(root, full):
-  for path in (root, root / 'cache', root / 'cache/models', root / 'cache/engines', root / 'modules', root / 'prepared.json'):
+  for path in (root / 'cache', root / 'cache/models', root / 'cache/engines', root / 'modules'):
     trusted(path)
   plan = root / R2_ENGINE
   proof = json.loads((root / 'prepared.json').read_bytes())
   require(proof['plan'] == mark(plan) and plan.stat().st_size == R2_BYTES, 'r2 plan changed')
-  require(proof['runtime'] == r2_runtime_marks(root, full), 'r2 runtime changed')
   require(not any((root / 'cache/models').iterdir()) and set(plan.parent.iterdir()) == {plan, plan.with_suffix('.json')},
           'mixed r2 cache')
   require({p.name for p in (root / 'modules').iterdir()} == set(MODULE_HASHES), 'unexpected r2 helper')
@@ -102,7 +126,7 @@ def r2_types(server, parent, protocol, runtime):
       return r2_host.warm(engine, spec, camera)
 
     def _unload(self):
-      # Without turn/curb the upstream host is in its standard PX420 mode
+      # Without turn/curb the upstream host is in its standard Parallax mode
       # and will not close an application-owned policy worker.
       with self.lock:
         policy = self.loaded.policy if self.loaded is not None else None

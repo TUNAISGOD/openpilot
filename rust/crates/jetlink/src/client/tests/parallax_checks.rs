@@ -827,6 +827,65 @@ fn px420_selector_keeps_original_noo_selectable_after_a_failed_update() {
 }
 
 #[test]
+fn previous_weights_only_return_to_ls2_and_never_activate_a_new_choice() {
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    for (profile, old_source, old_key) in [
+        (Px421, Px421.source(), "carrot_parallax_v421_bsd"),
+        (
+            Grid8::NooV8R2,
+            grid::R2_PX420_SOURCE,
+            "carrot_springbock_noo_v8_r2_px420_bsd",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        std::fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+        px::save_grid8(cache, profile.id(), true).unwrap();
+        // The previous selector answers this client with an empty 4.2.0 list.
+        let mut base = nx4_peer("base");
+        base.as_object_mut().unwrap().remove(NX4_GRID8);
+        base[NX4_GRID8_420] = json!([]);
+        base["stateful_v2"] = json!(true);
+        base["carrot_nav_u8_v1"] = json!(true);
+        let mut client = v8_ls2(cache, base, true);
+        assert_eq!(
+            client.connect().unwrap()["artifact_sha256"],
+            jetson_pick::LS2_SHA
+        );
+        assert_eq!(client.status.lock().unwrap()["orin_grid8_ready"], json!([]));
+        // Do not trust a list that was not addressed to this client.
+        let mut listed = nx4_peer("base");
+        listed[NX4_GRID8_421] = json!([Px421.id()]);
+        assert_eq!(grid8_inventory(&listed), None);
+
+        let mut active = nx4_peer(profile.id());
+        active["carrot_source_commit"] = json!(old_source);
+        let map = active.as_object_mut().unwrap();
+        map.remove(profile.capability());
+        map.remove(NX4_GRID8);
+        map.remove(grid::R2_PLAN_KEY);
+        active[old_key] = json!(profile.spec_sha());
+        active[NX4_GRID8_420] = json!([]);
+        let mut client = usb(cache, active.clone(), Value::Null, 0, true);
+        assert!(matches!(client.connect(), Err(Error::Closed)));
+        assert_eq!(
+            packet(&client.transport.sent[1]).1["tuna_nx4_select_v1"],
+            "base"
+        );
+        assert!(client.status.lock().unwrap()["grid8_profile"].is_null());
+        // Even a wrong ready list cannot bind the old policy to the shared graph.
+        active.as_object_mut().unwrap().remove(NX4_GRID8_420);
+        active[NX4_GRID8] = json!([Px421.id()]);
+        if profile == Grid8::NooV8R2 {
+            active[grid::R2_PLAN_KEY] = json!(grid::R2_PLAN_SHA);
+        }
+        let mut client = usb(cache, active, spec.clone(), grid::REPLY, true);
+        assert!(client.connect().is_err());
+        assert_ne!(px::profile(cache).current_id, Some(profile.id()));
+    }
+}
+
+#[test]
 fn standalone_px420_only_returns_to_base_and_retrained_noo_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();

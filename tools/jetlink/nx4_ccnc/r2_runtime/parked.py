@@ -50,7 +50,7 @@ def fixture(bundle, evidence, out):
     print('172 reference requests and 2214-float Orin replies', full.hexdigest())
 
 
-def retrieve(out, serial, ssh):
+def retrieve(weights, out, serial, ssh):
   # Deliberately separate from offline preparation. Only read the previously
   # identified regular file, always using the staged P/standstill monitor.
   comma = [ssh, '-oBatchMode=yes', '-oConnectTimeout=5', 'comma4-ts', '/data/tmp/nx4-r2/r2_parked', '--check-park']
@@ -65,18 +65,18 @@ def retrieve(out, serial, ssh):
     with plan.open('xb') as dest:
       subprocess.run(remote, check=True, timeout=600, stdin=subprocess.DEVNULL, stdout=dest)
     subprocess.run(comma, check=True, timeout=15, stdin=subprocess.DEVNULL)
-    package(plan, out, serial)
+    package(plan, weights, out, serial)
 
 
-def package(plan, out, serial):
+def package(plan, weights, out, serial):
   if out.exists():
     raise FileExistsError(out)
   with tempfile.TemporaryDirectory(dir=out.parent) as work:
     staged = Path(work) / 'release'
-    build.build(plan, staged, serial)
+    build.build(plan, weights, staged, serial)
     manifest = json.loads((staged / 'jetson-release.unsigned.json').read_bytes())
     restored = Path(work) / 'verified.plan'
-    split.assemble(staged, manifest['files'][1:], restored, build.PLAN_SIZE, build.PLAN_SHA)
+    split.assemble(staged, manifest['files'][1:], restored, build.PLAN_SIZE, build.PLAN_SHA, build.px429.WEIGHTS)
     with restored.open('rb') as file:
       if hashlib.file_digest(file, 'sha256').hexdigest() != build.PLAN_SHA:
         raise ValueError('Reassembled file readback failed')
@@ -87,13 +87,14 @@ def package(plan, out, serial):
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
   subs = parser.add_subparsers(dest='action', required=True)
-  for name, paths in [('fixture', ('bundle', 'evidence', 'out')), ('package', ('plan', 'out'))]:
+  for name, paths in [('fixture', ('bundle', 'evidence', 'out')), ('package', ('plan', 'weights', 'out'))]:
     sub = subs.add_parser(name)
     for field in paths:
       sub.add_argument(field, type=Path)
     if name == 'package':
       sub.add_argument('--serial', type=int, required=True)
   remote = subs.add_parser('retrieve-parked', help='Only after explicit device approval and staging r2_parked')
+  remote.add_argument('weights', type=Path)
   remote.add_argument('out', type=Path)
   remote.add_argument('--serial', type=int, required=True)
   remote.add_argument('--ssh', choices=('ssh', 'ssh.exe'), default='ssh')
@@ -101,6 +102,6 @@ if __name__ == '__main__':
   if args.action == 'fixture':
     fixture(args.bundle, args.evidence, args.out)
   elif args.action == 'retrieve-parked':
-    retrieve(args.out, args.serial, args.ssh)
+    retrieve(args.weights, args.out, args.serial, args.ssh)
   else:
-    package(args.plan, args.out, args.serial)
+    package(args.plan, args.weights, args.out, args.serial)

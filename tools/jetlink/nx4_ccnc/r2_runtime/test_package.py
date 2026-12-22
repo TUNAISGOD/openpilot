@@ -16,9 +16,14 @@ import test_receiver as receiver
 import test_px_link as fixture
 import packages as pkg
 import parked
+import px429
 
 MANIFEST = runpy.run_path(str(HERE.parent / 'comma_pull/sign_release.py'))['manifest']
 BODY = bytes(range(255)) * 521
+WEIGHTS = b'new weights'
+PINNED = len(WEIGHTS), sha256(WEIGHTS).hexdigest()
+HEADS = 'openpilot/selfdrive/modeld/parallax/heads/'
+SERIAL2, SERIAL3 = 'nx4-grid8-px421/springbock_noo_v8', 'nx4-grid8-r2'
 
 
 class Package(receiver.Temporary):
@@ -27,16 +32,16 @@ class Package(receiver.Temporary):
     self.plan = self.root / 'source'
     self.plan.write_bytes(BODY)
     self.digest = sha256(BODY).hexdigest()
-    self.parts = split.split(self.plan, self.root, len(BODY), self.digest)
+    self.parts = split.split(self.plan, self.root, len(BODY), self.digest, WEIGHTS)
     self.dest = self.root / 'verified.plan'
 
-  def assemble(self, digest=None):
-    split.assemble(self.root, self.parts, self.dest, len(BODY), digest or self.digest)
+  def assemble(self, digest=None, weights=PINNED):
+    return split.assemble(self.root, self.parts, self.dest, len(BODY), digest or self.digest, weights)
 
   def test_split_and_reassemble(self):
-    self.assertLessEqual((build.PLAN_SIZE + 1) // 2, split.LIMIT)
+    self.assertLess((build.PLAN_SIZE + 1) // 2 + px429.WEIGHTS[0], 400_000_000)
     self.assertGreater(build.PLAN_SIZE, split.LIMIT)
-    self.assemble()
+    self.assertEqual(self.assemble(), WEIGHTS)
     self.assertEqual(self.dest.read_bytes(), BODY)
     with self.assertRaises(FileExistsError):
       self.assemble()
@@ -46,22 +51,23 @@ class Package(receiver.Temporary):
     for part in self.parts:
       path = self.root / part['name']
       original = path.read_bytes()
-      for bad in (original[:-1], original + b'x', b'x' + original[1:]):
+      for bad in (original[:-1], original + b'x', b'x' + original[1:], original[:-1] + b'x'):
         path.write_bytes(bad)
         with self.assertRaises(ValueError):
           self.assemble()
         self.assertEqual(before, set(self.root.iterdir()))
       path.write_bytes(original)
-    with self.assertRaises(ValueError):
-      self.assemble('0' * 64)
-    self.assertEqual(before, set(self.root.iterdir()))
+    for wrong in (dict(digest='0' * 64), dict(weights=(PINNED[0], '0' * 64)), dict(weights=(PINNED[0] - 1, PINNED[1]))):
+      with self.assertRaises(ValueError):
+        self.assemble(**wrong)
+      self.assertEqual(before, set(self.root.iterdir()))
 
   def test_reordered_or_oversized(self):
     self.parts.reverse()
     with self.assertRaises(ValueError):
       self.assemble()
     with patch.object(split, 'LIMIT', 100), self.assertRaises(ValueError):
-      split.split(self.plan, self.root, len(BODY), self.digest)
+      split.split(self.plan, self.root, len(BODY), self.digest, WEIGHTS)
 
   def test_interrupt_during_write(self):
     with patch.object(split, 'copy_exact', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
@@ -73,28 +79,36 @@ class Package(receiver.Temporary):
     dest = self.root / 'unsigned'
     with (patch.object(parked.subprocess, 'run', side_effect=RuntimeError('not parked')) as run,
           self.assertRaises(RuntimeError)):
-      parked.retrieve(dest, 3, 'ssh')
+      parked.retrieve(self.plan, dest, 4, 'ssh')
     self.assertEqual(run.call_count, 1)
     self.assertNotIn('jetson-ts', run.call_args.args[0])
     with patch.object(parked.subprocess, 'run') as run, self.assertRaises(ValueError):
-      parked.retrieve(dest, 3, 'ssh')
+      parked.retrieve(self.plan, dest, 4, 'ssh')
     self.assertEqual(run.call_count, 3)
     self.assertFalse(dest.exists())
 
-  def test_refuse_fake_plan_before_release(self):
-    with self.assertRaises(ValueError):
-      build.build(self.plan, self.root / 'output', 3)
+  def test_refuse_fake_plan_or_weights_before_release(self):
+    weights = self.root / 'weights'
+    weights.write_bytes(WEIGHTS)
+    with self.assertRaisesRegex(ValueError, 'PX429 weights'):
+      build.build(self.plan, weights, self.root / 'output', 4)
+    with patch.object(px429, 'WEIGHTS', PINNED):
+      with self.assertRaisesRegex(ValueError, 'serial'):
+        build.build(self.plan, weights, self.root / 'output', 3)
+      with self.assertRaisesRegex(ValueError, 'plan size'):
+        build.build(self.plan, weights, self.root / 'output', 4)
     self.assertFalse((self.root / 'output').exists())
     (self.root / pkg.SELECTOR).write_bytes(b'test')
-    with self.assertRaises(ValueError):
-      MANIFEST(self.root, 3, split.VERSION)
+    for serial in (3, 4):
+      with self.assertRaisesRegex(ValueError, 'part size or release serial'):
+        MANIFEST(self.root, serial, split.VERSION)
 
   def installer(self):
     path = self.root / pkg.SELECTOR
     build.selector(path, self.parts)
     archive = path.read_bytes()
     first = dict(name=pkg.SELECTOR, size=len(archive), sha256=sha256(archive).hexdigest())
-    raw = receiver.release_bytes(dict(target=pkg.TARGET, serial=3, files=[first, *self.parts]))
+    raw = receiver.release_bytes(dict(target=pkg.TARGET, serial=4, files=[first, *self.parts]))
     sig = self.signer()(raw)
     release = pkg.signed(raw, sig, self.root)
     api = pkg.installer(archive, release, self.root / 'install')
@@ -106,12 +120,18 @@ class Package(receiver.Temporary):
     self.assertNotEqual(api.link.R2, build.R2.profile)
     self.assertEqual(api.PARTS, self.parts)
     self.assertEqual(api.SPEC, build.R2.spec)
-    self.assertNotEqual(api.link.PX421_STORE, api.link.STORE)
+    # The deployed receiver refuses to replace the active store or add-on.
+    self.assertEqual(api.link.STORE, pkg.DATA / 'nx4-grid8-px429')
+    self.assertNotIn(api.link.STORE, (api.link.PX421_STORE, pkg.DATA / SERIAL3))
+    self.assertNotIn(api.link.ADDON, (api.OLD, api.FIRST_R2))
+    self.assertEqual(api.WEIGHTS, px429.WEIGHTS)
+    self.assertEqual(api.link.OVERLAY, px429.HASHES)
+    self.assertEqual(api.link.OVERLAY.keys(), {*api.EDITS, *api.RECORDS, api.WEIGHTS_FILE})
     return api
 
   def test_signed_installer_and_legacy_selector(self):
     api = self.installer()
-    api.assemble(self.root, api.PARTS, self.dest, len(BODY), self.digest)
+    api.assemble(self.root, api.PARTS, self.dest, len(BODY), self.digest, PINNED)
     self.assertEqual(self.dest.read_bytes(), BODY)
     old = self.root / 'old.tar'
     runpy.run_path(str(HERE.parent / 'package_selector.py'))['build'](old)
@@ -133,7 +153,7 @@ class Package(receiver.Temporary):
       active = fixture.session(link.R2)
       reply = active.handle(fixture.packet(client=client))
       self.assertEqual(reply[cap], link.R2_SPEC)
-      old_key = 'carrot_springbock_noo_v8_px420_bsd'
+      old_key = 'carrot_springbock_noo_v8_r2_px420_bsd'
       self.assertNotIn(old_key, reply)
       engine = fixture.packet(fixture.Msg.ENGINE_REQ, sha256=link.R2_MODEL, nbytes=link.R2_SIZE)
       self.assertEqual(active.handle(engine), 'handled')
@@ -143,14 +163,59 @@ class Package(receiver.Temporary):
         base = fixture.session()
         base.handle(fixture.packet(client=client | bad))
         self.assertEqual(base.handle(fixture.choose(link.R2, client=client | bad)), 'nx4_invalid_switch')
+      split_key = 'carrot_springbock_noo_v8_px420_bsd'
       old = fixture.session()
-      legacy = {'name': 'jetlinkd-rs', 'nonce': 'abc', link.READY: True, old_key: link.SPEC}
+      legacy = {'name': 'jetlinkd-rs', 'nonce': 'abc', link.READY: True, split_key: link.SPEC}
       reply = old.handle(fixture.packet(client=legacy))
       self.assertNotIn(link.NOO, reply[link.READY])
       self.assertNotIn(link.R2_KEY, reply)
       self.assertEqual(old.handle(fixture.choose(link.NOO, client=legacy)), 'nx4_invalid_switch')
       with patch.dict(link.session_type.__globals__, validate=lambda m: link.require(m != link.R2, 'bad')):
         self.assertNotIn(link.R2_KEY, fixture.session().handle(fixture.packet(client=client)))
+
+  def test_px429_hello_and_older_comma_only_returns_to_ls2(self):
+    link = self.installer().link
+    self.assertEqual(link.WIRE, {link.PX: 'carrot_parallax_v429_bsd', link.R2: 'carrot_springbock_noo_v8_r2_px429_bsd'})
+    who = {'name': 'jetlinkd-rs', 'nonce': 'abc'}
+    with patch.object(fixture, 'link', link), patch.dict(link.session_type.__globals__, validate=Mock()):
+      client = who | {link.READY: True, link.WIRE[link.PX]: link.SPEC}
+      base = fixture.session()
+      self.assertEqual(base.handle(fixture.packet(client=client))[link.READY], [link.PX])
+      with self.assertRaises(link.Switch) as switch:
+        base.handle(fixture.choose(link.PX, client=client))
+      self.assertEqual(switch.exception.args, (link.PX,))
+      engine = fixture.packet(fixture.Msg.ENGINE_REQ, 2, sha256=link.MODEL, nbytes=link.SIZE)
+      active = fixture.session(link.PX)
+      self.assertEqual(active.handle(fixture.packet(client=client))[link.WIRE[link.PX]], link.SPEC)
+      self.assertEqual(active.handle(engine), 'handled')
+      old_px = {link.READY_421: True, 'carrot_parallax_v421_bsd': link.SPEC}
+      old_r2 = {link.READY_421: True, link.R2_KEY: link.R2_PLAN, 'carrot_springbock_noo_v8_r2_px420_bsd': link.R2_SPEC}
+      old_noo = {'carrot_springbock_noo_v8_px420_bsd': link.SPEC}
+      for old in (old_px, old_r2, old_noo, {link.READY_421: True, link.WIRE[link.PX]: link.SPEC},
+                  {link.READY: True, 'carrot_parallax_v421_bsd': link.SPEC}):
+        old = who | old
+        key = next((k for k in (link.READY, link.READY_421) if k in old), link.READY_420)
+        for mode in ('base', link.PX, link.R2):
+          s = fixture.session(mode)
+          if mode == link.R2:  # No matching r2 offer, so the r2 host itself hands over to LS2.
+            with self.assertRaises(link.Switch) as switch:
+              s.handle(fixture.packet(client=old))
+            self.assertEqual(switch.exception.args, ('base',))
+            continue
+          reply = s.handle(fixture.packet(client=old))
+          self.assertEqual(reply[link.CAP], mode)
+          self.assertEqual(reply[key], [link.PX] if key == link.READY else [])
+          self.assertFalse(any(k.startswith(link.POLICY_PREFIXES) for k in reply))
+          self.assertNotIn(link.R2_KEY, reply)
+          for target in {link.PX, link.R2} - {mode}:
+            self.assertEqual(s.handle(fixture.choose(target, client=old)), 'nx4_invalid_switch')
+            s.handle(fixture.packet(client=old))
+          if mode != 'base':
+            self.assertEqual(s.handle(engine), 'nx4_px_contract')
+            s.handle(fixture.packet(client=old))
+            with self.assertRaises(link.Switch) as switch:
+              s.handle(fixture.choose('base', client=old))
+            self.assertEqual(switch.exception.args, ('base',))
 
   def test_diagnostic_guard_cannot_be_selected_by_mixed_greetings(self):
     link = self.installer().link
@@ -175,30 +240,34 @@ class Package(receiver.Temporary):
         self.assertEqual(timer.call_args.args[0], 120)
         timer.return_value.start.assert_called_once()
 
-  def local_installer(self):
+  def local_installer(self, start=SERIAL3):
     api = self.installer()
     link = api.link
-    store = self.root / 'nx4-grid8-r2'
+    store = self.root / 'nx4-grid8-px429'
     previous = self.root / 'nx4-grid8-px421'
-    old = previous / link.NOO
-    runtime = old / 'runtime'
-    files = {'tools/jetlink/server.py': b'host', 'openpilot/selfdrive/modeld/parallax/heads/parallax_v4.npz': b'weights',
-             link.LIB + '/turn.plan': b'turn', link.LIB + '/curb.plan': b'curb', 'SOURCE_COMMIT': b'source'}
+    source = previous / link.PX
+    runtime = source / 'runtime'
+    files = {'tools/jetlink/server.py': b'host', HEADS + 'parallax_v4.npz': b'weights', HEADS + 'parallax_v4.json': b'record',
+             HEADS + 'v4.py': b'NAME = "V4.2.1"', 'SOURCE_COMMIT': b'source', 'tools/jetlink/updater': b'unused'}
     for name, data in files.items():
       path = runtime / name
       path.parent.mkdir(parents=True, exist_ok=True)
       path.write_bytes(data)
-    manifest = old / 'nx4-manifest.json'
+    manifest = source / 'nx4-manifest.json'
     manifest.write_text(json.dumps(dict(files=link.inventory(runtime))))
-    link.MANIFESTS[link.NOO] = link.digest(manifest)
-    for folder in (previous / link.PX, previous / 'ccnc_models', previous / 'cache', self.root / 'cache'):
+    link.MANIFESTS[link.PX] = link.digest(manifest)
+    old = self.root / start
+    names = ['nx4-manifest.json', 'runtime'] if start == SERIAL2 else ['px420-source.json', 'runtime', 'cache', 'modules', 'prepared.json']
+    for name in names:
+      (old / name).mkdir(parents=True)
+      (old / name / 'marker').write_bytes(b'old')
+    for folder in (previous / 'ccnc_models', previous / 'cache', self.root / 'cache'):
       folder.mkdir()
       (folder / 'marker').write_bytes(b'preserved')
     (self.root / 'cache/last-loaded.json').write_text(json.dumps(dict(sha256=link.LS2)))
     server = self.root / 'server.py'
-    target = b'/tools/nx4_grid8_r2_v1/server'
-    server.write_bytes(api.previous_hook(target))
-    addon = self.root / 'addon'
+    target = b'/tools/nx4_grid8_px429_v1/server'
+    server.write_bytes(api.hook(target, api.OLD if start == SERIAL2 else api.FIRST_R2))
 
     def trusted(path):
       link.require(path.resolve(strict=True) == path and not path.is_symlink(), path)
@@ -209,18 +278,27 @@ class Package(receiver.Temporary):
         setattr(ns, key, value)
         func.__globals__[key] = value
 
+    edits, records = {HEADS + 'v4.py': [('V4.2.1', 'V4.2.9')]}, {HEADS + 'parallax_v4.json': b'new record'}
+    overlay = {HEADS + 'v4.py': b'NAME = "V4.2.9"', **records, HEADS + 'parallax_v4.npz': WEIGHTS}
+    addon = self.root / link.ADDON.name
     settings(link, link.validate, STORE=store, DATA=self.root, HOST=self.root, PX421_STORE=previous,
-             ADDON=addon, R2_BYTES=len(BODY), R2_PLAN=self.digest, trusted=trusted,
-             check_gate=Mock(), check_runtime=Mock(), check_cache=Mock())
+             ADDON=addon, R2_BYTES=len(BODY), R2_PLAN=self.digest, trusted=trusted, check_gate=Mock(),
+             check_runtime=Mock(), check_cache=Mock(), OVERLAY={k: sha256(v).hexdigest() for k, v in overlay.items()})
     settings(api.base, api.base.activate, SERVER=server, BACKUP=addon / 'server.py.original',
              MODULE=addon / 'nx4_px_link.py', stopped=Mock(return_value=77))
     settings(api, api.install, SERVER=server, stopped=api.base.stopped, verify_previous_addon=Mock(),
-             entrypoint=lambda: (server.read_bytes(), b'original', target))
+             WEIGHTS=PINNED, EDITS=edits, RECORDS=records, entrypoint=lambda: (server.read_bytes(), b'original', target))
     self.replace(api.shutil, 'disk_usage', return_value=NS(free=4 << 30))
     self.replace(api.pwd, 'getpwnam', return_value=NS(pw_uid=3000, pw_gid=3000))
     self.replace(api.os, 'getgrouplist', return_value=[3000])
     probe = self.replace(api.subprocess, 'run')
     return api, old, probe
+
+  def preserved(self, api):
+    previous = api.link.PX421_STORE
+    self.assertEqual((previous / api.link.PX / 'runtime' / HEADS / 'parallax_v4.npz').read_bytes(), b'weights')
+    for root in (previous / 'ccnc_models', previous / 'cache', self.root / 'cache'):
+      self.assertEqual((root / 'marker').read_bytes(), b'preserved')
 
   def test_staged_store_published_only_after_successful_probe(self):
     api, old, probe = self.local_installer()
@@ -242,40 +320,67 @@ class Package(receiver.Temporary):
     with self.assertRaises(ValueError):
       api.verify_profiles(store)
 
-  def test_standalone_runtime_checks_each_copy_and_excludes_split_engines(self):
+  def test_corrupt_parts_or_low_space_publish_nothing(self):
     api, old, probe = self.local_installer()
-    link = api.link
-    source = old / 'runtime/tools/jetlink/server.py'
-    source.write_bytes(b'bad')
-    with self.assertRaisesRegex(ValueError, 'PX420 host changed'):
+    before = api.SERVER.read_bytes()
+    path = self.root / self.parts[1]['name']
+    original = path.read_bytes()
+    path.write_bytes(original[:-1] + b'x')
+    with self.assertRaisesRegex(ValueError, 'part SHA-256'):
+      api.prepare(self.root, None, 77)
+    path.write_bytes(original)
+    with patch.dict(api.install.__globals__, WEIGHTS=(PINNED[0], '0' * 64)), self.assertRaisesRegex(ValueError, 'PX weights'):
+      api.prepare(self.root, None, 77)
+    with patch.object(api.shutil, 'disk_usage', return_value=NS(free=2 << 30)), self.assertRaisesRegex(ValueError, 'space'):
       api.prepare(self.root, None, 77)
     probe.assert_not_called()
-    source.write_bytes(b'host')
-    api.prepare(self.root, None, 77)
+    self.assertFalse(api.link.STORE.exists())
+    self.assertFalse(list(self.root.glob('.nx4-r2-*')))
+    self.assertEqual(api.SERVER.read_bytes(), before)
     self.assertTrue(old.is_dir())
-    runtime = link.STORE / 'runtime'
-    for name in ('turn.plan', 'curb.plan'):
-      self.assertFalse((runtime / link.LIB / name).exists())
-      self.assertTrue((old / 'runtime' / link.LIB / name).exists())
-    self.assertEqual((runtime / 'openpilot/selfdrive/modeld/parallax/heads/parallax_v4.npz').read_bytes(), b'weights')
-    self.assertNotEqual(source.stat().st_ino, (runtime / 'tools/jetlink/server.py').stat().st_ino)
+    self.preserved(api)
+
+  def test_shared_host_has_only_the_pinned_changes(self):
+    api, _, probe = self.local_installer()
+    link = api.link
+    runtime = link.PX421_STORE / link.PX / 'runtime'
+    source = runtime / 'tools/jetlink/server.py'
+    source.write_bytes(b'bad')
+    with self.assertRaisesRegex(ValueError, 'PX421 host changed'):
+      api.prepare(self.root, None, 77)
+    source.write_bytes(b'host')
+    with patch.dict(api.install.__globals__, EDITS={}), self.assertRaisesRegex(ValueError, 'PX429 host'):
+      api.prepare(self.root, None, 77)
+    probe.assert_not_called()
+    api.prepare(self.root, None, 77)
+    new = link.STORE / 'runtime'
+    self.assertEqual({str(p.relative_to(new)): p.read_bytes() for p in new.rglob('*') if p.is_file()},
+                     {'tools/jetlink/server.py': b'host', 'SOURCE_COMMIT': b'source', HEADS + 'parallax_v4.npz': WEIGHTS,
+                      HEADS + 'parallax_v4.json': b'new record', HEADS + 'v4.py': b'NAME = "V4.2.9"'})
+    self.assertNotEqual(source.stat().st_ino, (new / 'tools/jetlink/server.py').stat().st_ino)
+    self.preserved(api)
     link.check_cache.reset_mock()
     link.check_runtime.reset_mock()
     link.validate(link.R2, full=True)
     link.check_cache.assert_not_called()
     link.check_runtime.assert_not_called()
-    (runtime / 'tools/jetlink/server.py').write_bytes(b'evil')
-    for full in (False, True):
-      with self.assertRaisesRegex(ValueError, 'r2 runtime changed'):
-        link.validate(link.R2, full=full)
+    link.validate(link.PX, full=True)
+    link.check_cache.assert_called_once_with(link.PX421_STORE, link.PX, full=True)
+    link.check_runtime.assert_called_once_with(link.PX421_STORE, link.PX)
+    (new / 'tools/jetlink/server.py').write_bytes(b'evil')
+    for mode in link.WIRE:
+      for full in (False, True):
+        with self.assertRaisesRegex(ValueError, 'PX429 runtime changed'):
+          link.validate(mode, full=full)
+    self.assertEqual(link.available(), [])
 
-  def test_commit_then_retire_live_repeat_and_rollback_without_split(self):
-    api, old, _ = self.local_installer()
+  def check_commit(self, start):
+    api, old, _ = self.local_installer(start)
     link = api.link
     api.prepare(self.root, None, 77)
     api.install('check', 77)
     self.assertTrue(old.is_dir())
-    previous, _, target = api.entrypoint()
+    _, _, target = api.entrypoint()
     activate = api.base.activate
 
     def commit(*args):
@@ -298,18 +403,23 @@ class Package(receiver.Temporary):
     self.assertEqual(link.available(), [link.PX, link.R2])
     api.install('rollback-421', 77)
     api.install('rollback-421', 77)
-    self.assertEqual(api.SERVER.read_bytes(), previous)
+    self.assertEqual(api.SERVER.read_bytes(), b'/tools/nx4_grid8_v421_bsd/server')
     api.install('install', 77)
     self.assertEqual(api.SERVER.read_bytes(), target)
     self.assertFalse(old.exists())
-    for root in (old.parent / link.PX, old.parent / 'ccnc_models', old.parent / 'cache', self.root / 'cache'):
-      self.assertEqual((root / 'marker').read_bytes(), b'preserved')
+    self.preserved(api)
 
-  def test_interrupted_activation_and_late_receipt_failure_preserve_split_for_retry(self):
-    api, old, _ = self.local_installer()
+  def test_commit_then_retire_live_repeat_and_rollback_from_serial_2(self):
+    self.check_commit(SERIAL2)
+
+  def test_commit_then_retire_live_repeat_and_rollback_from_serial_3(self):
+    self.check_commit(SERIAL3)
+
+  def check_failure(self, start):
+    api, old, _ = self.local_installer(start)
     api.prepare(self.root, None, 77)
     previous = api.SERVER.read_bytes()
-    marker = old / 'runtime/tools/jetlink/server.py'
+    marker = old / 'runtime/marker'
     identity = api.link.mark(marker)
     with patch.dict(api.install.__globals__, verify_addon=Mock(side_effect=[None, KeyboardInterrupt])):
       with self.assertRaises(KeyboardInterrupt):
@@ -326,18 +436,77 @@ class Package(receiver.Temporary):
       self.assertEqual(api.SERVER.read_bytes(), previous)
       self.assertEqual(api.link.mark(marker), identity)
       self.assertFalse(api.RETIRED.exists())
+    self.preserved(api)
 
-  def test_retirement_refuses_symlink_or_noncanonical_store(self):
+  def test_interrupted_activation_and_late_receipt_failure_preserve_old_store_for_retry_from_serial_2(self):
+    self.check_failure(SERIAL2)
+
+  def test_interrupted_activation_and_late_receipt_failure_preserve_old_store_for_retry_from_serial_3(self):
+    self.check_failure(SERIAL3)
+
+  def test_partial_retirement_restores_both_old_stores(self):
+    api, first, _ = self.local_installer()
+    split_store = self.root / SERIAL2
+    for name in ('nx4-manifest.json', 'runtime'):
+      (split_store / name).mkdir(parents=True)
+    api.prepare(self.root, None, 77)
+    before = api.SERVER.read_bytes()
+    rename, moved = Path.rename, []
+
+    def fail_second(path, dest):
+      if dest.parent == api.RETIRED and moved:
+        raise OSError('rename')
+      moved.append(path)
+      return rename(path, dest)
+
+    with patch.object(Path, 'rename', fail_second), self.assertRaisesRegex(OSError, 'rename'):
+      api.install('install', 77)
+    self.assertEqual(moved, [split_store])
+    self.assertFalse(split_store.exists())
+    with self.assertRaisesRegex(ValueError, 'rollback conflict'):
+      api.write(api.SERVER, b'other')
+    api.write(api.SERVER, before)
+    self.assertEqual(api.SERVER.read_bytes(), before)
+    self.assertTrue(first.is_dir() and split_store.is_dir() and not api.RETIRED.exists())
+
+  def test_retirement_refuses_symlink_unknown_files_or_noncanonical_store(self):
     api, old, _ = self.local_installer()
     api.prepare(self.root, None, 77)
+    (old / 'unknown').write_bytes(b'user data')
+    with self.assertRaisesRegex(ValueError, 'unexpected old store'):
+      api.install('install', 77)
+    self.assertEqual((old / 'unknown').read_bytes(), b'user data')
+    (old / 'unknown').unlink()
     old.rename(old.with_name('unrelated'))
-    old.symlink_to(old.parent / api.link.PX)
+    old.symlink_to(api.link.PX421_STORE)
     with self.assertRaises(ValueError):
       api.install('install', 77)
     self.assertTrue(old.is_symlink())
-    self.assertEqual((old / 'marker').read_bytes(), b'preserved')
+    self.preserved(api)
     with patch.object(api.link, 'NOO', api.link.PX), self.assertRaisesRegex(ValueError, 'retirement path'):
       api.install('install', 77)
+
+  def test_only_approved_entry_points_and_selectors(self):
+    api = self.installer()
+    host = b'x' + api.OLD.name.encode()
+    target = b'/' + api.link.ADDON.name.encode() + b'/'
+    server = self.root / 'server.py'
+    backup = self.root / api.OLD.name / 'server.py.original'
+    backup.parent.mkdir()
+    backup.write_bytes(host)
+    check = Mock()
+    values = dict(SERVER=server, OLD=backup.parent, verify_previous_addon=Mock(), verify_addon_source=check)
+    with (patch.dict(api.entrypoint.__globals__, values), patch.object(api.base, 'trusted'),
+          patch.object(api.base, 'patched', return_value=b'/' + api.OLD.name.encode() + b'/'),
+          patch.object(Path, 'resolve', return_value=api.link.BASE)):
+      for addon in (api.OLD, api.FIRST_R2, api.link.ADDON):
+        server.write_bytes(b'/' + addon.name.encode() + b'/')
+        self.assertEqual(api.entrypoint(), (server.read_bytes(), host, target))
+      check.assert_called_once_with(api.FIRST_R2)
+      for other in (host, b'/nx4_grid8_v420_bsd/', b'/nx4_grid8_other/'):
+        server.write_bytes(other)
+        with self.assertRaisesRegex(ValueError, 'intact PX421 or r2'):
+          api.entrypoint()
 
   def test_interrupted_activation_restores_real_previous_file(self):
     api = self.installer()

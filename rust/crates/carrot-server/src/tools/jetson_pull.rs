@@ -71,6 +71,25 @@ pub(super) fn paired() -> bool {
     Path::new(ROOT).join("enabled").is_file()
 }
 
+/// First serial and exact part sizes of an r2 release.
+fn r2_parts(version: &str) -> Option<(i32, [u64; 2])> {
+    match version {
+        "42102" => Some((3, [395_003_414; 2])),
+        // The second part ends with the 3,276,662-byte PX V4.2.9 weights.
+        "42902" => Some((4, [395_003_414, 398_280_076])),
+        _ => None,
+    }
+}
+
+fn signed_r2(r: &Release) -> bool {
+    r.files[1]
+        .name
+        .strip_prefix("nx4-parallax-px")
+        .and_then(|s| s.strip_suffix(".tar.gz"))
+        .and_then(r2_parts)
+        .is_some_and(|(serial, _)| r.serial >= serial)
+}
+
 fn parse(raw: &str) -> Check<Release> {
     if !raw.is_ascii() || raw.len() > 2048 || raw.contains(['\r', '\n']) {
         return Err(INVALID);
@@ -91,12 +110,12 @@ fn parse(raw: &str) -> Check<Release> {
     {
         return Err(INVALID);
     }
-    // 42102 retains the paired v2 receiver's three-slot envelope. The last
+    // These retain the paired v2 receiver's three-slot envelope. The last
     // two assets are ordered halves of one plan, never standalone archives.
-    if version == "42102"
-        && (r.serial <= 2 || r.files[1..].iter().any(|part| part.size != 395_003_414))
-    {
-        return Err(INVALID);
+    if let Some((serial, sizes)) = r2_parts(version) {
+        if r.serial < serial || [r.files[1].size, r.files[2].size] != sizes {
+            return Err(INVALID);
+        }
     }
     if version == "421" {
         // The deployed receiver requires matching suffixes. Only standalone
@@ -137,7 +156,7 @@ fn reason(message: &str) -> &'static str {
 }
 fn usb(link: &serde_json::Value, signed_r2: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
     let baseline = r2::verified(link, false).ok_or(BASE)?;
-    // Only 42102 handles a live PX421 baseline (including retired split NOO).
+    // Only r2 releases handle a live PX baseline (including retired split NOO).
     // Earlier upgrades still require an active LS2 session.
     if !signed_r2 && baseline.id != jetson_pick::LS2_ID {
         return Err(BASE);
@@ -418,7 +437,7 @@ async fn install(
     updated: &mut bool,
 ) -> Check<Outcome> {
     let _lock = r2::operation_lock().map_err(|_| FAIL)?;
-    let signed_r2 = r.files[1].name == "nx4-parallax-px42102.tar.gz" && r.serial > 2;
+    let signed_r2 = signed_r2(r);
     let probe = matches!(source, Source::Pull(_)) && prepared_files.is_none();
     let (original, ip) = peer(signed_r2, probe)?;
     if let Source::Parked(_, expected) = source {
@@ -981,6 +1000,33 @@ mod tests {
             data["files"][2]["size"] = size.into();
             assert!(parse(&data.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn px429_release_requires_exact_parts_and_serial_4() {
+        let mut data: serde_json::Value = serde_json::from_str(V1).unwrap();
+        data["serial"] = 4.into();
+        for (i, size) in [(1, 395_003_414), (2, 398_280_076)] {
+            let part = &mut data["files"][i];
+            part["name"] = part["name"]
+                .as_str()
+                .unwrap()
+                .replace("px420", "px42902")
+                .into();
+            part["size"] = size.into();
+        }
+        assert!(signed_r2(&parse(&data.to_string()).unwrap()));
+        for (path, bad) in [
+            ("/serial", 3),
+            ("/files/1/size", 398_280_076),
+            ("/files/2/size", 395_003_414),
+            ("/files/2/size", 398_280_077),
+        ] {
+            let mut data = data.clone();
+            *data.pointer_mut(path).unwrap() = bad.into();
+            assert!(parse(&data.to_string()).is_err(), "{path} {bad}");
+        }
+        assert!(!signed_r2(&parse(V1.trim()).unwrap()));
     }
 
     #[test]

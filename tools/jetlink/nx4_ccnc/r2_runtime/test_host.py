@@ -1,4 +1,4 @@
-"""python -IB test_host.py /path/to/split/out/noo /path/to/2026-12-21_jetlink-apk100"""
+"""python -IB test_host.py /path/to/px421/out/parallax421 /path/to/v4.2.9/parallax_v4.npz /path/to/2026-12-21_jetlink-apk100"""
 import argparse
 import io
 import json
@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 APK = HERE.parent / 'apk_noo'
 sys.path[:0] = [str(HERE), str(APK)]
 import numpy as np
-from test_r2_reply import R2, check_stream, digest, pinned, saved
+from test_r2_reply import PX429, R2, check_stream, digest, pinned, saved
 from r2_reply import Reply
 import build
 import replay
@@ -152,28 +152,30 @@ def check_install_probe(bundle, root, raw):
   engine.close.assert_called_once()
 
 
-def stage_host(bundle, root):
-  # Use the installer's actual allowlist rather than importing the split
-  # host first. Its parallax_wire detects turn/curb at import time.
+def stage_host(bundle, weights, root):
+  # Use the installer's actual allowlist and PX429 changes. parallax_wire
+  # detects the split turn/curb engines at import time.
   parts = [dict(name=name, size=1, sha256='0' * 64) for name in split.NAMES]
   path = root / packages.SELECTOR
   build.selector(path, parts)
   archive = path.read_bytes()
   first = dict(name=packages.SELECTOR, size=len(archive), sha256=digest(archive))
   api = packages.installer(archive, {'files': [first, *parts]}, root / 'installer')
-  runtime = api.copy_runtime(bundle, root)
-  marks = api.link.r2_runtime_marks(root, True)
-  print('r2 runtime:', len(marks), 'files,', sum(mark[1] for mark in marks.values()), 'bytes')
+  runtime = api.copy_runtime(bundle, root, weights)
+  marks = api.link.host_marks(root, True)
+  print('PX429 runtime:', len(marks), 'files,', sum(mark[1] for mark in marks.values()), 'bytes')
   sys.path[:0] = [str(runtime / 'third_party/jetlink'), str(runtime)]
   from jetlink import parallax_wire as px
   from jetlink.spec import ModelSpec
-  assert not px.V8 and px.CAPABILITY == 'carrot_parallax_v420_bsd'
+  assert not px.V8 and px.CAPABILITY == api.link.WIRE[api.link.PX] == 'carrot_parallax_v429_bsd'
+  assert px.WEIGHTS_SHA == api.link.PX_WEIGHTS
   return ModelSpec.from_dict(json.loads((runtime / api.link.GRAPH).read_bytes()))
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('bundle', type=Path)
+  parser.add_argument('weights', type=Path)
   parser.add_argument('evidence', type=Path)
   args = parser.parse_args()
   if not __debug__:
@@ -181,7 +183,7 @@ def main():
   data = pinned(args.evidence / 'r2-usb-offline-gpt-1222/requests-v2-172.zip',
                 '9ef1ea66c94eaeafba31f8af04ab434ec694b0011eae0d47e0f36fa076cae79d')
   with zipfile.ZipFile(io.BytesIO(data)) as archive, tempfile.TemporaryDirectory() as tmp:
-    camera = stage_host(args.bundle.resolve(), Path(tmp))
+    camera = stage_host(args.bundle.resolve(), args.weights.read_bytes(), Path(tmp))
     native = Path(tmp) / 'check_reply'
     subprocess.run(['rustc', '--edition=2021', APK / 'r2_reply_fixture.rs', '-o', native], check=True)
     for side, rows, reference in saved(args.evidence):
@@ -189,7 +191,7 @@ def main():
         check_install_probe(Path(tmp), Path(tmp), rows[0])
       host = Host(camera)
       try:
-        samples = check_stream(host, archive, side, rows, reference, native)
+        samples = check_stream(host, archive, side, rows, reference, native, PX429)
         assert host.engine.device_state.reset.call_count == 7  # initial + six recording boundaries
         assert host.engine.device_state.validate.call_count == 172
         # Ten changes of route ID without a full reset. Each must clear only

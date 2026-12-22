@@ -2614,7 +2614,8 @@ impl<T: Transport> Backend for Client<T> {
 use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
 const PROBE_KEY: &str = "tuna_nx4_r2_parked_probe_v1";
-const NX4_GRID8: &str = "tuna_nx4_grid8_v421_bsd";
+const NX4_GRID8: &str = "tuna_nx4_grid8_v429_bsd";
+const NX4_GRID8_421: &str = "tuna_nx4_grid8_v421_bsd";
 const NX4_GRID8_420: &str = "tuna_nx4_grid8_v420_bsd";
 const NX4_GRID8_407: &str = "tuna_nx4_grid8_v1";
 
@@ -2675,7 +2676,7 @@ fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> 
 fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
     // Only the split NOO v8 is shared with the 4.2.0 selector. A failed
     // update or rollback must leave it selectable with its original key.
-    if hello.get(NX4_GRID8_407).is_some() {
+    if hello.get(NX4_GRID8_407).is_some() || hello.get(NX4_GRID8_421).is_some() {
         return None;
     }
     let (offers, old) = match (hello.get(NX4_GRID8), hello.get(NX4_GRID8_420)) {
@@ -2701,7 +2702,7 @@ fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
         ids.push(id);
     }
     ids.retain(|id| *id != "parallax420");
-    // The signed r2 selector carries its own PX420 host. Its plan pin
+    // The signed r2 selector carries its own PX V4.2.9 host. Its plan pin
     // replaces split NOO, even during a staggered client update.
     if !old && hello[px::R2_PLAN_KEY] == px::R2_PLAN_SHA {
         ids.retain(|id| *id != Grid8::NooV8.id());
@@ -2720,6 +2721,7 @@ fn legacy_official(hello: &Value) -> bool {
         && [
             NX4_LINK,
             NX4_GRID8,
+            NX4_GRID8_421,
             NX4_GRID8_420,
             NX4_GRID8_407,
             crate::aux::CAPABILITY,
@@ -2745,6 +2747,10 @@ fn nx4_mode(hello: &Value) -> Option<&str> {
         "parallax407" if hello["carrot_source_commit"] == px::PX407_SOURCE => Some("legacy_grid8"),
         "parallax420" if hello["carrot_source_commit"] == px::PX420_SOURCE => Some("legacy_grid8"),
         crate::jetson_pick::NOO_V8_ID if hello["carrot_source_commit"] == px::NOO407_SOURCE => {
+            Some("legacy_grid8")
+        }
+        // The first r2 release still has the PX 4.2.0 weights.
+        crate::jetson_pick::R2_ID if hello["carrot_source_commit"] == px::R2_PX420_SOURCE => {
             Some("legacy_grid8")
         }
         id => Grid8::from_id(id)
@@ -2879,6 +2885,7 @@ fn parallax_inventory(status: &mut Value, hello: &Value) {
     let nx4 = nx4_available(hello);
     let protected = hello.get(NX4_LINK).is_some()
         || hello.get(NX4_GRID8).is_some()
+        || hello.get(NX4_GRID8_421).is_some()
         || hello.get(NX4_GRID8_420).is_some()
         || hello.get(NX4_GRID8_407).is_some()
         || (hello["carrot_source_commit"] == NX4_BASE

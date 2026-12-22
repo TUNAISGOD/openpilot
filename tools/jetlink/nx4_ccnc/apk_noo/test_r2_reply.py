@@ -38,6 +38,11 @@ PX420 = {
   'cpu': '1312f8c5f53c39428718a435663a8b07ad55986f691b146953564df57b8034d7',
   'orin': '47197bd4dce8af544c8e6be8f4ff5ba3e16ab988a83370e5c56edc0d23e603fc',
 }
+# The same calls on the unmodified upstream PX V4.2.9 tree 09de0401d8eb79ebde98a90fae08d2764b35e342.
+PX429 = {
+  'cpu': '79922b3d361f1c5ab69f41750d97da3148be78e54256f867e3fffbf6db6e9735',
+  'orin': '34d025812b3e66fd58923ccc776041188524a5cd4e77fceead5371b7931fef70',
+}
 
 
 def digest(data):
@@ -67,7 +72,7 @@ def saved(root):
   yield 'orin', rows, pinned(cpu / 'px-trt.json', 'ffb1300d7179afec55f200d43f38dbcf89e512c1244c485a728adaf267889722')
 
 
-def check_stream(session, archive, side, rows, reference, native):
+def check_stream(session, archive, side, rows, reference, native, expected=PX420):
   assert rows.shape == (172, 22240) and not rows[:, 22207:].any()
   prefixes, tails = hashlib.sha256(), hashlib.sha256()
   samples = []
@@ -90,7 +95,7 @@ def check_stream(session, archive, side, rows, reference, native):
       np.testing.assert_array_equal(row[2063:PREFIX], raw[2063:PREFIX])
       if reply.mode:
         predicted += 1
-        assert row[PREFIX+2] == px['px_forecast_per_m']
+        assert expected is not PX420 or row[PREFIX+2] == px['px_forecast_per_m']
         if predicted == 1:
           check_invalid_predictions(row)
       else:
@@ -101,7 +106,7 @@ def check_stream(session, archive, side, rows, reference, native):
       stream.write(body[8 + replay.CAMERA_BYTES:])
       stream.write(reply.values)
     assert not src.read(1) and predicted == 114
-    assert prefixes.hexdigest() == CORRECTED[side] and tails.hexdigest() == PX420[side]
+    assert prefixes.hexdigest() == CORRECTED[side] and tails.hexdigest() == expected[side]
     stream.seek(0)
     subprocess.run([native, R2.profile, R2.spec['sha256'], R2.spec_sha], stdin=stream, check=True)
   print(f'{side}: 172 exact upstream prefixes, 114 native forecasts + scenes, 58 history-only, 0 nonzero curb rows')

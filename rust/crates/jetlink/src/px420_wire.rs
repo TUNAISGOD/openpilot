@@ -1,5 +1,5 @@
 //! Jetlink v2 Grid8 codec. The r2 graph is distinct from the two split policies.
-//! Standalone PX 4.2.1 (23e807d05) and the original split NOO v8 (97bd415b4).
+//! Standalone PX V4.2.9 (09de0401d) and the original split NOO v8 (97bd415b4).
 //! Run independently with rustc --edition=2021 --test px420_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
@@ -17,6 +17,12 @@ pub fn grid8_model(sha: &str) -> bool {
 pub(crate) const PX407_SOURCE: &str = "4118bbfde0cc1e13729d9d25672e9e75acd39d21";
 pub(crate) const NOO407_SOURCE: &str = "70aafcf42002c02c6d75364876b08ebaa63cc92a";
 pub(crate) const PX420_SOURCE: &str = "6d4f9e6f251c6a53c878c83699210269f408e822";
+pub(crate) const R2_PX420_SOURCE: &str = "8259e3e08d88c8cd92d128e48feec5351acb3869";
+/// Saved choices for the previous weights. They never select a V4.2.9 policy.
+pub(crate) const SUPERSEDED: [&str; 2] = [
+    "carrot_parallax_v421_bsd",
+    "carrot_springbock_noo_v8_r2_px420_bsd",
+];
 pub const BASE: usize = 12;
 pub const MOTION: usize = 10 + 1 + 6400 + 16 * 128 + 16;
 pub const SPEED: usize = BASE + MOTION;
@@ -71,17 +77,18 @@ impl Profile {
 
     pub const fn source(self) -> &'static str {
         match self {
-            Self::Px421 => "a13462183fecceab35199ae8169fa4d896ede6a1",
-            // Both use the pinned NOO host for the PX420 tail.
-            Self::NooV8 | Self::NooV8R2 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
+            // Both share the pinned 4.2.1 host. Only its PX weights and records
+            // are V4.2.9, which the versioned capability identifies.
+            Self::Px421 | Self::NooV8R2 => "a13462183fecceab35199ae8169fa4d896ede6a1",
+            Self::NooV8 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
         }
     }
 
     pub const fn capability(self) -> &'static str {
         match self {
-            Self::Px421 => "carrot_parallax_v421_bsd",
+            Self::Px421 => "carrot_parallax_v429_bsd",
             Self::NooV8 => "carrot_springbock_noo_v8_px420_bsd",
-            Self::NooV8R2 => "carrot_springbock_noo_v8_r2_px420_bsd",
+            Self::NooV8R2 => "carrot_springbock_noo_v8_r2_px429_bsd",
         }
     }
 
@@ -534,7 +541,9 @@ mod tests {
                 ("carrot_parallax_v407_grid8", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_grid8", SPEC_SHA),
                 ("carrot_parallax_v420_bsd", SPEC_SHA),
+                ("carrot_parallax_v421_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px421_bsd", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px429_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_3", SPEC_SHA),
                 (a.capability(), "wrong"),
             ] {
@@ -595,8 +604,16 @@ mod tests {
     fn bsd_signal_word_survives_px421_and_original_noo_map_transitions() {
         assert_eq!(Px421.id(), "parallax421");
         assert_eq!(NooV8.id(), "springbock_noo_v8");
-        assert_eq!(Px421.capability(), "carrot_parallax_v421_bsd");
+        assert_eq!(Px421.capability(), "carrot_parallax_v429_bsd");
         assert_eq!(NooV8.capability(), "carrot_springbock_noo_v8_px420_bsd");
+        assert_eq!(
+            NooV8R2.capability(),
+            "carrot_springbock_noo_v8_r2_px429_bsd"
+        );
+        for old in SUPERSEDED {
+            assert!(Profile::ALL.iter().all(|p| p.capability() != old));
+        }
+        assert_ne!(NooV8R2.source(), R2_PX420_SOURCE);
         assert!(Profile::from_id("parallax407").is_none());
         assert!(Profile::from_id("parallax420").is_none());
         assert_ne!(Px421.source(), PX420_SOURCE);

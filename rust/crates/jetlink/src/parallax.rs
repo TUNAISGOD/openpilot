@@ -68,6 +68,16 @@ impl Choice {
         }
         None
     }
+
+    /// A pick for replaced weights already falls back to LS2. It needs a new
+    /// parked choice, but must not block the next Jetson update.
+    fn superseded(&self) -> bool {
+        self.local
+            && self
+                .grid8
+                .as_deref()
+                .is_some_and(|key| crate::px420_wire::SUPERSEDED.contains(&key))
+    }
 }
 
 fn boot_id() -> std::io::Result<String> {
@@ -250,7 +260,7 @@ pub(crate) fn return_ready(cache: &Path, id: &str, arm: bool) -> Result<(), Erro
         || expected != id
         || choice
             .as_ref()
-            .is_some_and(|c| c.requested && target.is_none())
+            .is_some_and(|c| c.requested && target.is_none() && !c.superseded())
         || state.active != target.is_some()
         || (state.active
             && (state.active_grid8.as_deref() != target.map(Grid8::capability)
@@ -576,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn grid8_connects_only_to_pinned_px421_and_original_noo420() {
+    fn grid8_connects_only_to_pinned_px421_host_and_original_noo420() {
         for (policy, data, sha) in [
             (
                 Grid8::Px421,
@@ -593,6 +603,45 @@ mod tests {
             assert_eq!(release["source_commit"], policy.source());
             assert_eq!(release["model"]["sha256"], PARALLAX_SHA);
             assert_eq!(release["bundle"]["sha256"], sha);
+        }
+        // V4.2.9 replaces weights on the 4.2.1 host for both current policies.
+        assert_eq!(Grid8::NooV8R2.source(), Grid8::Px421.source());
+    }
+
+    #[test]
+    fn replaced_weights_need_a_new_choice_without_blocking_the_next_update() {
+        for old in crate::px420_wire::SUPERSEDED {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path();
+            fs::write(cache.join("orin-model"), jetson_pick::LS2_ID).unwrap();
+            let saved = |key: &str| {
+                let choice = Choice {
+                    boot: "old".into(),
+                    current: false,
+                    requested: true,
+                    local: true,
+                    grid8: Some(key.into()),
+                };
+                store_json(cache, FILE, &choice).unwrap();
+            };
+            saved(old);
+            assert_eq!(profile(cache), Profile::default());
+            assert!(!local_request(cache).unwrap().to_px);
+            assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+            return_ready(cache, jetson_pick::LS2_ID, true).unwrap();
+            for id in [Grid8::Px421.id(), Grid8::NooV8R2.id()] {
+                assert!(return_ready(cache, id, true).is_err());
+            }
+            saved("carrot_parallax_v999_bsd");
+            assert!(return_ready(cache, jetson_pick::LS2_ID, true).is_err());
+            // Live state recorded for the old weights is not an approval either.
+            saved(old);
+            let mut state = LocalBoot::read(cache).unwrap();
+            state.active = true;
+            state.active_grid8 = Some(old.into());
+            store_json(cache, LocalBoot::FILE, &state).unwrap();
+            assert_eq!(profile(cache).current_id, None);
+            assert!(return_ready(cache, jetson_pick::LS2_ID, true).is_err());
         }
     }
 

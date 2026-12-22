@@ -1,4 +1,4 @@
-"""Signed, parked PX421 → r2 transaction. The receiver owns the lock, lease and recovery."""
+"""Signed, parked PX421 or first r2 → PX429 + r2 transaction. The receiver owns the lock, lease and recovery."""
 import hashlib
 import json
 import os
@@ -10,8 +10,9 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
-# The PC builder inserts the two part records, the pinned spec and module
-# bytes here. The receiver verifies this entire installer before run_path.
+# The PC builder inserts the two part records, the pinned spec, module bytes
+# and the PX429 changes here. The receiver verifies this entire installer
+# before run_path.
 # INSERT_RELEASE
 
 # The seven-member selector format is fixed on already paired Jetsons.
@@ -22,42 +23,73 @@ base = SimpleNamespace(**runpy.run_path(str(HERE / 'prepare_engine.py')))
 link, SERVER, require = base.link, base.SERVER, base.require
 maintenance, stopped, verify_addon = base.maintenance, base.stopped, base.verify_addon
 BUNDLES = {mode: (part['name'], part['sha256']) for mode, part in zip((link.PX, link.NOO), PARTS, strict=True)}
+# Both approved starting points. The PX421 add-on also keeps the V8 backup
+# and is the rollback target after this release removes the first r2 store.
 OLD = link.TOOLS / 'nx4_grid8_v421_bsd'
-OLD_SELECTOR = '85b8406933e90c3ea9612aa038f12ead5bc78529978221989b4b3ae56454e4d9'
+FIRST_R2 = link.TOOLS / 'nx4_grid8_r2_v1'
+SELECTORS = {OLD: '85b8406933e90c3ea9612aa038f12ead5bc78529978221989b4b3ae56454e4d9',
+             FIRST_R2: '11fde45715aad70a7fa187c10cbdf21059b73fcbe9b8fc3afa4f357c9af9f8c6'}
 # The receiver extracts this installer under its root-only TemporaryDirectory
 # on CARROT_DATA. It removes that directory after commit or recovery.
-RETIRED = HERE / 'retired-split-noo'
+RETIRED = HERE / 'retired'
 
 
-def split_path():
-  path = link.PX421_STORE / link.NOO
-  require(path == link.DATA / 'nx4-grid8-px421/springbock_noo_v8', 'unknown retirement path')
+def superseded():
+  # The only two stores this release replaces, with their complete contents.
+  # The PX421 host, camera plan, CCNC cache and LS2 are never listed here.
+  split, first = link.PX421_STORE / link.NOO, link.DATA / 'nx4-grid8-r2'
+  require(split == link.DATA / 'nx4-grid8-px421/springbock_noo_v8' and link.STORE not in (first, link.PX421_STORE),
+          'unknown retirement path')
   link.trusted(link.PX421_STORE)
-  return path
+  return {split: {'nx4-manifest.json', 'runtime'},
+          first: {'px420-source.json', 'runtime', 'cache', 'modules', 'prepared.json'}}
+
+
+def check_superseded():
+  found = []
+  for path, names in superseded().items():
+    if os.path.lexists(path):
+      link.trusted(path)
+      require(path.is_dir() and not path.is_mount() and {p.name for p in path.iterdir()} == names, 'unexpected old store')
+      found.append(path)
+  return found
 
 
 def write(path, data, mode=0o644):
   # receiver.restore() writes the old entry point after a failed service
-  # restart, park lease or receipt. The serial-2 live check needs both
-  # original profiles, including their exact inode/ctime proofs, to retry.
+  # restart, park lease or receipt. The previous live check needs its
+  # original stores, including their exact inode/ctime proofs, to retry.
   if path == SERVER and os.path.lexists(RETIRED):
-    original = split_path()
     link.trusted(RETIRED)
-    require(not os.path.lexists(original) and data == previous_hook(SERVER.read_bytes()), 'rollback conflict')
-    RETIRED.rename(original)
-    base.sync(original.parent)
+    target = SERVER.read_bytes()
+    require(data in (hook(target, OLD), hook(target, FIRST_R2)), 'rollback conflict')
+    for original in superseded():
+      saved = RETIRED / original.name
+      if os.path.lexists(saved):
+        require(not os.path.lexists(original), 'rollback conflict')
+        saved.rename(original)
+        base.sync(original.parent)
+    RETIRED.rmdir()
   base.write(path, data, mode)
 
 
+def hook(target, addon):
+  return target.replace(b'/' + link.ADDON.name.encode() + b'/', b'/' + addon.name.encode() + b'/')
+
+
 def previous_hook(target):
-  return target.replace(b'/nx4_grid8_r2_v1/', b'/nx4_grid8_v421_bsd/')
+  return hook(target, FIRST_R2)
+
+
+def verify_addon_source(folder):
+  link.trusted(folder)
+  for name, sha in {**base.DISPLAY, 'nx4_px_link.py': SELECTORS[folder]}.items():
+    link.trusted(folder / name)
+    require(link.digest(folder / name) == sha, 'unexpected module in ' + folder.name)
 
 
 def verify_previous_addon(original):
-  link.trusted(OLD)
-  for name, sha in {**base.DISPLAY, 'nx4_px_link.py': OLD_SELECTOR}.items():
-    link.trusted(OLD / name)
-    require(link.digest(OLD / name) == sha, 'unexpected PX421 module')
+  verify_addon_source(OLD)
   backup = OLD / base.BACKUP.name
   base.trusted(backup)
   require(backup.read_bytes() == original, 'wrong V8 backup')
@@ -69,10 +101,13 @@ def entrypoint():
   require((link.HOST / 'current').resolve(strict=True) == link.BASE, 'unsupported V8')
   original = (OLD / base.BACKUP.name).read_bytes()
   old = base.patched(original)
-  target = old.replace(b'/nx4_grid8_v421_bsd/', b'/nx4_grid8_r2_v1/')
+  target = old.replace(b'/' + OLD.name.encode() + b'/', b'/' + link.ADDON.name.encode() + b'/')
+  first = previous_hook(target)
   current = SERVER.read_bytes()
-  require(old != target and current in (old, target), 'requires an intact PX421 installation')
+  require(len({old, first, target}) == 3 and current in (old, first, target), 'requires an intact PX421 or r2 installation')
   verify_previous_addon(original)
+  if current == first:
+    verify_addon_source(FIRST_R2)
   return current, original, target
 
 
@@ -85,36 +120,39 @@ def addon_files():
 
 
 def verify_previous():
-  # The shared plan and the per-profile proof for parallax421 stay intact.
-  link.validate(link.PX, full=True)
-  old = split_path()
-  if os.path.lexists(old):
-    link.trusted(old)
-    require(old.is_dir() and not old.is_mount() and {p.name for p in old.iterdir()} == {'nx4-manifest.json', 'runtime'},
-            'unexpected split store')
-    link.check_cache(link.PX421_STORE, link.NOO, full=False)
-    link.check_runtime(link.PX421_STORE, link.NOO)
+  # The shared plan, the 4.2.1 host and the proof for parallax421 stay intact.
+  link.check_gate()
+  link.check_previous(True)
+  check_superseded()
 
 
 def verify_profiles(root):
   verify_previous()
-  link.validate(link.R2, full=True, root=root)
+  link.validate_host(root, True)
+  link.validate_r2(root, True)
 
 
-def copy_runtime(source, root):
+def copy_runtime(source, root, weights):
   manifest = source / 'nx4-manifest.json'
   link.trusted(manifest)
-  index = root / 'px420-source.json'
+  index = root / 'px421-source.json'
   write(index, manifest.read_bytes())
   runtime = root / 'runtime'
   runtime.mkdir(mode=0o755)
-  for name, expected in link.runtime_files(index).items():
+  final = link.runtime_files(index)
+  replaced = {**RECORDS, WEIGHTS_FILE: weights}
+  for name, expected in link.source_files(index).items():
     src = source / 'runtime' / name
     link.trusted(src)
     dest = runtime / name
     dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     data = src.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == expected, 'PX420 host changed: ' + name)
+    require(hashlib.sha256(data).hexdigest() == expected, 'PX421 host changed: ' + name)
+    data = replaced.get(name, data)
+    for old, new in EDITS.get(name, ()):
+      require(data.count(old.encode()) == 1, 'PX429 edit: ' + name)
+      data = data.replace(old.encode(), new.encode())
+    require(hashlib.sha256(data).hexdigest() == final[name], 'PX429 host: ' + name)
     write(dest, data)
   # Flush intermediate directories as well as the individual file writes.
   for folder, _, _ in os.walk(runtime, topdown=False):
@@ -123,8 +161,8 @@ def copy_runtime(source, root):
 
 
 def prepare(bundles, model, stamp):
-  require(model is None and not os.path.lexists(link.STORE), 'r2 prebuilt only')
-  require(shutil.disk_usage(link.DATA).free >= (2 << 30) + link.R2_BYTES + (32 << 20), 'insufficient space for separate r2 store')
+  require(model is None and not os.path.lexists(link.STORE), 'PX429 prebuilt only')
+  require(shutil.disk_usage(link.DATA).free >= (2 << 30) + link.R2_BYTES + (32 << 20), 'insufficient space for separate PX429 store')
   account = pwd.getpwnam('jetlink')
   require(account.pw_uid != 0, 'service account required')
   stopped(stamp)
@@ -134,14 +172,14 @@ def prepare(bundles, model, stamp):
     for name in ('cache', 'cache/engines', 'cache/models', 'modules'):
       (root / name).mkdir(mode=0o755)
     plan = root / link.R2_ENGINE
-    runtime = copy_runtime(split_path(), root)
-    assemble(bundles, PARTS, plan, link.R2_BYTES, link.R2_PLAN)
+    weights = assemble(bundles, PARTS, plan, link.R2_BYTES, link.R2_PLAN, WEIGHTS)
+    runtime = copy_runtime(link.PX421_STORE / link.PX, root, weights)
     for name, data in MODULES.items():
       write(root / 'modules' / name, data)
     meta = dict(spec=SPEC, backend='trt', trt_version='10.3.0', device='Orin-sm87', plan_sha256=link.R2_PLAN)
     write(plan.with_suffix('.json'), json.dumps(meta).encode())
     write(root / 'cache/last-loaded.json', json.dumps(dict(sha256=link.R2_MODEL, backend='trt', frame_skip=4)).encode())
-    write(root / 'prepared.json', json.dumps(dict(plan=link.mark(plan), runtime=link.r2_runtime_marks(root, False))).encode())
+    write(root / 'prepared.json', json.dumps(dict(plan=link.mark(plan), runtime=link.host_marks(root, False))).encode())
     root.chmod(0o755)
     verify_profiles(root)
     stopped(stamp)
@@ -152,7 +190,7 @@ def prepare(bundles, model, stamp):
                    extra_groups=os.getgrouplist('jetlink', account.pw_gid), check=True)
     stopped(stamp)
     link.check_gate()
-    require(not os.path.lexists(link.STORE), 'r2 store appeared')
+    require(not os.path.lexists(link.STORE), 'PX429 store appeared')
     base.sync(root / 'cache/engines')
     base.sync(root / 'modules')
     base.sync(root / 'cache')
@@ -164,9 +202,13 @@ def prepare(bundles, model, stamp):
 def install(action, stamp):
   current, original, target = entrypoint()
   if action == 'rollback-421':
-    link.validate(link.PX, full=True)
-    if current == target:
-      base.activate(stamp, current, previous_hook(target), lambda: verify_previous_addon(original))
+    # Independent of every newer store. The comma keeps LS2 until it also
+    # supports 4.2.1 again.
+    link.check_gate()
+    link.check_previous(True)
+    previous = hook(target, OLD)
+    if current != previous:
+      base.activate(stamp, current, previous, lambda: verify_previous_addon(original))
     return
   require(action in ('check', 'install'), 'unknown action')
   verify_profiles(link.STORE)
@@ -179,26 +221,25 @@ def install(action, stamp):
     for path, data in {**files, base.BACKUP: original}.items():
       if os.path.lexists(path):
         link.trusted(path)
-        require(path.read_bytes() == data, 'unrelated r2 edit')
+        require(path.read_bytes() == data, 'unrelated PX429 edit')
       else:
         write(path, data, 0o600 if path == base.BACKUP else 0o644)
     verify_addon(files)
     base.activate(stamp, current, target, lambda: verify_addon(files))
-  if action == 'install':
-    old = split_path()
-    if os.path.lexists(old):
-      stopped(stamp)
-      link.check_gate()
-      verify_addon(files)
-      require(SERVER.read_bytes() == target, 'r2 activation changed')
-      link.trusted(HERE)
-      link.trusted(old)
-      require(not old.is_mount() and not old.is_symlink() and old.is_dir() and not os.path.lexists(RETIRED),
-              'unsafe retirement')
-      # Never let the receiver's eventual recursive cleanup cross a nested
-      # mount, including a same-filesystem bind mount.
-      require(not any(line.split()[4] == str(old) or line.split()[4].startswith(str(old) + '/')
-                      for line in Path('/proc/self/mountinfo').read_text().splitlines()), 'mounted split runtime')
-      old.rename(RETIRED)
-      base.sync(old.parent)
-      base.sync(HERE)
+  if action == 'install' and (old := check_superseded()):
+    stopped(stamp)
+    link.check_gate()
+    verify_addon(files)
+    require(SERVER.read_bytes() == target, 'PX429 activation changed')
+    link.trusted(HERE)
+    require(not os.path.lexists(RETIRED), 'unsafe retirement')
+    # Never let the receiver's eventual recursive cleanup cross a nested
+    # mount, including a same-filesystem bind mount.
+    mounts = [line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    require(not any(m == str(path) or m.startswith(str(path) + '/') for m in mounts for path in old), 'mounted old store')
+    RETIRED.mkdir(mode=0o700)
+    for path in old:
+      path.rename(RETIRED / path.name)
+      base.sync(path.parent)
+    base.sync(RETIRED)
+    base.sync(HERE)

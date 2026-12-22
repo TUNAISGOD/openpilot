@@ -10,9 +10,11 @@ from pathlib import Path
 def manifest(folder, serial, version):
   if not (2 <= serial <= 2147483647 and re.fullmatch('[0-9]{3,6}', version)):
     raise ValueError('invalid serial or PX version')
-  # The fixed-size v2 envelope uses suffix 42102 for two opaque,
-  # ordered halves of the pinned r2 plan. Other suffixes still hold archives.
-  whole = hashlib.sha256() if version == '42102' else None
+  # The fixed-size v2 envelope uses these suffixes for two opaque, ordered
+  # halves of the pinned r2 plan. 42902 also ends with the PX V4.2.9 weights.
+  # Other suffixes still hold archives.
+  previous, tail_size = {'42102': (2, 0), '42902': (3, 3276662)}.get(version, (1, 0))
+  whole = hashlib.sha256() if previous > 1 else None
   files = []
   for name, limit in [('grid8-timing.tar', 2), (f'nx4-parallax-px{version}.tar.gz', 512), (f'nx4-noo-px{version}.tar.gz', 512)]:
     p = folder / name
@@ -21,12 +23,19 @@ def manifest(folder, serial, version):
       raise ValueError(name)
     with p.open('rb') as f:
       if whole is not None and files:
-        if serial <= 2 or size != 395003414:
+        extra = tail_size if len(files) == 2 else 0
+        if serial <= previous or size != 395003414 + extra:
           raise ValueError('Wrong r2 part size or release serial')
         part = hashlib.sha256()
-        while block := f.read(1 << 20):
+        todo = 395003414
+        while todo and (block := f.read(min(1 << 20, todo))):
           part.update(block)
           whole.update(block)
+          todo -= len(block)
+        tail = f.read()
+        part.update(tail)
+        if extra and hashlib.sha256(tail).hexdigest() != 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8':
+          raise ValueError('Unexpected PX V4.2.9 weights')
         digest = part.hexdigest()
       else:
         digest = hashlib.file_digest(f, 'sha256').hexdigest()
