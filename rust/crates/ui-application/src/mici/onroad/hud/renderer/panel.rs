@@ -8,24 +8,36 @@ use crate::{
         slots::{fit, Slot, Slots, LAVENDER},
         style::{self, Anchor, Text},
     },
-    paint::{color, Image},
+    paint::color,
     params::Read,
 };
 use openpilot_ui_framework::{
-    draw::RoundedOutline,
+    draw::{ImageDraw, RoundedOutline},
     geometry::{Point, Rect},
     text::Font,
     text_layout,
 };
 
 const SPEED_FONT: f64 = 40.;
-const SPEED_HEIGHT: f64 = 44.;
-const LABEL_HEIGHT: f64 = 19.;
-const CELL_WIDTH: f64 = 54.;
+const SPEED_HEIGHT: f64 = 40.;
+const LABEL_FONT: f64 = 22.;
+const LABEL_HEIGHT: f64 = 21.;
+const LEFT_WIDTH: f64 = 58.;
+const RIGHT_WIDTH: f64 = 68.;
+// speed_bg.png (307x115) bakes the green cruise arc at x=198..268 (center 233), y=0..16;
+// the bottom swirl starts at y=70. Draw two source crops without touching the scissor state
+// so the parent content clip stays intact and the arc stays centered above cruise_x.
+const SWIRL_SRC_TOP: f64 = 40.;
+const ARC_SRC_X: f64 = 198.;
+const ARC_SRC_WIDTH: f64 = 71.;
+const ARC_SRC_HEIGHT: f64 = 24.;
+const ARC_Y_OFFSET: f64 = 1.;
+const CRUISE_CENTER_Y_OFFSET: f64 = 37.; // y(115) + 37 = 152 -> clears arc (116..132) and swirl (185)
+const ORANGE: u32 = color(255, 145, 0, 245);
 
 pub(super) struct SpeedRow {
     cruise_x: f64,
-    centers: [Option<f64>; 2],
+    centers: [Option<(f64, f64)>; 2],
     gear_y: f64,
 }
 
@@ -33,26 +45,33 @@ impl SpeedRow {
     pub(super) fn new(rect: Rect, width: f64, height: f64) -> Self {
         let original = (f64::from(rect.x) + 10.).trunc() + width * 0.76;
         let gear_y = (f64::from(rect.y) + f64::from(rect.height) - height * 0.5 - 5.).trunc();
-        // Widen towards the left. Keep the existing narrow-screen guards, 6 px
-        // between hints and 7 px to the DM/NOO column, including when one is empty.
-        let extra = CELL_WIDTH - compact::SLOT_WIDTH;
-        let [reason, curve] = compact::speed_cells(rect, original, gear_y);
+        // Expand both cells to the left, retaining the compact HUD's narrow-screen
+        // guards, 6 px between cells and 7 px to the driver inset.
+        let [left, right] = compact::speed_cells(rect, original, gear_y);
+        let left_extra = LEFT_WIDTH - compact::SLOT_WIDTH;
+        let right_extra = RIGHT_WIDTH - compact::SLOT_WIDTH;
         Self {
-            cruise_x: original - 2. * extra,
+            cruise_x: original - left_extra - right_extra,
             centers: [
-                reason.map(|[x, _]| x - 1.5 * extra),
-                curve.map(|[x, _]| x - 0.5 * extra),
+                left.map(|[x, _]| (x - right_extra - left_extra / 2., LEFT_WIDTH)),
+                right.map(|[x, _]| (x - right_extra / 2., RIGHT_WIDTH)),
             ],
             gear_y,
         }
     }
 
     fn center_y(&self) -> f64 {
-        // Allow for the text shadow (3), the gear outline (3) and 2 clear pixels.
+        // Keep the value clear of the gear outline (3) and text shadow (3).
         self.gear_y - 8. - SPEED_HEIGHT / 2.
     }
 
+    fn cruise_center_y(&self) -> f64 {
+        // Sit below the relocated green arc (y+1..y+17) and well above the bottom swirl (y+70).
+        self.gear_y - 57. + CRUISE_CENTER_Y_OFFSET
+    }
+
     pub(super) fn label_top(&self) -> f64 {
+        // Keep >= 6 px between label and value to clear the 3 px shadow + 1 px outline.
         self.center_y() - SPEED_HEIGHT / 2. - 6. - LABEL_HEIGHT
     }
 
@@ -60,23 +79,75 @@ impl SpeedRow {
         self.cruise_x - compact::CRUISE_WIDTH / 2. - 8. - left
     }
 
-    fn draw_hint(&self, draw: &mut dyn Draw, center: f64, slot: &Slot) -> Result<(), Error> {
+    fn draw_speed_bg(
+        &self,
+        draw: &mut dyn Draw,
+        texture: Texture,
+        x: f64,
+        y: f64,
+    ) -> Result<(), Error> {
+        let width = f64::from(texture.width);
+        let height = f64::from(texture.height);
+        draw.image(ImageDraw {
+            id: texture.id,
+            source: Rect {
+                x: 0.0,
+                y: math::float(SWIRL_SRC_TOP),
+                width: math::float(width),
+                height: math::float((height - SWIRL_SRC_TOP).max(0.)),
+            },
+            destination: Rect {
+                x: math::float(x),
+                y: math::float(y + SWIRL_SRC_TOP),
+                width: math::float(width),
+                height: math::float((height - SWIRL_SRC_TOP).max(0.)),
+            },
+            origin: Point::default(),
+            rotation: 0.0,
+            tint: WHITE,
+        })?;
+        draw.image(ImageDraw {
+            id: texture.id,
+            source: Rect {
+                x: math::float(ARC_SRC_X),
+                y: 0.0,
+                width: math::float(ARC_SRC_WIDTH),
+                height: math::float(ARC_SRC_HEIGHT),
+            },
+            destination: Rect {
+                x: math::float(self.cruise_x - ARC_SRC_WIDTH / 2.),
+                y: math::float(y + ARC_Y_OFFSET),
+                width: math::float(ARC_SRC_WIDTH),
+                height: math::float(ARC_SRC_HEIGHT),
+            },
+            origin: Point::default(),
+            rotation: 0.0,
+            tint: WHITE,
+        })
+    }
+
+    fn draw_hint(
+        &self,
+        draw: &mut dyn Draw,
+        center: f64,
+        cell_width: f64,
+        slot: &Slot,
+    ) -> Result<(), Error> {
         let tint = match slot.color_mode {
-            2 => color(255, 165, 0, 230),
+            2 | 4 => ORANGE,
             3 => LAVENDER,
-            4 => color(244, 172, 54, 230),
             _ => GREEN,
         };
         for (text, size, center_y, max_height) in [
             (
                 &slot.label,
-                18.,
+                LABEL_FONT,
                 self.label_top() + LABEL_HEIGHT / 2.,
                 LABEL_HEIGHT,
             ),
             (&slot.value, SPEED_FONT, self.center_y(), SPEED_HEIGHT),
         ] {
-            let size = fit(draw, text, size, CELL_WIDTH, max_height);
+            let size = fit(draw, text, size, cell_width, max_height);
             common::styled(draw, text, [center, center_y], size, tint, Anchor::Center)?;
         }
         Ok(())
@@ -94,7 +165,7 @@ impl SpeedRow {
             draw,
             Text {
                 value: set,
-                position: [self.cruise_x, self.center_y() + 3. * pulse],
+                position: [self.cruise_x, self.cruise_center_y() + 3. * pulse],
                 size,
                 font: Font::Display,
                 color: GREEN,
@@ -141,21 +212,7 @@ impl Hud {
         let height = f64::from(self.speed_bg.height);
         let x = (f64::from(rect.x) + 10.0).trunc();
         let y = (f64::from(rect.y) + f64::from(rect.height) - height - 10.0).trunc();
-        paint::image(
-            draw,
-            Image {
-                texture: self.speed_bg,
-                rect: Rect {
-                    x: math::float(x),
-                    y: math::float(y),
-                    width: self.speed_bg.width,
-                    height: self.speed_bg.height,
-                },
-                origin: Point::default(),
-                rotation: 0.0,
-                tint: WHITE,
-            },
-        )?;
+        row.draw_speed_bg(draw, self.speed_bg, x, y)?;
         let speed = if self.debug_speed {
             "123".into()
         } else {
@@ -226,10 +283,10 @@ impl Hud {
             row.centers[0].is_none(),
         );
         for (slot, cell) in hints.into_iter().zip(row.centers) {
-            let (Some(slot), Some(center)) = (slot, cell) else {
+            let (Some(slot), Some((center, cell_width))) = (slot, cell) else {
                 continue;
             };
-            row.draw_hint(draw, center, &slot)?;
+            row.draw_hint(draw, center, cell_width, &slot)?;
         }
         if !slots.junction.is_empty() {
             let (center, span) = compact::junction_cell(x, mode_width);
@@ -291,9 +348,9 @@ impl Hud {
                     size,
                     font: Font::Display,
                     color: if mode == ColorMode::Vehicle {
-                        color(199, 125, 255, 230)
+                        LAVENDER
                     } else {
-                        color(244, 172, 54, 230)
+                        ORANGE
                     },
                     anchor: Anchor::LeftTop,
                     border: 1.0,
@@ -350,6 +407,8 @@ mod tests {
     struct Recorder {
         scale: f64,
         ink: HashMap<String, [f32; 5]>,
+        images: Vec<ImageDraw>,
+        scissor_calls: usize,
     }
 
     impl Measure for Recorder {
@@ -398,11 +457,16 @@ mod tests {
         fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
             unreachable!()
         }
+        fn image(&mut self, img: ImageDraw) -> Result<(), Error> {
+            self.images.push(img);
+            Ok(())
+        }
         fn texture(&mut self, _: bool, _: Rect, _: Point, _: f32) -> Result<(), Error> {
             unreachable!()
         }
         fn scissor(&mut self, _: Option<Rect>) -> Result<(), Error> {
-            unreachable!()
+            self.scissor_calls += 1;
+            Ok(())
         }
     }
 
@@ -461,22 +525,63 @@ mod tests {
             ..Default::default()
         };
         row.draw_set(&mut draw, "123", 1.)?;
+        let (center, cell_width) = row.centers[1].unwrap();
         row.draw_hint(
             &mut draw,
-            row.centers[1].unwrap(),
+            center,
+            cell_width,
             &Slot {
-                label: "램프".into(),
-                value: "감속".into(),
+                label: "Ramp".into(),
+                value: "60".into(),
                 color_mode: 3,
             },
         )?;
         let [dm_left, ..] = compact::driver_inset(rect);
-        for text in ["램프", "감속"] {
+        for text in ["Ramp", "60"] {
             assert!(draw.ink["123"][2] < draw.ink[text][0]);
             assert!(f64::from(draw.ink[text][2]) < dm_left);
         }
         rect.width = 400.;
         assert_eq!(SpeedRow::new(rect, 307., 115.).centers, [None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn cruise_arc_crop_centers_above_set_speed_without_scissor_or_junction_overlap(
+    ) -> Result<(), Error> {
+        let rect = Rect {
+            width: 536. - compact::RIGHT_GUTTER,
+            height: 240.,
+            ..Rect::default()
+        };
+        let row = SpeedRow::new(rect, 307., 115.);
+        let texture = Texture {
+            id: 1,
+            width: 307.,
+            height: 115.,
+        };
+        let mut draw = Recorder {
+            scale: 1.242,
+            ..Default::default()
+        };
+        row.draw_speed_bg(&mut draw, texture, 10., 115.)?;
+        assert_eq!(draw.scissor_calls, 0);
+        assert_eq!(draw.images.len(), 2);
+        let swirl = &draw.images[0];
+        assert!((swirl.source.y - 40.).abs() < 0.01);
+        assert!((swirl.destination.x - 10.).abs() < 0.01);
+        assert!((swirl.destination.y - 155.).abs() < 0.01);
+        let arc = &draw.images[1];
+        assert!((arc.source.x - ARC_SRC_X as f32).abs() < 0.01);
+        let arc_center = f64::from(arc.destination.x + arc.destination.width / 2.);
+        assert!((arc_center - row.cruise_x).abs() < 0.01);
+        // Junction text is drawn with Anchor::CenterBottom at y + 1 (116).
+        let arc_y = f64::from(arc.destination.y);
+        assert!((arc_y - 116.).abs() < 0.01);
+        // Cruise set speed sits below the visible green arc (src y=0..16 -> 116..132).
+        row.draw_set(&mut draw, "100", 0.)?;
+        let cruise = draw.ink["100"];
+        assert!(f64::from(cruise[1]) >= arc_y + 16. - 1.5);
         Ok(())
     }
 
@@ -494,14 +599,12 @@ mod tests {
             let [dm_left, _, _, _] = compact::driver_inset(rect);
             let (noo_right, _) = compact::noo_corner(rect, 120., 38.);
             for (set, labels, values, pulse) in [
-                ("90", ["cam", "ramp"], ["70", "62"], 0.),
-                ("90", ["cam", "curve"], ["70", "62"], 1.),
-                ("123", ["HDA section", "vturn"], ["118", "139"], 0.),
-                ("188", ["N school", "curve"], ["108", "145"], 1.),
-                ("123", ["목표", "램프"], ["118", "감속"], 1.),
-                ("90", ["목표", "회전"], ["30", "감속"], 0.),
-                ("90", ["목표", "비전"], ["62", "감속"], 1.),
-                ("120", ["HDA section", "자동"], ["108", "감속"], 1.),
+                ("90", ["cam", "Ramp"], ["70", "62"], 0.),
+                ("90", ["cam", "Curve"], ["70", "62"], 1.),
+                ("123", ["HDA section", "Vturn"], ["118", "139"], 0.),
+                ("188", ["N school", "Curve"], ["108", "145"], 1.),
+                ("100", ["cam", "Vturn"], ["80", "70"], 1.),
+                ("120", ["HDA section", "Turn"], ["108", "35"], 1.),
             ] {
                 let mut draw = Recorder {
                     scale,
@@ -513,29 +616,34 @@ mod tests {
                 assert!(current_left + row.current_width(current_left) + 3. < f64::from(cruise[0]));
                 assert!(cruise[1] > y + 116. + 3.);
                 let mut right = cruise[2];
-                for (i, center) in centers.into_iter().enumerate() {
+                for (i, (center, cell_width)) in centers.into_iter().enumerate() {
                     let slot = Slot {
                         label: labels[i].into(),
                         value: values[i].into(),
                         color_mode: 3,
                     };
-                    row.draw_hint(&mut draw, center, &slot)?;
+                    row.draw_hint(&mut draw, center, cell_width, &slot)?;
                     let label = draw.ink[labels[i]];
                     let value = draw.ink[values[i]];
                     assert!(right < label[0].min(value[0]));
-                    assert!(label[3] < value[1]);
-                    assert!(f64::from(value[3]) < row.gear_y - 3.);
+                    assert!(label[3] < value[1], "{} vs {}", label[3], value[1]);
+                    assert!(
+                        f64::from(value[3]) < row.gear_y - 3.,
+                        "{} vs {}",
+                        value[3],
+                        row.gear_y - 3.
+                    );
                     assert!(value[3] < y + 209. - 35. / 2. - 1.);
                     right = label[2].max(value[2]);
-                    if values[i] == "감속" {
-                        assert!(value[4] >= 26.9 && label[4] >= 18.);
-                    }
                     if values[i].len() == 2 {
-                        assert!((value[4] - 44.).abs() < 0.01);
-                        assert!(label[4] > 15.);
+                        assert!((value[4] - SPEED_HEIGHT as f32).abs() < 0.01);
+                        assert!(label[4] >= 18.);
                         if pulse == 0. {
                             assert!((cruise[4] - value[4]).abs() < 0.01);
                         }
+                    }
+                    if matches!(labels[i], "Ramp" | "Curve" | "Vturn" | "Turn") {
+                        assert!(label[4] >= 20., "{} label size {}", labels[i], label[4]);
                     }
                 }
                 assert!(f64::from(right) < (dm_left - 2.).min(noo_right - 80. - 2.));

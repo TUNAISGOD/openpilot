@@ -20,14 +20,8 @@ const DECEL_THRESHOLD: f32 = -0.05; // m/s², exclude small PID corrections arou
 pub(super) struct Hint {
     label: &'static str,
     mode: ColorMode,
-    target: Option<f32>,
+    target: f32,
 }
-
-const AUTOMATIC: Hint = Hint {
-    label: "자동",
-    mode: ColorMode::Apply,
-    target: None,
-};
 
 struct Candidate {
     source: String,
@@ -40,24 +34,24 @@ fn candidate(man: carrot_man::Reader<'_>) -> Option<Candidate> {
     let source = man.get_desired_source().ok()?.to_str().ok()?.trim();
     let external = man.get_external_route_active();
     let (label, mode) = match source {
-        "stock_ramp" | "hda_ramp" | "ramp:v" => ("램프", Vehicle),
-        "stock_turn" | "turn:v" => ("회전", Vehicle),
-        "hda_curve" | "curve:v" => ("커브", Vehicle),
-        "hda_atc" => ("내비", Vehicle),
-        "ramp" | "ramp:n" => ("램프", External),
-        "turn" | "turn:n" => ("회전", External),
-        "curve" | "curve:n" => ("커브", External),
-        "vturn" | "vturn:c" => ("비전", Apply),
+        "stock_ramp" | "hda_ramp" | "ramp:v" => ("Ramp", Vehicle),
+        "stock_turn" | "turn:v" => ("Turn", Vehicle),
+        "hda_curve" | "curve:v" => ("Curve", Vehicle),
+        "hda_atc" => ("ATC", Vehicle),
+        "ramp" | "ramp:n" => ("Ramp", External),
+        "turn" | "turn:n" => ("Turn", External),
+        "curve" | "curve:n" => ("Curve", External),
+        "vturn" | "vturn:c" => ("Vturn", Apply),
         "atc" | "atc:n" => {
             let kind = man.get_atc_type().ok()?.to_str().ok()?;
             let label = match kind.strip_suffix(" prepare").unwrap_or(kind) {
-                "turn left" | "turn right" | "atc left" | "atc right" | "uturn" => "회전",
-                _ => "내비",
+                "turn left" | "turn right" | "atc left" | "atc right" | "uturn" => "Turn",
+                _ => "ATC",
             };
             (label, External)
         }
         // atcType describes the first maneuver, never the second.
-        "atc2" | "atc2:n" | "route" | "route:n" => ("내비", External),
+        "atc2" | "atc2:n" | "route" | "route:n" => ("NAVI", External),
         _ => return None,
     };
     if external && mode == Vehicle {
@@ -78,7 +72,7 @@ fn candidate(man: carrot_man::Reader<'_>) -> Option<Candidate> {
         hint: Hint {
             label,
             mode,
-            target: Some(cap),
+            target: cap,
         },
         external,
     })
@@ -154,14 +148,20 @@ fn cruise_plan(sm: &State, now: f64) -> Option<(u64, Plan)> {
 
 impl Tracker {
     pub(super) fn read(&mut self, sm: &State, now: f64) -> Option<Hint> {
-        let hint = self.request(sm, now);
-        if hint.is_none() {
+        let Some((command, requested)) = self.gate(sm, now) else {
             *self = Self::default();
-        }
-        hint
+            return None;
+        };
+        let nav = fresh(sm, "carrotMan", now, PLAN_AGE)
+            .zip(messages::carrot_man(sm).ok().and_then(candidate));
+        remember(&mut self.navigation, nav);
+        remember(&mut self.plans, cruise_plan(sm, now));
+        // Keep the one-step predecessors across phase skew while active PID
+        // deceleration continues; only an upstream gate failure resets state.
+        self.matched(sm, now, command, requested)
     }
 
-    fn request(&mut self, sm: &State, now: f64) -> Option<Hint> {
+    fn gate(&self, sm: &State, now: f64) -> Option<(u64, f32)> {
         let command = fresh(sm, "carControl", now, CONTROL_AGE)?;
         fresh(sm, "carState", now, CONTROL_AGE)?;
         fresh(sm, "selfdriveState", now, CONTROL_AGE)?;
@@ -193,28 +193,13 @@ impl Tracker {
         let accel = actuators.get_accel();
         if !accel.is_finite()
             || accel >= DECEL_THRESHOLD
-            || !matches!(
-                actuators.get_long_control_state(),
-                Ok(LongControlState::Pid | LongControlState::Stopping)
-            )
-        {
-            return None;
-        }
-        if sd.get_experimental_mode()
+            || sd.get_experimental_mode()
             || actuators.get_parallax_active()
             || actuators.get_long_control_state() != Ok(LongControlState::Pid)
         {
-            *self = Self::default();
-            return Some(AUTOMATIC);
+            return None;
         }
-        let nav = fresh(sm, "carrotMan", now, PLAN_AGE)
-            .zip(messages::carrot_man(sm).ok().and_then(candidate));
-        remember(&mut self.navigation, nav);
-        remember(&mut self.plans, cruise_plan(sm, now));
-        Some(
-            self.matched(sm, now, command, actuators.get_a_target())
-                .unwrap_or(AUTOMATIC),
-        )
+        Some((command, actuators.get_a_target()))
     }
 
     fn matched(&self, sm: &State, now: f64, command: u64, requested: f32) -> Option<Hint> {
@@ -255,10 +240,10 @@ impl Tracker {
             || !requested.is_finite()
             || requested >= 0.
             || plan.accel != requested
-            || choice.hint.target != Some(plan.target)
+            || choice.hint.target != plan.target
             || !set.is_finite()
             || set >= 255.
-            || plan.target.max(latest.hint.target?) >= set.min(145.)
+            || plan.target.max(latest.hint.target) >= set.min(145.)
             || !ratio.is_finite()
             || ego <= physical
         {
@@ -295,18 +280,11 @@ pub(super) fn cells(
     });
     let status = hint.map(|h| Slot {
         label: h.label.into(),
-        value: "감속".into(),
+        value: format!("{:.0}", f64::from(h.target) * scale),
         color_mode: h.mode.code(),
     });
     if single {
         return [None, info.or(status)];
     }
-    let target = hint.and_then(|h| {
-        Some(Slot {
-            label: "목표".into(),
-            value: format!("{:.0}", f64::from(h.target?) * scale),
-            color_mode: h.mode.code(),
-        })
-    });
-    [info.or(target), status]
+    [info, status]
 }

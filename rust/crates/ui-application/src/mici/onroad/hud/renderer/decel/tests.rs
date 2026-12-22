@@ -99,22 +99,22 @@ fn read(edit: impl FnOnce(&mut Tick<'_>)) -> Option<Hint> {
 
 #[test]
 fn only_the_selected_limit_can_name_the_request() {
-    for (raw, kind, label) in [
-        ("hda_ramp", "", "램프"),
-        ("ramp:v", "", "램프"),
-        ("ramp", "", "램프"),
-        ("stock_ramp", "", "램프"),
-        ("stock_turn", "", "회전"),
-        ("turn:v", "", "회전"),
-        ("hda_curve", "", "커브"),
-        ("curve:v", "", "커브"),
-        ("vturn", "", "비전"),
-        ("atc", "atc left", "회전"),
-        ("atc", "turn right prepare", "회전"),
-        ("atc", "fork left", "내비"),
-        ("atc", "straight", "내비"),
-        ("atc2", "turn left", "내비"),
-        ("route", "", "내비"),
+    for (raw, kind, label, expected_mode) in [
+        ("hda_ramp", "", "Ramp", ColorMode::Vehicle),
+        ("ramp:v", "", "Ramp", ColorMode::Vehicle),
+        ("ramp", "", "Ramp", ColorMode::External),
+        ("stock_ramp", "", "Ramp", ColorMode::Vehicle),
+        ("stock_turn", "", "Turn", ColorMode::Vehicle),
+        ("turn:v", "", "Turn", ColorMode::Vehicle),
+        ("hda_curve", "", "Curve", ColorMode::Vehicle),
+        ("curve:v", "", "Curve", ColorMode::Vehicle),
+        ("vturn", "", "Vturn", ColorMode::Apply),
+        ("atc", "atc left", "Turn", ColorMode::External),
+        ("atc", "turn right prepare", "Turn", ColorMode::External),
+        ("atc", "fork left", "ATC", ColorMode::External),
+        ("atc", "straight", "ATC", ColorMode::External),
+        ("atc2", "turn left", "NAVI", ColorMode::External),
+        ("route", "", "NAVI", ColorMode::External),
     ] {
         let stock = raw.starts_with("stock_");
         let hint = read(|t| {
@@ -127,14 +127,15 @@ fn only_the_selected_limit_can_name_the_request() {
         })
         .unwrap();
         assert_eq!(hint.label, label, "{raw}");
-        assert_eq!(hint.target, Some(if stock { 60.875 } else { 60. }));
+        assert_eq!(hint.mode, expected_mode, "{raw}");
+        assert_eq!(hint.target, if stock { 60.875 } else { 60. });
     }
     assert_eq!(
         read(|t| {
             t.nav.set_desired_source("stock_ramp");
             t.nav.set_stock_junction_target_speed(60.875);
         }),
-        Some(AUTOMATIC)
+        None
     );
 }
 
@@ -181,7 +182,7 @@ fn inactive_manual_or_invalid_motion_never_displays_deceleration() {
 }
 
 #[test]
-fn independent_overrides_and_unmatched_caps_only_show_automatic() {
+fn independent_overrides_and_unmatched_caps_show_nothing() {
     let cases: &[fn(&mut Tick<'_>)] = &[
         |t| t.nav.set_external_route_active(true),
         |t| t.nav.set_desired_source("none"),
@@ -218,7 +219,7 @@ fn independent_overrides_and_unmatched_caps_only_show_automatic() {
         |t| t.stamps[5] = PLAN - MS,
     ];
     for (i, edit) in cases.iter().enumerate() {
-        assert_eq!(read(edit), Some(AUTOMATIC), "case {i}");
+        assert_eq!(read(edit), None, "case {i}");
     }
     for source in [
         LongitudinalPlanSource::Lead0,
@@ -230,7 +231,7 @@ fn independent_overrides_and_unmatched_caps_only_show_automatic() {
                 t.nav.set_desired_source("vturn");
                 t.plan.set_longitudinal_plan_source(source);
             }),
-            Some(AUTOMATIC)
+            None
         );
     }
     // NX4 left-turn approach: the lead slows the car well below the 30 km/h ATC cap.
@@ -244,7 +245,7 @@ fn independent_overrides_and_unmatched_caps_only_show_automatic() {
             t.plan.set_x_state(0);
             t.car.set_v_ego(6.);
         }),
-        Some(AUTOMATIC)
+        None
     );
     // A front car alone does not make it the solver's limiting source.
     let hint = read(|t| {
@@ -254,21 +255,21 @@ fn independent_overrides_and_unmatched_caps_only_show_automatic() {
         t.nav.set_desired_source("vturn");
     })
     .unwrap();
-    assert_eq!(hint.label, "비전");
+    assert_eq!(hint.label, "Vturn");
+    assert_eq!(hint.mode, ColorMode::Apply);
 }
 
 #[test]
 fn stale_delayed_future_invalid_and_dropped_packets_expire() {
     for (i, topic) in TOPICS.iter().enumerate() {
-        let expected = (i >= 3).then_some(AUTOMATIC);
-        assert_eq!(read(|t| t.invalid = Some(i)), expected, "invalid {topic}");
+        assert_eq!(read(|t| t.invalid = Some(i)), None, "invalid {topic}");
         for stamp in [0, NS + 1, NS - 201 * MS] {
-            assert_eq!(read(|t| t.stamps[i] = stamp), expected, "{topic} {stamp}");
+            assert_eq!(read(|t| t.stamps[i] = stamp), None, "{topic} {stamp}");
         }
     }
     let mut tracker = Tracker::default();
     let mut sm = state(|_| {});
-    assert_eq!(tracker.read(&sm, NOW).unwrap().label, "램프");
+    assert_eq!(tracker.read(&sm, NOW).unwrap().label, "Ramp");
     assert_eq!(tracker.read(&sm, NOW + 0.101), None);
     sm.mirror_lost();
     assert_eq!(tracker.read(&sm, NOW), None);
@@ -278,7 +279,7 @@ fn stale_delayed_future_invalid_and_dropped_packets_expire() {
 fn new_navigation_or_plan_cannot_reassign_an_earlier_command() {
     let mut tracker = Tracker::default();
     let first = state(|_| {});
-    assert_eq!(tracker.read(&first, NOW).unwrap().target, Some(60.));
+    assert_eq!(tracker.read(&first, NOW).unwrap().target, 60.);
     let next = state(|t| {
         t.stamps[5] = PLAN + MS;
         t.nav.set_desired_speed(58);
@@ -286,13 +287,13 @@ fn new_navigation_or_plan_cannot_reassign_an_earlier_command() {
         t.plan.set_cruise_target(58.);
     });
     // Same source, newer cap not consumed yet. Keep the exact consumed plan.
-    assert_eq!(tracker.read(&next, NOW).unwrap().target, Some(60.));
-    assert_eq!(Tracker::default().read(&next, NOW), Some(AUTOMATIC));
+    assert_eq!(tracker.read(&next, NOW).unwrap().target, 60.);
+    assert_eq!(Tracker::default().read(&next, NOW), None);
     let changed = state(|t| {
         t.stamps[5] = PLAN + 2 * MS;
         t.nav.set_desired_source("vturn");
     });
-    assert_eq!(tracker.read(&changed, NOW), Some(AUTOMATIC));
+    assert_eq!(tracker.read(&changed, NOW), None);
     let mut tracker = Tracker::default();
     tracker.read(&first, NOW);
     let lead = state(|t| {
@@ -300,7 +301,28 @@ fn new_navigation_or_plan_cannot_reassign_an_earlier_command() {
         t.plan
             .set_longitudinal_plan_source(LongitudinalPlanSource::Lead0);
     });
-    assert_eq!(tracker.read(&lead, NOW), Some(AUTOMATIC));
+    assert_eq!(tracker.read(&lead, NOW), None);
+}
+
+#[test]
+fn phase_skew_preserves_the_consumed_plan_and_its_navigation_input() {
+    let mut tracker = Tracker::default();
+    let mismatch = state(|t| {
+        // The first command references an older plan the UI has never seen.
+        t.controls.set_longitudinal_plan_mono_time(PLAN - 50 * MS);
+    });
+    assert_eq!(tracker.read(&mismatch, NOW), None);
+    let follow = state(|t| {
+        // A tick later, both input streams have advanced, but controls used
+        // the previous plan and its 60 km/h cap, not the new 58 km/h cap.
+        for stamp in &mut t.stamps {
+            *stamp += 50 * MS;
+        }
+        t.nav.set_desired_speed(58);
+        t.plan.set_cruise_target(58.);
+    });
+    assert_eq!(Tracker::default().read(&follow, NOW + 0.05), None);
+    assert_eq!(tracker.read(&follow, NOW + 0.05).unwrap().target, 60.);
 }
 
 #[test]
@@ -313,7 +335,7 @@ fn no_retention_across_source_changes_or_driver_interventions() {
             t.stamps[5] = PLAN + MS;
             t.nav.set_desired_source(source);
         });
-        assert_eq!(tracker.read(&changed, NOW), Some(AUTOMATIC), "{source}");
+        assert_eq!(tracker.read(&changed, NOW), None, "{source}");
     }
     let next = state(|t| {
         t.stamps[5] = PLAN + MS;
@@ -327,7 +349,7 @@ fn no_retention_across_source_changes_or_driver_interventions() {
         let mut tracker = Tracker::default();
         tracker.read(&first, NOW);
         assert_eq!(tracker.read(&interrupted, NOW), None);
-        assert_eq!(tracker.read(&next, NOW), Some(AUTOMATIC));
+        assert_eq!(tracker.read(&next, NOW), None);
     }
 }
 
@@ -361,16 +383,21 @@ fn previews_do_not_fill_cells_and_normal_speed_warnings_survive() {
             "{raw}"
         );
         if let Some(warning) = info {
-            let [left, right] = cells(Some(warning), raw, Some(AUTOMATIC), 1., true);
+            let [left, right] = cells(Some(warning), raw, None, 1., true);
             assert!(left.is_none());
             assert_eq!(right.unwrap().value, "60");
         }
     }
     let hint = read(|_| {});
-    let [target, status] = cells(None, "hda_ramp", hint, 0.621371, false);
-    assert_eq!(target.unwrap().value, "37");
-    assert_eq!(status.unwrap().value, "감속");
-    let [left, right] = cells(None, "hda_ramp", hint, 1., true);
+    let [left, status] = cells(None, "hda_ramp", hint, 0.621371, false);
     assert!(left.is_none());
-    assert_eq!(right.unwrap().label, "램프");
+    let slot = status.unwrap();
+    assert_eq!(slot.label, "Ramp");
+    assert_eq!(slot.value, "37");
+    assert_eq!(slot.color_mode, ColorMode::Vehicle.code());
+    let [single_left, single_right] = cells(None, "hda_ramp", hint, 1., true);
+    assert!(single_left.is_none());
+    let single_slot = single_right.unwrap();
+    assert_eq!(single_slot.label, "Ramp");
+    assert_eq!(single_slot.value, "60");
 }
