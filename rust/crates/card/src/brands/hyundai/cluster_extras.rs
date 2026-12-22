@@ -152,8 +152,12 @@ pub struct ExtrasInput {
     pub second_lead: Option<(f64, f64)>,
 }
 
-/// Lane distance is sent only while the model sees the line this well.
-const LANE_PROB: f64 = 0.5;
+// 0x161 is sent at 20 Hz. The filter only affects the two cluster distances.
+const LANE_ENTER: f64 = 0.60;
+const LANE_HOLD: f64 = 0.35;
+const LANE_DEADBAND_M: f64 = 0.12;
+const LANE_STEP_FRAMES: u32 = 10; // 100 ms on the 100 Hz controller clock.
+const LANE_ALPHA: f64 = 0.58; // 1 - (1 - 0.16)^5 at 50 ms per update.
 /// Set speed this far from the limit shows the assist arrow.
 const SLA_MARGIN_KPH: f64 = 2.;
 /// Auto set-speed popup: 2 s, not within 1.5 s of a driver button.
@@ -163,9 +167,57 @@ const BUTTON_QUIET_FRAMES: u32 = 150;
 const PROBE_DISTANCE: f64 = 35.;
 const PROBE_LIMIT: f64 = 80.;
 
+struct LanePosition {
+    filtered_m: f64,
+    shown_dm: f64,
+    last_step: u32,
+}
+
+impl LanePosition {
+    fn update(slot: &mut Option<Self>, i: &ExtrasInput, side: usize, frame: u32) -> Option<f64> {
+        if !i.display || !i.v_ego_kph.is_finite() {
+            *slot = None;
+            return None;
+        }
+        if i.v_ego_kph.abs() < 1. {
+            // Do not acquire a model line while stopped. Without a previous
+            // distance, leave the camera's value in this frame untouched.
+            return slot.as_ref().map(|lane| lane.shown_dm);
+        }
+        let threshold = if slot.is_some() {
+            LANE_HOLD
+        } else {
+            LANE_ENTER
+        };
+        let sample = i.lane_y.zip(i.lane_probs).and_then(|(y, p)| {
+            (y[side].is_finite() && (threshold..=1.).contains(&p[side]))
+                .then(|| y[side].abs().min(6.3))
+        });
+        let Some(distance) = sample else {
+            *slot = None;
+            return None;
+        };
+        let lane = slot.get_or_insert_with(|| Self {
+            filtered_m: distance,
+            shown_dm: (distance * 10.).round(),
+            last_step: frame,
+        });
+        lane.filtered_m += LANE_ALPHA * (distance - lane.filtered_m);
+        let delta = lane.filtered_m - lane.shown_dm / 10.;
+        if delta.abs() >= LANE_DEADBAND_M && frame.wrapping_sub(lane.last_step) >= LANE_STEP_FRAMES
+        {
+            lane.shown_dm += delta.signum();
+            lane.last_step = frame;
+        }
+        Some(lane.shown_dm)
+    }
+}
+
 #[derive(Default)]
 pub struct Extras {
     frame: u32,
+    lanes: [Option<LanePosition>; 2],
+    last_lane_frame: Option<u32>,
     last_button: Option<u32>,
     last_set: Option<f64>,
     popup_until: u32,
@@ -248,30 +300,40 @@ fn sla_icon(i: &ExtrasInput) -> f64 {
     }
 }
 
-/// ADRV_0x161 items.
-pub fn adrv161(data: &mut Values, i: &ExtrasInput) -> Result<(), Error> {
-    if i.display {
-        data.insert("SLA_ICON".into(), sla_icon(i));
-        if i.fcw {
-            set(data, &[("FCA_ICON", 2.), ("FCA_IMAGE", 2.)]);
-        }
-        if i.lane_change {
-            data.insert("LANE_ZOOM".into(), 0.);
-        }
-        if let (Some(lanes), Some(probs)) = (i.lane_y, i.lane_probs) {
-            for (index, name) in ["LANELINE_LEFT_POSITION", "LANELINE_RIGHT_POSITION"]
-                .into_iter()
-                .enumerate()
-            {
-                if probs[index] >= LANE_PROB && lanes[index].is_finite() {
-                    data.insert(
-                        name.into(),
-                        clip((lanes[index].abs() * 10.).round(), 0., 63.),
-                    );
-                }
+impl Extras {
+    /// ADRV_0x161 items.
+    pub fn adrv161(&mut self, data: &mut Values, i: &ExtrasInput) -> Result<(), Error> {
+        if i.display {
+            data.insert("SLA_ICON".into(), sla_icon(i));
+            if i.fcw {
+                set(data, &[("FCA_ICON", 2.), ("FCA_IMAGE", 2.)]);
+            }
+            if i.lane_change {
+                data.insert("LANE_ZOOM".into(), 0.);
             }
         }
+        // Discard stale positions when the camera stream resumes after a gap.
+        if self
+            .last_lane_frame
+            .replace(self.frame)
+            .is_some_and(|last| self.frame.wrapping_sub(last) > 50)
+        {
+            self.lanes = [None, None];
+        }
+        for (side, name) in ["LANELINE_LEFT_POSITION", "LANELINE_RIGHT_POSITION"]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(position) = LanePosition::update(&mut self.lanes[side], i, side, self.frame)
+            {
+                data.insert(name.into(), position);
+            }
+        }
+        probe_adrv161(data, i)
     }
+}
+
+fn probe_adrv161(data: &mut Values, i: &ExtrasInput) -> Result<(), Error> {
     for (code, names) in [
         (PROBE_LANE_ZOOM, &["LANE_ZOOM"][..]),
         (PROBE_FCA_IMAGE, &["FCA_IMAGE"][..]),
@@ -462,6 +524,122 @@ mod tests {
     }
 
     #[test]
+    fn lane_distance_stays_put_across_rounding_and_confidence_jitter() {
+        let mut e = Extras::default();
+        let mut i = input();
+        i.lane_y = Some([-1.44, 1.46]);
+        i.lane_probs = Some([0.60, 0.60]);
+        assert_eq!(positions(&mut e, &i, 0), [14., 15.]);
+        for tick in 1..=100 {
+            let (a, b) = if tick % 2 == 0 {
+                (1.44, 1.46)
+            } else {
+                (1.46, 1.44)
+            };
+            i.lane_y = Some([-a, b]);
+            i.lane_probs = Some(if tick % 2 == 0 {
+                [0.45, 0.55]
+            } else {
+                [0.55, 0.45]
+            });
+            assert_eq!(positions(&mut e, &i, tick * 5), [14., 15.]);
+        }
+    }
+
+    fn positions(e: &mut Extras, i: &ExtrasInput, frame: u32) -> [f64; 2] {
+        e.observe(frame, i.set_kph, i.cruise, false);
+        let mut data = values(S161);
+        data.insert("LANELINE_LEFT_POSITION".into(), 17.);
+        data.insert("LANELINE_RIGHT_POSITION".into(), 18.);
+        e.adrv161(&mut data, i).unwrap();
+        [
+            data["LANELINE_LEFT_POSITION"],
+            data["LANELINE_RIGHT_POSITION"],
+        ]
+    }
+
+    #[test]
+    fn lane_confidence_is_independent_and_invalid_samples_release_to_stock() {
+        let mut e = Extras::default();
+        let mut i = input();
+        i.lane_probs = Some([0.6, 0.55]);
+        assert_eq!(positions(&mut e, &i, 0), [12., 18.]);
+        i.lane_probs = Some([0.35, 0.6]);
+        assert_eq!(positions(&mut e, &i, 5), [12., 19.]);
+        i.lane_probs = Some([0.34, 0.45]);
+        assert_eq!(positions(&mut e, &i, 10), [17., 19.]);
+        i.lane_probs = Some([0.55, 0.55]);
+        assert_eq!(positions(&mut e, &i, 15), [17., 19.]);
+        i.lane_y = Some([-1.2, f64::NAN]);
+        assert_eq!(positions(&mut e, &i, 20), [17., 18.]);
+        i.lane_probs = None;
+        assert_eq!(positions(&mut e, &i, 25), [17., 18.]);
+    }
+
+    #[test]
+    fn lane_samples_clamp_resume_and_reject_invalid_inputs() {
+        let mut e = Extras::default();
+        let mut i = input();
+        i.lane_y = Some([-7., 1.4]);
+        i.lane_probs = Some([1., 1.]);
+        assert_eq!(positions(&mut e, &i, 0), [63., 14.]);
+        i.v_ego_kph = 0.;
+        i.lane_y = None;
+        assert_eq!(positions(&mut e, &i, 5), [63., 14.]);
+        i.v_ego_kph = 5.;
+        i.lane_y = Some([-1.2, 1.9]);
+        assert_eq!(positions(&mut e, &i, 10), [62., 15.]);
+        i.lane_probs = Some([1.01, f64::INFINITY]);
+        assert_eq!(positions(&mut e, &i, 15), [17., 18.]);
+        i.lane_probs = Some([0.9, 0.9]);
+        i.lane_y = Some([f64::NEG_INFINITY, f64::INFINITY]);
+        assert_eq!(positions(&mut e, &i, 20), [17., 18.]);
+    }
+
+    #[test]
+    fn stopped_lanes_hold_only_previous_positions_and_probe_wins() {
+        let mut e = Extras::default();
+        let mut i = input();
+        i.v_ego_kph = 0.;
+        assert_eq!(positions(&mut e, &i, 0), [17., 18.]);
+        i.v_ego_kph = 1.;
+        assert_eq!(positions(&mut e, &i, 5), [12., 18.]);
+        i.v_ego_kph = 0.9;
+        i.lane_y = Some([-3.1, 0.8]);
+        i.lane_probs = Some([0.1, 0.9]);
+        for tick in 2..=20 {
+            assert_eq!(positions(&mut e, &i, tick * 5), [12., 18.]);
+        }
+        i.probe = Probe::from_debug(1022);
+        assert_eq!(positions(&mut e, &i, 105), [22., 22.]);
+        i.probe = None;
+        assert_eq!(positions(&mut e, &i, 110), [12., 18.]);
+        i.display = false;
+        assert_eq!(positions(&mut e, &i, 115), [17., 18.]);
+        i.display = true;
+        assert_eq!(positions(&mut e, &i, 120), [17., 18.]);
+    }
+
+    #[test]
+    fn sustained_shift_tracks_one_step_per_100_ms_even_across_frame_wrap() {
+        let mut e = Extras::default();
+        let mut i = input();
+        i.lane_probs = Some([0.95, 0.95]);
+        let start = u32::MAX - 9;
+        assert_eq!(positions(&mut e, &i, start), [12., 19.]);
+        i.lane_y = Some([-1.85, 1.25]);
+        for tick in 1..=20 {
+            let step = f64::from((tick / 2).min(6));
+            assert_eq!(
+                positions(&mut e, &i, start.wrapping_add(5 * tick)),
+                [12. + step, 19. - step]
+            );
+        }
+        i.v_ego_kph = 0.;
+        assert_eq!(positions(&mut e, &i, 160), [17., 18.]);
+    }
+
+    #[test]
     fn hud_items_follow_the_inputs() {
         let mut data = values(S161);
         data.insert("LANE_ZOOM".into(), 1.);
@@ -469,7 +647,7 @@ mod tests {
         let mut i = input();
         i.fcw = true;
         i.lane_change = true;
-        adrv161(&mut data, &i).unwrap();
+        Extras::default().adrv161(&mut data, &i).unwrap();
         // Set 80 over a 60 limit while cruising: green down.
         assert_eq!(data["SLA_ICON"], 4.);
         assert_eq!(data["FCA_ICON"], 2.);
@@ -483,7 +661,7 @@ mod tests {
         i.cruise = false;
         i.set_kph = 50.;
         let mut data = values(S161);
-        adrv161(&mut data, &i).unwrap();
+        Extras::default().adrv161(&mut data, &i).unwrap();
         assert_eq!(data["SLA_ICON"], 1.);
     }
 
@@ -494,15 +672,15 @@ mod tests {
         i.fcw = true;
         let mut data = values(S161);
         let before = data.clone();
-        adrv161(&mut data, &i).unwrap();
+        Extras::default().adrv161(&mut data, &i).unwrap();
         assert_eq!(data, before);
 
         i.probe = Probe::from_debug(101);
-        adrv161(&mut data, &i).unwrap();
+        Extras::default().adrv161(&mut data, &i).unwrap();
         assert_eq!(data["LANE_ZOOM"], 1.);
 
         i.probe = Probe::from_debug(1018);
-        adrv161(&mut data, &i).unwrap();
+        Extras::default().adrv161(&mut data, &i).unwrap();
         assert_eq!(data["LANELINE_LEFT_POSITION"], 18.);
         assert_eq!(data["LANELINE_RIGHT_POSITION"], 18.);
 

@@ -232,7 +232,7 @@ pub fn messages(
             let mut data = original.clone();
             let counter = remove_counter(&mut data)?;
             cluster_hud::hud(&mut data, &i.hud, &mut state.display)?;
-            super::cluster_extras::adrv161(&mut data, i.extras)?;
+            state.extras.adrv161(&mut data, i.extras)?;
             apply_lane_markings(&mut data, i);
             result.push(writer.frame("ADRV_0x161", i.bus.ecan, &data, counter)?);
         }
