@@ -136,17 +136,21 @@ impl ModelSpec {
     /// Only the pinned policy uses a compact reply. Graph shapes remain
     /// unchanged, including the recurrent state retained by the Jetson.
     pub fn reply_count(&self) -> Result<usize, Error> {
-        if self.sha256 == crate::jetson_pick::PARALLAX_SHA {
+        if crate::px420_wire::grid8_model(&self.sha256) {
             return Ok(crate::parallax::REPLY);
         }
         self.output_count()
     }
     pub fn packed_count(&self, version: Version) -> Result<usize, Error> {
-        if self.sha256 == crate::jetson_pick::PARALLAX_SHA {
+        if crate::px420_wire::grid8_model(&self.sha256) {
             if version != Version::V2 || !crate::jetson_pick::supports_v2(self) {
                 return Err(Error::Contract("Parallax requires pinned Jetlink v2 graph"));
             }
-            return Ok(12 + crate::parallax::MOTION);
+            return Ok(if self.sha256 == crate::jetson_pick::R2_SHA {
+                crate::px420_wire::Profile::NooV8R2.packed_count()
+            } else {
+                12 + crate::parallax::MOTION
+            });
         }
         if self.stateful() && version == Version::V2 && !crate::jetson_pick::supports_v2(self) {
             return Err(Error::Contract("stateful graph requires protocol 3"));
@@ -340,6 +344,12 @@ impl ModelSpec {
             let expected: Self = serde_json::from_slice(include_bytes!("../data/parallax.json"))?;
             if *self != expected {
                 return Err(Error::Contract("Parallax model identity mismatch"));
+            }
+        }
+        if self.sha256 == crate::jetson_pick::R2_SHA {
+            let expected: Self = serde_json::from_slice(crate::jetson_pick::R2_SPEC)?;
+            if *self != expected {
+                return Err(Error::Contract("Springbock r2 model identity mismatch"));
             }
         }
         if self.sha256 == crate::jetson_pick::LS2_SHA {

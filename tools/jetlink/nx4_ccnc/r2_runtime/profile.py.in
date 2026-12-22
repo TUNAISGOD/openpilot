@@ -1,0 +1,116 @@
+# Included in the signed selector before its entry point. No runtime dependency
+# on the updater, its private directory, the ONNX, or the bench directory.
+PX421_STORE = STORE
+ADDON = TOOLS / 'nx4_grid8_r2_v1'
+STORE = DATA / 'nx4-grid8-r2'
+R2 = 'springbock_noo_v8_r2'
+# The installed v2 receiver calls live() for every WIRE entry, even on
+# ALREADY. Split NOO is only a migration source in this selector.
+del WIRE[NOO]
+WIRE[R2] = 'carrot_springbock_noo_v8_r2_px420_bsd'
+PROBES[R2] = 'NX4_GRID8_R2_CCNC_OK'
+R2_MODEL = '0e42a00ec008efcce119cbafecf3f4924102316671b2625ca919a4bf8f5ba030'
+R2_SIZE = 840876760
+R2_SPEC = '971d000842c000f152a1cf8d592e11c16b27ad74f2dfc66f4fda53e4b6aa1b23'
+R2_PLAN = '59ff64e15c9d6271268b50298b9a29e82d80146a9282e3153bd5efea2df6aafa'
+R2_BYTES = 790006828
+R2_KEY = 'tuna_nx4_r2_plan_sha256'
+PROBE_KEY = 'tuna_nx4_r2_parked_probe_v1'
+PROBE_ENV = 'NX4_R2_DIAGNOSTIC'
+R2_BENCH = os.environ.pop(PROBE_ENV, '') == '1'
+R2_ENGINE = ENGINE.with_name(R2_MODEL[:16] + '.' + TAG + '.plan')
+
+
+def runtime_files(manifest):
+  # Keep the exact pinned source index. Copy the Python host, PX weights,
+  # native helpers, CCNC model and metadata without the old TensorRT engines,
+  # updater binaries, UI assets or the AGNOS symlink.
+  trusted(manifest)
+  raw = manifest.read_bytes()
+  require(hashlib.sha256(raw).hexdigest() == MANIFESTS[NOO], 'PX420 host manifest')
+  files = json.loads(raw)['files']
+  return {name: sha for name, sha in files.items()
+          if not sha.startswith('link:') and '/tests/' not in name
+          and (name in ('SOURCE_COMMIT', 'LICENSE', LIB + '/server/lane_strip_v4.onnx')
+               or name.endswith(('.py', '.json', '.c', '.capnp', '.npz')))}
+
+
+def r2_runtime_marks(root, full):
+  runtime = root / 'runtime'
+  trusted(runtime)
+  files = runtime_files(root / 'px420-source.json')
+  for name in ('turn.plan', 'curb.plan'):
+    require(not os.path.lexists(runtime / LIB / name), 'unexpected split engine')
+  if full:
+    require(inventory(runtime) == files, 'r2 runtime changed')
+    for path in runtime.rglob('*'):
+      trusted(path)
+  # The same inode/size/ctime check as PX421, extended to every copied file.
+  marks = {}
+  for name in files:
+    st = (runtime / name).lstat()
+    require(stat.S_ISREG(st.st_mode), name)
+    marks[name] = [st.st_ino, st.st_size, st.st_ctime_ns]
+  return marks
+
+
+def validate_r2(root, full):
+  for path in (root, root / 'cache', root / 'cache/models', root / 'cache/engines', root / 'modules', root / 'prepared.json'):
+    trusted(path)
+  plan = root / R2_ENGINE
+  proof = json.loads((root / 'prepared.json').read_bytes())
+  require(proof['plan'] == mark(plan) and plan.stat().st_size == R2_BYTES, 'r2 plan changed')
+  require(proof['runtime'] == r2_runtime_marks(root, full), 'r2 runtime changed')
+  require(not any((root / 'cache/models').iterdir()) and set(plan.parent.iterdir()) == {plan, plan.with_suffix('.json')},
+          'mixed r2 cache')
+  require({p.name for p in (root / 'modules').iterdir()} == set(MODULE_HASHES), 'unexpected r2 helper')
+  for name, sha in MODULE_HASHES.items():
+    path = root / 'modules' / name
+    trusted(path)
+    require(digest(path) == sha, name)
+  meta, last = plan.with_suffix('.json'), root / 'cache/last-loaded.json'
+  trusted(meta)
+  trusted(last)
+  values = json.loads(meta.read_bytes())
+  spec = values['spec']
+  require(values == {'spec': spec, 'backend': 'trt', 'trt_version': '10.3.0', 'device': 'Orin-sm87', 'plan_sha256': R2_PLAN}
+          and hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest() == R2_SPEC
+          and spec['sha256'] == R2_MODEL and spec['nbytes'] == R2_SIZE, 'r2 source spec')
+  require(json.loads(last.read_bytes()) == {'sha256': R2_MODEL, 'backend': 'trt', 'frame_skip': 4}, 'r2 preload')
+  if full:
+    require(digest(plan) == R2_PLAN, 'r2 plan checksum')
+
+
+def arm_probe():
+  # Independent of SSH and the comma-side guard. If the diagnostic owner
+  # disappears mid-handover, exit through the service's normal V8 restart.
+  # An exec into another approved runtime automatically retires this timer.
+  import threading
+  guard = threading.Timer(120, lambda: os.kill(os.getpid(), signal.SIGINT))
+  guard.daemon = True
+  guard.start()
+
+
+def r2_types(server, parent, protocol, runtime):
+  sys.path.insert(0, str(STORE / 'modules'))
+  from jetlink.spec import ModelSpec
+  import r2_host
+  camera = ModelSpec.from_dict(json.loads((runtime / GRAPH).read_bytes()))
+
+  class R2EngineHost(server.EngineHost):
+    def _warm(self, engine, spec):
+      return r2_host.warm(engine, spec, camera)
+
+    def _unload(self):
+      # Without turn/curb the upstream host is in its standard PX420 mode
+      # and will not close an application-owned policy worker.
+      with self.lock:
+        policy = self.loaded.policy if self.loaded is not None else None
+      try:
+        super()._unload()
+      finally:
+        if policy is not None:
+          policy.close()
+
+  server.EngineHost = R2EngineHost
+  return r2_host.session_type(parent, protocol)

@@ -24,7 +24,7 @@ fn usb(cache: &Path, hello: Value, spec: Value, count: usize, parked: bool) -> C
         json_reply(
             4,
             2,
-            json!({"state":"ready", "sha256":PARALLAX_SHA, "spec":spec}),
+            json!({"state":"ready", "sha256":spec["sha256"], "spec":spec}),
         ),
     ]);
     let frames = if count == grid::REPLY {
@@ -40,6 +40,7 @@ fn usb(cache: &Path, hello: Value, spec: Value, count: usize, parked: bool) -> C
         let mut row = vec![0.; count];
         if (30..36).contains(&frame) {
             row[grid::PREFIX..grid::ACTION_END].copy_from_slice(&[2., -0.5, 0.002, 0.]);
+            row[grid::ACTION_END..grid::ACTION_END + 5].copy_from_slice(&[0., 5., 10., 15., 20.]);
         }
         replies.push_back(reply(3 + frame, frame, 0, &row));
     }
@@ -180,11 +181,11 @@ fn legacy_boot_gate_can_only_restore_v8_and_requires_park_to_change() {
 
 #[test]
 fn grid8_compact_response_crosses_real_owner_proxy_socket() {
-    for policy in [Px421, NooV8] {
+    for policy in Grid8::ALL {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path();
         px::save_grid8(cache, policy.id(), true).unwrap();
-        let spec = px::spec().unwrap();
+        let spec = policy.spec().unwrap();
         let mut client = usb(
             cache,
             nx4_peer(policy.id()),
@@ -194,7 +195,9 @@ fn grid8_compact_response_crosses_real_owner_proxy_socket() {
         );
         let mut output = vec![0.; grid::REPLY];
         output[0] = 2.5;
-        output[grid::PREFIX..grid::ACTION_END].copy_from_slice(&[2., -0.5, 0.001, 0.]);
+        if policy != Grid8::NooV8R2 {
+            output[grid::PREFIX..grid::ACTION_END].copy_from_slice(&[2., -0.5, 0.001, 0.]);
+        }
         client
             .transport
             .replies
@@ -232,7 +235,7 @@ fn grid8_compact_response_crosses_real_owner_proxy_socket() {
         proxy.grid8_camera(22).unwrap().fill(0x5a);
         warmup_motion(&mut packed, 22);
         packed[grid::BASE + 3] = 15.;
-        if policy == NooV8 {
+        if policy.noo() {
             packed[grid::ROUTE] = 7.;
             packed[grid::PIXELS] = 0xabcd as f32;
         }
@@ -253,6 +256,29 @@ fn grid8_compact_response_crosses_real_owner_proxy_socket() {
     }
 }
 
+#[test]
+fn r2_cannot_borrow_the_split_inventory_or_saved_approval() {
+    let profile = Grid8::NooV8R2;
+    let spec = serde_json::to_value(profile.spec().unwrap()).unwrap();
+    for (key, value) in [
+        (grid::R2_PLAN_KEY, Value::Null),
+        (grid::R2_PLAN_KEY, json!(grid::MODEL_SHA)),
+        (NX4_GRID8, json!([profile.id()])),
+        (NX4_GRID8, Value::Null),
+        (NooV8.capability(), json!(grid::SPEC_SHA)),
+        (profile.capability(), json!(grid::SPEC_SHA)),
+        ("cached_models", json!([NooV8.model()])),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        px::save_grid8(dir.path(), profile.id(), true).unwrap();
+        let mut peer = nx4_peer(profile.id());
+        peer[key] = value;
+        let mut client = usb(dir.path(), peer, spec.clone(), grid::REPLY, true);
+        assert!(client.connect().is_err(), "{key}");
+        assert_ne!(px::profile(dir.path()).current_id, Some(profile.id()));
+    }
+}
+
 fn nx4_peer(mode: &str) -> Value {
     let mut peer = hello();
     peer[NX4_LINK] = json!(mode);
@@ -265,7 +291,14 @@ fn nx4_peer(mode: &str) -> Value {
     }
     if let Some(profile) = Grid8::from_id(mode) {
         peer["carrot_source_commit"] = json!(profile.source());
-        peer[profile.capability()] = json!(grid::SPEC_SHA);
+        peer[profile.capability()] = json!(profile.spec_sha());
+        if profile == Grid8::NooV8R2 {
+            peer[NX4_GRID8] = json!([Px421.id()]);
+            peer[grid::R2_PLAN_KEY] = json!(grid::R2_PLAN_SHA);
+            peer["cached_models"] = json!([profile.model()]);
+            peer["loaded"] = json!(profile.model());
+            peer["carrot_nav_u8_v1"] = json!(true);
+        }
     }
     if mode == "base" {
         peer["carrot_source_commit"] = json!(NX4_BASE);
@@ -1074,5 +1107,93 @@ fn nx4_local_never_uses_official_px_or_a_host_without_ccnc() {
     assert_eq!(
         px::device_release(),
         include_bytes!("../../../data/host_release.json")
+    );
+}
+
+#[test]
+fn maintenance_before_retirement_can_return_to_original_noo_on_fresh_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    std::fs::write(cache.join("orin-model"), "ls2-nav-v2-a0:default").unwrap();
+    px::save_grid8(cache, NooV8.id(), true).unwrap();
+    let request = px::local_request(cache).unwrap();
+    for _ in 0..2 {
+        assert!(px::LocalBoot::claim(cache, request, false).unwrap());
+    }
+    px::LocalBoot::set_active(cache, Some(NooV8)).unwrap();
+    assert!(!px::LocalBoot::claim(cache, request, false).unwrap());
+    assert!(px::return_ready(cache, Px421.id(), true).is_err());
+    px::return_ready(cache, NooV8.id(), true).unwrap();
+    let mut returning = usb(cache, nx4_peer(Px421.id()), Value::Null, 0, true);
+    assert!(returning.connect().is_err());
+    assert_eq!(
+        packet(&returning.transport.sent[1]).1["tuna_nx4_select_v1"],
+        NooV8.id()
+    );
+    let spec = serde_json::to_value(px::spec().unwrap()).unwrap();
+    let path = cache.join("owner.sock");
+    let client = usb(cache, nx4_peer(NooV8.id()), spec, grid::REPLY, true);
+    let mut owner = crate::owner::Server::spawn(client, &path).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !owner.ready.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < until,
+            "{}",
+            owner.error.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut proxy = crate::rpc::ProxyClient::connect(&path).unwrap();
+    assert_eq!(proxy.generation, owner.generation);
+    assert_ne!(proxy.generation, [0; 16]);
+    assert_eq!(proxy.session.grid8, Some(NooV8));
+    assert_eq!(proxy.session.spec.sha256, NooV8.model());
+    assert!(px::local_request(cache).unwrap() == request);
+    proxy.close();
+    owner.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn retired_noo_falls_back_to_ls2_without_switch_or_r2_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let saved = "ls2-nav-v2-a0:springbok-1-0:n16-kr-v8";
+    std::fs::write(cache.join("orin-model"), saved).unwrap();
+    selection::remember(cache, &jetson_pick::ls2_spec().unwrap()).unwrap();
+    px::save_grid8(cache, NooV8.id(), true).unwrap();
+    px::LocalBoot::set_active(cache, Some(NooV8)).unwrap();
+    px::return_ready(cache, NooV8.id(), true).unwrap();
+    let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    peer[NX4_GRID8] = json!([Px421.id()]);
+    peer[grid::R2_PLAN_KEY] = json!(grid::R2_PLAN_SHA);
+    let r2 = Grid8::NooV8R2;
+    assert_eq!(grid8_inventory(&peer), Some(vec![Px421.id(), r2.id()]));
+    for parked in [false, true, true] {
+        let mut client = v8_ls2(cache, peer.clone(), parked);
+        assert_eq!(
+            client.connect().unwrap()["artifact_sha256"],
+            jetson_pick::LS2_SHA
+        );
+        assert_eq!(
+            packet(&client.transport.sent[1]).1["sha256"],
+            jetson_pick::LS2_SHA
+        );
+        assert!(!client.app.as_ref().unwrap().orin_changed());
+        assert_eq!(px::profile(cache).requested, !parked);
+        assert_eq!(jetson_pick::read(cache).unwrap(), jetson_pick::LS2_ID);
+        assert_eq!(
+            std::fs::read_to_string(cache.join("orin-model")).unwrap(),
+            saved
+        );
+    }
+    px::return_ready(cache, jetson_pick::LS2_ID, false).unwrap();
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    let mut client = usb(cache, peer, Value::Null, 0, true);
+    assert!(matches!(client.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&client.transport.sent[1]).1["tuna_nx4_select_v1"],
+        r2.id()
     );
 }

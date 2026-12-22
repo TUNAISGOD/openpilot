@@ -28,7 +28,14 @@ pub(super) fn requested(socket: &Option<UnixListener>, generation: [u8; 16]) -> 
         .ok()?;
     let mut request = [0u8; 16];
     stream.read_exact(&mut request).ok()?;
-    (request == generation && crate::park::maintenance_parked()).then_some(stream)
+    let baseline = crate::park::r2::live()?;
+    if request != generation || generation != baseline.generation {
+        return None;
+    }
+    // A signed installation restarts the host on V8. No USB ownership
+    // changes here. The lease socket for private replay is independent.
+    crate::park::r2::arm_return(baseline).ok()?;
+    Some(stream)
 }
 
 pub(super) fn hold(

@@ -8,6 +8,7 @@ use openpilot_jetlink::{
         config::Mode as TransportMode,
     },
     owner::{GadgetOwner, Server},
+    park::r2,
     Error,
 };
 use openpilot_params::Params;
@@ -238,6 +239,9 @@ fn publish_link(
         .map(|owner| openpilot_jetlink::rpc::encode_generation(owner.generation)));
     value["transport"] = serde_json::json!(transport);
     value["configured_transport"] = serde_json::json!(configured);
+    if socket == Path::new(r2::SOCKET) {
+        value["isolated_r2_check"] = serde_json::json!(true);
+    }
     value["error"] = serde_json::json!(detail);
     if !matches!(state, "connecting" | "loading" | "updating") {
         value
@@ -326,6 +330,15 @@ fn run() -> Result<(), EntryError> {
             _ => return Err(EntryError::Arguments("unknown option")),
         }
     }
+    // Only the already supervised owner may enter the private bench.
+    // It keeps the very same flock from startup through production recovery.
+    if socket.starts_with(r2::ROOT)
+        || env::var_os("JETLINK_MODEL_CACHE").is_some_and(|v| Path::new(&v).starts_with(r2::ROOT))
+    {
+        return Err(EntryError::Arguments(
+            "private Jetlink requires a supervised lease",
+        ));
+    }
     let lock_path = socket.with_extension("owner.lock");
     let lock = OpenOptions::new()
         .read(true)
@@ -381,6 +394,15 @@ fn run() -> Result<(), EntryError> {
         }
         protocol = openpilot_jetlink::protocol_choice::ProtocolChoice::parse("3")?;
     }
+    let listener = (socket == Path::new("/dev/shm/carrot-jetlink.sock")
+        && cache == Path::new(r2::NORMAL)
+        && !legacy_native
+        && matches!(transport_mode, TransportMode::Auto | TransportMode::Usb))
+    .then(r2::listener)
+    .flatten();
+    let normal_protocol = protocol;
+    let mut lease: Option<r2::Lease> = None;
+    let mut recovering: Option<r2::Baseline> = None;
     let mut effective_transport = transport_mode;
     let mut reconnect_at = Instant::now();
     let mut owner = GadgetOwner::default();
@@ -395,6 +417,60 @@ fn run() -> Result<(), EntryError> {
     let mut failure_detail = String::new();
     let mut count = 0;
     while !stop.load(Ordering::Acquire) {
+        let next = if lease.is_none() && recovering.is_none() {
+            listener.as_ref().and_then(|listener| {
+                let server = link.as_ref()?.server.as_ref()?;
+                if !server.ready.load(Ordering::Acquire) {
+                    return None;
+                }
+                r2::Lease::accept(listener, server.generation)
+            })
+        } else {
+            None
+        };
+        if next.is_some()
+            || lease.as_ref().is_some_and(|l| {
+                !l.active() || !openpilot_jetlink::physical::device_attached(transport_mode)
+            })
+        {
+            // Stop and join the old RPC worker before changing either socket
+            // or cache. A teardown error exits to manager's normal restart.
+            if let Some(current) = &mut link {
+                owner.disable(|| current.teardown())?;
+            }
+            link = None;
+            ls2_wait = None;
+            failed = false;
+            usb_probes = 0;
+            grace = Duration::from_secs(5);
+            reconnect_at = Instant::now();
+            recovering = lease.take().map(|l| l.original);
+            lease = next;
+            protocol = if lease.is_some() {
+                publish_link(&socket, None, None, transport_mode, "waiting", "parked r2")?;
+                params.put("JetlinkStatus", br#"{"phase":"OFF","detail":"parked r2"}"#)?;
+                openpilot_jetlink::protocol_choice::ProtocolChoice::parse("2")?
+            } else {
+                normal_protocol
+            };
+            continue;
+        }
+        let isolated = lease.is_some();
+        let socket = if isolated {
+            Path::new(r2::SOCKET)
+        } else {
+            socket.as_path()
+        };
+        let cache = if isolated {
+            Path::new(r2::CACHE)
+        } else {
+            cache.as_path()
+        };
+        let protocol_setting = if isolated {
+            "2"
+        } else {
+            protocol_setting.as_str()
+        };
         // Carrot: no setting gates the link; a USB host attaching starts it.
         if agnos {
             input_power.step(
@@ -447,7 +523,7 @@ fn run() -> Result<(), EntryError> {
                         ) {
                             "3"
                         } else {
-                            &protocol_setting
+                            protocol_setting
                         },
                     )?;
                     effective_transport = transport_mode;
@@ -481,7 +557,7 @@ fn run() -> Result<(), EntryError> {
                 })
             {
                 ls2_wait = None;
-            } else if jetson_pick::read(&cache).is_ok_and(|key| key != jetson_pick::LS2_ID) {
+            } else if jetson_pick::read(cache).is_ok_and(|key| key != jetson_pick::LS2_ID) {
                 ls2_wait = None;
                 reconnect_at = Instant::now();
             }
@@ -491,13 +567,13 @@ fn run() -> Result<(), EntryError> {
                 if let Some(link) = &mut link {
                     if link.server.is_none() {
                         link.spawn(
-                            &socket,
+                            socket,
                             options(
                                 TransportMode::Ios,
                                 transport_mode,
                                 openpilot_jetlink::wire::Version::V3,
                                 grace,
-                                &cache,
+                                cache,
                                 legacy_native,
                             ),
                         )
@@ -532,13 +608,13 @@ fn run() -> Result<(), EntryError> {
                             )?);
                         }
                         candidate.spawn(
-                            &socket,
+                            socket,
                             options(
                                 effective_transport,
                                 transport_mode,
                                 protocol.version,
                                 grace,
-                                &cache,
+                                cache,
                                 legacy_native,
                             ),
                         )
@@ -583,15 +659,17 @@ fn run() -> Result<(), EntryError> {
                     }
                 }
             }
-            params.put(
-                "JetlinkStatus",
-                serde_json::to_vec(
-                    &serde_json::json!({"phase":"ERROR","detail":error.to_string()}),
-                )?
-                .as_slice(),
-            )?;
+            if !isolated {
+                params.put(
+                    "JetlinkStatus",
+                    serde_json::to_vec(
+                        &serde_json::json!({"phase":"ERROR","detail":error.to_string()}),
+                    )?
+                    .as_slice(),
+                )?;
+            }
             publish_link(
-                &socket,
+                socket,
                 link.as_ref(),
                 None,
                 transport_mode,
@@ -619,9 +697,11 @@ fn run() -> Result<(), EntryError> {
             } else {
                 "PREPARING"
             };
-            params.put("JetlinkStatus",&serde_json::to_vec(&serde_json::json!({"phase":phase,"detail":detail,"generation":server.as_ref().map(|s|openpilot_jetlink::rpc::encode_generation(s.generation)).unwrap_or_default()}))?)?;
+            if !isolated {
+                params.put("JetlinkStatus",&serde_json::to_vec(&serde_json::json!({"phase":phase,"detail":detail,"generation":server.as_ref().map(|s|openpilot_jetlink::rpc::encode_generation(s.generation)).unwrap_or_default()}))?)?;
+            }
             publish_link(
-                &socket,
+                socket,
                 link.as_ref(),
                 ls2_wait.as_ref(),
                 transport_mode,
@@ -636,7 +716,7 @@ fn run() -> Result<(), EntryError> {
         }
         if failed && !attempt_error {
             publish_link(
-                &socket,
+                socket,
                 link.as_ref(),
                 None,
                 transport_mode,
@@ -644,11 +724,19 @@ fn run() -> Result<(), EntryError> {
                 &failure_detail,
             )?;
         }
+        if let Some(original) = recovering {
+            if r2::live()
+                .is_some_and(|b| b.id == original.id && b.generation != original.generation)
+            {
+                eprintln!("Jetlink restored {} on a fresh USB generation", original.id);
+                recovering = None;
+            }
+        }
         count += 1;
         if iterations == Some(count) {
             break;
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(if isolated { 50 } else { 500 }));
     }
     if let Some(link) = &mut link {
         link.teardown()?;

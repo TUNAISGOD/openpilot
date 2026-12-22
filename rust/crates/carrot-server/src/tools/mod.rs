@@ -26,6 +26,7 @@ mod group;
 pub mod http;
 pub mod info;
 mod jetson_pull;
+pub use jetson_pull::install_parked_r2;
 mod pull_progress;
 pub mod runner;
 pub mod service;

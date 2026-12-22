@@ -58,7 +58,7 @@ class Request(NamedTuple):
   inputs: dict[str, np.ndarray]
 
 
-def decode(body: bytes) -> Request:
+def decode(body: bytes, *, map_buffer=None) -> Request:
   """Read exactly one v2 Grid8 payload, excluding the outer JLNK header and padding."""
   if len(body) not in (MIN_SIZE, MIN_SIZE + MAP_BYTES):
     raise ValueError('Wrong Grid8 frame length')
@@ -86,6 +86,7 @@ def decode(body: bytes) -> Request:
   nav = head[COMMAND:PIXELS]
   if bool(route) != (len(body) > MIN_SIZE) or (not route and nav.any()):
     raise ValueError('Grid8 route, command and map disagree')
+  nav_map = np.empty(INPUTS['nav_map'], np.float32) if map_buffer is None else map_buffer
   if route:
     # The 100 m turn gate is internal to the model. Other valid maneuvers
     # and longer distances (up to 3000 m in modeld) still feed navigation.
@@ -95,9 +96,9 @@ def decode(body: bytes) -> Request:
     pixels = np.frombuffer(body, np.uint8, MAP_BYTES, MIN_SIZE)
     if not pixels.any():
       raise ValueError('Empty route map')
-    nav_map = pixels.astype(np.float32).reshape(INPUTS['nav_map'])
+    np.copyto(nav_map.reshape(-1), pixels, casting='safe')
   else:
-    nav_map = np.zeros(INPUTS['nav_map'], np.float32)
+    nav_map.fill(0)
   # The graph takes exactly these six inputs plus the five state queues.
   # Keep the speed, counters, motion, BSD, side images and audio out of the graph.
   inputs = {

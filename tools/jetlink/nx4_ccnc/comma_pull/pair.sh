@@ -31,9 +31,19 @@ case "${1:-}" in
   seed)
     test -d "$root/cache"
     case "${3:-420}" in
-      420|421) version=${3:-420};;
-      *) echo 'expected Grid8 version 420 or 421' >&2; exit 2;;
+      420|421|42102) version=${3:-420};;
+      *) echo 'expected Grid8 version 420, 421 or 42102' >&2; exit 2;;
     esac
+    if test "$version" = 42102; then
+      first="$2/nx4-parallax-px42102.tar.gz"
+      second="$2/nx4-noo-px42102.tar.gz"
+      for part in "$first" "$second"; do
+        test -f "$part" && test ! -L "$part" || exit 2
+        test "$(wc -c <"$part")" -eq 395003414
+      done
+      plan=$(cat "$first" "$second" | sha256sum)
+      test "${plan%% *}" = 59ff64e15c9d6271268b50298b9a29e82d80146a9282e3153bd5efea2df6aafa
+    fi
     for asset in grid8-timing.tar "nx4-parallax-px$version.tar.gz" "nx4-noo-px$version.tar.gz"; do
       file="$2/$asset"
       digest=$(sha256sum "$file")
@@ -45,5 +55,5 @@ case "${1:-}" in
   disable)
     rm -f "$root/enabled"
     ;;
-  *) echo 'pair.sh init | seed DIRECTORY [420|421] | enable HOST_PUBLIC_KEY | disable' >&2; exit 2;;
+  *) echo 'pair.sh init | seed DIRECTORY [420|421|42102] | enable HOST_PUBLIC_KEY | disable' >&2; exit 2;;
 esac

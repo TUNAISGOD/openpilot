@@ -93,7 +93,7 @@ impl Adapter {
         session: &crate::session_contract::SessionContract,
     ) -> Result<Self, Error> {
         let mut adapter = Self::for_spec(&session.spec)?;
-        if session.grid8 == Some(px::Profile::NooV8) {
+        if session.grid8.is_some_and(px::Profile::noo) {
             adapter.noo = Some(NooInput::default());
         }
         Ok(adapter)
@@ -134,15 +134,19 @@ impl Adapter {
             .keys()
             .map(|name| Ok((name.clone(), spec.range(name)?)))
             .collect::<Result<_, Error>>()?;
-        let parallax = spec.sha256 == crate::jetson_pick::PARALLAX_SHA;
+        let parallax = px::grid8_model(&spec.sha256);
         if parallax {
             if !crate::jetson_pick::supports_v2(spec) {
                 return Err(Error::Contract("Parallax graph mismatch"));
             }
             // Those outputs belong to the host. Never present the four
             // policy values to the base model parser as hidden state.
-            slices.remove("hidden_state");
-            slices.remove("pad");
+            if spec.sha256 == crate::jetson_pick::R2_SHA {
+                slices.retain(|_, bounds| bounds[1] <= px::PREFIX);
+            } else {
+                slices.remove("hidden_state");
+                slices.remove("pad");
+            }
         }
         // LS2's extra logits have no verified mapping to local signal/stop or
         // lane control. Preserve the full wire shape and both navigation inputs.
@@ -182,7 +186,7 @@ impl Adapter {
                 vec![0.; spec.range("hidden_state")?[1] - spec.range("hidden_state")?[0]]
             },
             previous_desire: [0.0; 8],
-            navigation: spec.navigation(),
+            navigation: !parallax && spec.navigation(),
             extra: spec.extra_floats()?,
             reset_next: true,
             plan: slices["plan"],

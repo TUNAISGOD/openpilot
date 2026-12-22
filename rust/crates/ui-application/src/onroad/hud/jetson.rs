@@ -151,11 +151,24 @@ fn live_policy(context: &Context, now: f64) -> Option<&'static str> {
 }
 
 fn grid8_label(link: &Value, model: &Value, policy: Option<&str>) -> Option<&'static str> {
+    // The integrated graph has its own Jetlink identity, while its action
+    // and scene still carry the existing PX420 cereal policy.
+    let r2 = link["sha256"] == jetson_pick::R2_SHA;
+    let id = if r2 && policy? == jetson_pick::NOO_V8_ID {
+        jetson_pick::R2_ID
+    } else {
+        policy?
+    };
     if model["active"] != true
         || model["validated"] != true
-        || model["grid8_profile"] != policy?
+        || model["grid8_profile"] != id
         || model["grid8_profile"] != link["grid8_profile"]
-        || model["sha256"] != jetson_pick::PARALLAX_SHA
+        || model["sha256"]
+            != (if r2 {
+                jetson_pick::R2_SHA
+            } else {
+                jetson_pick::PARALLAX_SHA
+            })
     {
         return None;
     }
@@ -167,15 +180,16 @@ fn grid8_label(link: &Value, model: &Value, policy: Option<&str>) -> Option<&'st
         return None;
     }
     match link["grid8_profile"].as_str()? {
-        jetson_pick::PARALLAX421_ID => Some(GRID8_PX_LABEL),
-        jetson_pick::NOO_V8_ID => Some(GRID8_NOO_LABEL),
+        jetson_pick::PARALLAX421_ID if !r2 => Some(GRID8_PX_LABEL),
+        jetson_pick::NOO_V8_ID if !r2 => Some(GRID8_NOO_LABEL),
+        jetson_pick::R2_ID if r2 => Some("SB NOO r2"),
         _ => None,
     }
 }
 
 fn connected_label(sha: &str, big: bool) -> String {
     match sha {
-        jetson_pick::PARALLAX_SHA => "jetSON".into(),
+        jetson_pick::PARALLAX_SHA | jetson_pick::R2_SHA => "jetSON".into(),
         jetson_pick::LS2_SHA => MICI_LS2_LABEL.into(),
         jetson_pick::SPRINGBOK_SHA => MICI_SPRINGBOK_LABEL.into(),
         jetson_pick::T6W5_SHA if !big => MICI_T6W5_LABEL.into(),
@@ -226,7 +240,7 @@ impl JetsonHud {
         else {
             return;
         };
-        badge.text = if sha == jetson_pick::PARALLAX_SHA {
+        badge.text = if openpilot_jetlink::px420_wire::grid8_model(sha) {
             let Some(label) = grid8_label(link, &model, live_policy(context, now))
                 .filter(|_| measurement(context, &model, sha).is_some())
             else {
@@ -500,6 +514,15 @@ mod tests {
         link["orin_nx4_mode"] = "springbock_noo_v8".into();
         model["grid8_profile"] = "springbock_noo_v8".into();
         assert_eq!(grid8_label(&link, &model, noo), Some("SB NOO v8"));
+        link["grid8_profile"] = jetson_pick::R2_ID.into();
+        link["orin_nx4_mode"] = jetson_pick::R2_ID.into();
+        model["grid8_profile"] = jetson_pick::R2_ID.into();
+        assert_eq!(grid8_label(&link, &model, noo), None);
+        link["sha256"] = jetson_pick::R2_SHA.into();
+        assert_eq!(grid8_label(&link, &model, noo), None);
+        model["sha256"] = jetson_pick::R2_SHA.into();
+        assert_eq!(grid8_label(&link, &model, noo), Some("SB NOO r2"));
+        assert_eq!(grid8_label(&link, &model, px), None);
         model["active"] = false.into();
         assert_eq!(grid8_label(&link, &model, noo), None);
         model["active"] = true.into();

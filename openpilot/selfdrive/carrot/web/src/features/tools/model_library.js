@@ -3,6 +3,10 @@ const EN = {
   grid8_failed: "Model switch failed. Stay in Park and retry after checking USB and CCNC.",
   grid8_reboot: "Legacy Jetson runtime detected. Stay parked and restart both devices to return to V8.",
   grid8_px: "Parallax 4.2.1 uses no navigation input. Set cruise mode separately. Modes 2 and 3 may add lane centering above 72 km/h during Parallax steering. Switch now?",
+  r2_confirm: "Springbock NOO v8 r2 is experimental. Navigation can change steering. Confirm the external route and stay parked until the model and CCNC are ready. Switch to r2?",
+  r2_missing: "r2 not installed or not verified on Jetson USB",
+  r2_ready: "Installed · experimental",
+  r2_pick: "Springbock NOO v8 r2 is installed. To use it, select it here while parked and confirm the change.",
   grid8_noo: "Experimental Springbock NOO v8 can steer differently with the navigation route. Check the external route. Parallax 4.2.0 can add lane centering above 72 km/h during assisted steering. Switch now?",
   grid8_missing: "Check the selected runtime and CCNC on Jetson USB. Updating comma alone does not install them.",
   grid8_old: "Previous model · restore the base server",
@@ -112,13 +116,13 @@ const EN = {
 };
 function t(key) { return typeof getUIText === "function" ? getUIText(`model_library_${key}`, EN[key]) : EN[key]; }
 function text(tag, value) { const e = document.createElement(tag); e.textContent = value; return e; }
-const PX421 = "parallax421", NOO8 = "springbock_noo_v8";
-const grid8 = id => id === PX421 || id === NOO8;
+const PX421 = "parallax421", NOO8 = "springbock_noo_v8", R2 = "springbock_noo_v8_r2";
+const grid8 = id => id === PX421 || id === NOO8 || id === R2;
 const PARALLAX = "parallax-personal-v3104";
 const SPRINGBOK = "springbok-1-0";
 const LS2 = "ls2-nav-v2-a0";
 const jetsonOnly = id => grid8(id) || id === "parallax407" || id === "parallax420" || id === PARALLAX || id === SPRINGBOK || id === LS2 || id === "n16-kr-t6w5";
-const selectable = model => model.blocked_reason !== "nx4_link_required" &&
+const selectable = model => (model.id !== R2 || model.installed === true) && model.blocked_reason !== "nx4_link_required" &&
   (grid8(model.id) || model.id === LS2 ? model.available === true : model.available !== false);
 const rebootMessage = profile => profile?.local === true ? "parallax_local_reboot" : "parallax_reboot";
 const ORIN_CHOICES = [
@@ -132,9 +136,12 @@ function orinModels(library) {
   const models = library?.orin_models || ORIN_CHOICES;
   // Require a current comma library. It may still report the original NOO via a 4.2.0 Jetson.
   const current = models.some(model => model.id === PX421);
-  return models.filter(model => !["scarab", PARALLAX, "parallax407", "parallax420"].includes(model.id) && (current || model.id !== NOO8));
+  const installed = models.some(model => model.id === R2 && model.installed === true);
+  return models.filter(model => !["scarab", PARALLAX, "parallax407", "parallax420"].includes(model.id)
+    && (current || ![NOO8, R2].includes(model.id)) && !(installed && model.id === NOO8));
 }
 function unavailableReason(model) {
+  if (model.id === R2 && model.installed !== true) return t("r2_missing");
   if (grid8(model.id) && model.blocked_reason !== "orin_park_required") return t("grid8_missing");
   if (model.id === LS2) {
     if (model.stage === "cached" && model.can_verify === true) return t("ls2_cached");
@@ -153,7 +160,7 @@ async function action(kind, model, host = null) {
     const savedMessage = { internal: "internal_saved", orin: "orin_saved", verify_ls2: "orin_saved", select: "saved" };
     const profile = response.library.parallax;
     const restarting = profile && profile.current !== profile.requested;
-    const notice = kind === "restore_orin" || kind === "orin" || kind === "orin_nx4_421"
+    const notice = kind === "restore_orin" || kind === "orin" || kind === "orin_nx4_421" || kind === "orin_nx4_r2"
       ? (restarting && !(profile.local && profile.park_switch) ? rebootMessage(profile) : "orin_saved") : savedMessage[kind];
     if (typeof showAppToast === "function") showAppToast(t(notice));
     globalThis.CarrotEgpuModel?.refresh();
@@ -465,7 +472,9 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
   egpu.append(text("p", `${t("current")} ${effectiveName} · ${t((effective?.noo ?? library.effective_noo) ? "noo" : "no_noo")}`));
   let jetson;
   const choices = orinModels(library);
-  const orinChoice = choices.find(model => model.id === library.orin_model);
+  const r2Installed = choices.some(model => model.id === R2 && model.installed === true);
+  const choiceId = r2Installed && library.orin_model === NOO8 ? library.parallax?.base : library.orin_model;
+  const orinChoice = choices.find(model => model.id === choiceId);
   if (library.orin_model || library.orin_models) {
     const orin = document.createElement("select");
     const profile = library.parallax;
@@ -477,7 +486,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
       const { id, name } = model;
       const label = id === "default" ? t("orin_default") : id === SPRINGBOK || id === PX421 ? `${name} · ${t("no_noo")}` : name;
       const suffix = !selectable(model) ? unavailableReason(model) : model.via_base ? t(model.boot_cached ? "park_cached" : "park_via_base")
-        : id === NOO8 || id === "n16-kr-v8" || id === LS2 ? t("orin_trial") : "";
+        : id === R2 ? t("r2_ready") : id === NOO8 || id === "n16-kr-v8" || id === LS2 ? t("orin_trial") : "";
       const option = text("option", suffix ? `${label} (${suffix})` : label);
       option.value = id;
       option.disabled = Boolean(locked) || !selectable(model) || (grid8(id) && !live);
@@ -490,13 +499,13 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
         orin.value = orinChoice?.id || "";
         return;
       }
-      if (grid8(orin.value) && (!live || !globalThis.confirm(t(orin.value === NOO8 ? "grid8_noo" : "grid8_px")))) {
+      if (grid8(orin.value) && (!live || !globalThis.confirm(t(orin.value === R2 ? "r2_confirm" : orin.value === NOO8 ? "grid8_noo" : "grid8_px")))) {
         orin.value = orinChoice?.id || "";
         return;
       }
       orin.disabled = true;
       editor.dataset.busy = "1";
-      const saved = await action(grid8(orin.value) ? "orin_nx4_421" : "orin", orin.value, host);
+      const saved = await action(orin.value === R2 ? "orin_nx4_r2" : grid8(orin.value) ? "orin_nx4_421" : "orin", orin.value, host);
       delete editor.dataset.busy;
       if (!saved) renderLibrary(library, true, host);
       orin.disabled = false;
@@ -506,6 +515,7 @@ export function renderLibrary(library, force = false, host = null, sampled = !fo
     jetson = modelCard("jetson", t("jetson"), orin,
       orinChoice?.id === "default" ? t("orin_default") : orinChoice?.name || (library.orin_model === PARALLAX ? t("grid8_old") : ""));
     jetson.append(text("p", t(reboot ? rebootMessage(profile) : live ? "park_switch" : "orin_label")));
+    if (r2Installed && orinChoice?.id !== R2) jetson.append(text("p", t("r2_pick")));
     if (locked && profile?.park_switch) jetson.append(text("p", t("orin_park_required")));
     const failedRequest = grid8(orinChoice?.id) && profile?.failed === true && !profile.pending_base;
     if (profile?.legacy_official || failedRequest) {

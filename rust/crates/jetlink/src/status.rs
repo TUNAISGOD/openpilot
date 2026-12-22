@@ -79,6 +79,8 @@ pub fn noo_model_active(path: &Path, now: f64) -> bool {
         && model["sha256"] != crate::jetson_pick::SPRINGBOK_SHA
         && (model["sha256"] != crate::jetson_pick::PARALLAX_SHA
             || model["grid8_profile"] == crate::jetson_pick::NOO_V8_ID)
+        && (model["sha256"] != crate::jetson_pick::R2_SHA
+            || model["grid8_profile"] == crate::jetson_pick::R2_ID)
 }
 pub fn read_recovery(path: &Path, now: f64) -> Value {
     let value = read_fresh(path, now);
@@ -177,6 +179,7 @@ pub fn model_name(sha256: &str) -> String {
         "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec" => "Cinque v2".into(),
         crate::contract::SHA256 => "Native Cinque v3".into(),
         crate::jetson_pick::PARALLAX_SHA => "Grid8".into(),
+        crate::jetson_pick::R2_SHA => crate::jetson_pick::R2_NAME.into(),
         crate::jetson_pick::LS2_SHA => crate::jetson_pick::LS2_NAME.into(),
         crate::jetson_pick::SPRINGBOK_SHA => crate::jetson_pick::SPRINGBOK_NAME.into(),
         crate::jetson_pick::T6W5_SHA => crate::jetson_pick::T6W5_NAME.into(),
@@ -356,11 +359,11 @@ pub fn diagnostics(saved: &Value, link: &Value, model: &Value, now: f64) -> Opti
             Some(id) => Profile::from_id(id).map(Profile::id),
             None => None,
         };
-        if link["state"] == "ready" && link["sha256"] == crate::jetson_pick::PARALLAX_SHA {
+        if link["state"] == "ready" {
             result.grid8_profile = result
                 .orin_nx4_mode
                 .and_then(Profile::from_id)
-                .filter(|p| link["grid8_profile"] == p.id())
+                .filter(|p| link["grid8_profile"] == p.id() && link["sha256"] == p.model())
                 .map(Profile::id);
         }
     }

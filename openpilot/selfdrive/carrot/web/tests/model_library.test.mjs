@@ -839,6 +839,55 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
   assert.match(content(), /Prepared engine unavailable/);
 });
 
+test('verified r2 retires split NOO, requires separate consent and preserves LS2 rollback', async t => {
+  const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
+  t.after(() => Object.assign(globalThis, old));
+  const { editor } = setupDocument();
+  const noo = { id: 'springbock_noo_v8', name: 'Springbock NOO v8', sha256: 'a'.repeat(64), available: true, noo: true };
+  const r2 = { id: 'springbock_noo_v8_r2', name: 'Springbock NOO v8 r2', sha256: 'b'.repeat(64), available: true, noo: true };
+  const ls2 = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav v2 A0', available: true, noo: true };
+  const lib = { ...data, orin_model: noo.id, orin_models: [{ id: 'parallax421' }, noo, r2, ls2],
+    parallax: { park_switch: true, local: true, parked: true, current: true, current_id: noo.id, base: ls2.id } };
+  const host = { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256: noo.sha256, orin_nx4_mode: noo.id, grid8_profile: noo.id };
+  const pick = () => cardSelect(editor, 'jetson');
+  const option = () => pick().children.find(o => o.value === r2.id);
+  const change = async id => { pick().value = id; await pick().events.change(); };
+  const calls = [];
+  globalThis.postJson = async (_, body) => { calls.push(body); return { library: lib }; };
+  globalThis.showAppToast = () => {};
+  renderLibrary(lib, true, host);
+  assert.equal(option().disabled, true);
+  assert.match(option().textContent, /not installed/);
+  assert.equal(pick().value, noo.id);
+  assert.ok(pick().children.some(o => o.value === noo.id));
+  r2.installed = true;
+  renderLibrary(lib, true, host);
+  assert.ok(!pick().children.some(o => o.value === noo.id));
+  assert.equal(pick().value, ls2.id);
+  assert.ok(editor.children[0].children.some(e => /select it here while parked/.test(e.textContent)));
+  await change(noo.id);
+  assert.deepEqual(calls, []);
+  assert.equal(option().disabled, false);
+  assert.match(option().textContent, /Installed/);
+  globalThis.confirm = message => { assert.match(message, /NOO v8 r2.*steering/); return false; };
+  await change(r2.id);
+  assert.deepEqual(calls, []);
+  assert.equal(pick().value, ls2.id);
+  globalThis.confirm = () => true;
+  await change(r2.id);
+  assert.deepEqual(calls, [{ action: 'orin_nx4_r2', model: r2.id }]);
+  lib.orin_model = lib.parallax.current_id = r2.id;
+  renderLibrary(lib, true, { ...host, grid8_profile: r2.id, orin_nx4_mode: r2.id, sha256: r2.sha256 });
+  await change(ls2.id);
+  assert.deepEqual(calls.at(-1), { action: 'orin', model: ls2.id });
+  lib.parallax.parked = false;
+  r2.available = false;
+  renderLibrary(lib, true, host);
+  assert.ok(!pick().children.some(o => o.value === noo.id));
+  assert.equal(option().disabled, true);
+  assert.ok(pick().children.some(o => o.value === ls2.id && o.disabled));
+});
+
 test('Grid8 shared SHA needs a fresh verified policy, park and explicit consent', async t => {
   const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));

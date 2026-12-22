@@ -1,0 +1,169 @@
+--- nx4_px_link.py
++++ nx4_px_link.py
+@@ -137,9 +137,11 @@
+   root = STORE if root is None else root
+   check_gate()
+   require(mode in WIRE, 'unknown Grid8 profile')
+-  check_cache(root, mode, full=full)
++  if mode == R2:
++    return validate_r2(root, full)
++  check_cache(PX421_STORE, mode, full=full)
+   if full:
+-    check_runtime(root, mode)
++    check_runtime(PX421_STORE, mode)
+
+
+ def check_cache(root, mode, *, full):
+@@ -388,6 +390,8 @@
+     _nonce = None
+     _target = None
+     _inventory = READY_420
++    _r2 = False
++    _probe = False
+     _nx4_policy = False
+     _driving = False
+     _lane_ok = _forecast_ok = _observed = False
+@@ -450,8 +454,21 @@
+         # The V8 wrapper adds both AUX flags one level later from this same worker.
+         aux = (obj.get('carrot_aux_v1') is True and obj.get('carrot_aux_v2') is True) if grid else self.lane_aux.enabled
+         ready = available() if aux else []
++        if self._r2 and R2 in ready:
++          obj = {**obj, R2_KEY: R2_PLAN}
++        elif R2 in ready:
++          ready.remove(R2)
+         if grid:
+-          self._nx4_policy = self._nx4_policy and mode in ready and obj.get(WIRE[mode]) == SPEC
++          if mode == R2:
++            # The original host must never negotiate a split policy on this graph.
++            obj = {key: v for key, v in obj.items() if not key.startswith(POLICY_PREFIXES)}
++            self._standard_on_noo = False
++            self._parallax_negotiated = self._nx4_policy and R2 in ready
++            if self._parallax_negotiated:
++              obj[WIRE[R2]] = R2_SPEC
++              if R2_BENCH:
++                obj[PROBE_KEY] = True
++          self._nx4_policy = self._nx4_policy and mode in ready and obj.get(WIRE[mode]) == (R2_SPEC if mode == R2 else SPEC)
+           if not self._nx4_policy:
+             # The official NOO server can also echo standard Parallax. NX4
+             # requires a parked handover to its separate standard runtime.
+@@ -463,11 +480,10 @@
+         # A request for a different policy still needs to discover the current
+         # runtime and get back to V8. Only ENGINE_REQ requires a matching echo.
+         if aux or grid:
+-          # During staggered updates a 4.2.0 comma can still use the exact
+-          # same NOO runtime. Never offer it the new standalone policy.
++          # Older clients can return to base, but no longer have a Grid8 target.
+           if self._inventory == READY_420:
+-            ready = [key for key in ready if key == NOO]
+-          obj = {**obj, CAP: mode, self._inventory: ready}
++            ready = []
++          obj = {**obj, CAP: mode, self._inventory: [key for key in ready if key != R2]}
+           if self._nonce:
+             self._offer = (seq, self._nonce, ready, self._target)
+       return super()._send_json(kind, seq, obj, flags)
+@@ -488,9 +504,13 @@
+         self._nonce = None
+         self._inventory = READY if client.get(READY) is True else READY_420
+         policies = {k: v for k, v in client.items() if k.startswith(POLICY_PREFIXES)}
+-        self._target = next((key for key, wire in WIRE.items() if policies == {wire: SPEC}), None)
++        self._r2 = self._inventory == READY and client.get(R2_KEY) == R2_PLAN
++        self._target = PX if policies == {WIRE[PX]: SPEC} else None
++        if self._r2 and policies == {WIRE[R2]: R2_SPEC}:
++          self._target = R2
+         if self._inventory == READY_420 and self._target == PX:
+           self._target = None
++        probe = self._target == R2 and client.get(PROBE_KEY) is True
+         if SELECT in obj or PARKED in obj:
+           target = obj.get(SELECT)
+           if (not previous or not self._usb2() or packet.seq != previous[0] + 1 or nonce != previous[1]
+@@ -505,20 +525,28 @@
+           if self._driving:
+             # Neither a target nor parking permission survives this disconnect.
+             raise link_error('NX4 requires a fresh USB session after inference')
+-          raise Switch(target)
++          if target == R2 and probe != self._probe:
++            return self._error(packet.seq, 'nx4_invalid_switch')
++          switch = Switch(target)
++          switch.probe = target == R2 and probe
++          raise switch
++        self._probe = probe
++        if mode == R2 and R2_BENCH != probe and self._target == R2:
++          raise Switch('base')
+         self._nonce = nonce
+         self._nx4_policy = bool(grid and nonce and self._usb2() and self._target == mode)
+       elif kind == msg.ENGINE_REQ:
+         obj = request(packet)
+         if grid:
++          sha, size = (R2_MODEL, R2_SIZE) if mode == R2 else (MODEL, SIZE)
+           if (not self._usb2() or not self._nx4_policy or not self._parallax_negotiated or self._ccnc is None
+-              or obj.get('sha256') != MODEL or obj.get('nbytes') != SIZE or obj.get('frame_skip', 4) != 4):
++              or obj.get('sha256') != sha or obj.get('nbytes') != size or obj.get('frame_skip', 4) != 4):
+             return self._error(packet.seq, 'nx4_px_contract')
+           try:
+             validate(mode)
+           except Exception as exc:
+             return self._error(packet.seq, 'nx4_unavailable', str(exc))
+-        elif not obj or str(obj.get('sha256', '')).lower().startswith(MODEL[:16]):
++        elif not obj or str(obj.get('sha256', '')).lower().startswith((MODEL[:16], R2_MODEL[:16])):
+           return self._error(packet.seq, 'nx4_px_separate_cache')
+       elif grid and kind in (msg.UPLOAD_CHUNK, msg.UPLOAD_DONE):
+         return self._error(packet.seq, 'nx4_px_prebuilt_only')
+@@ -537,6 +565,8 @@
+       return 0  # Restart=always starts the original V8 boot gate.
+     require(target in WIRE, 'unexpected target')
+     print('NX4 switching to', target, flush=True)
++    if target == R2 and getattr(switch, 'probe', False):
++      os.environ[PROBE_ENV] = '1'
+     os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), target])
+
+
+@@ -577,26 +607,41 @@
+ def grid8(mode):
+   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and Path(__file__).resolve() == ADDON / 'nx4_px_link.py',
+           'installed selector required')
+-  validate(mode)
+-  check_runtime(STORE, mode)
+-  runtime = STORE / mode / 'runtime'
+-  cache = STORE / 'cache'
++  if mode == R2 and R2_BENCH:
++    arm_probe()
++  validate(mode, full=mode == R2)
++  if mode == R2:
++    root, engine, runtime = STORE, R2_ENGINE, STORE / 'runtime'
++    trusted(PX421_STORE)
++    aux = PX421_STORE / 'ccnc_models'
++    require(aux.resolve(strict=True) == aux and aux.is_dir() and aux.stat().st_uid == os.getuid(), aux)
++  else:
++    check_runtime(PX421_STORE, mode)
++    root, engine, runtime = PX421_STORE, ENGINE, PX421_STORE / mode / 'runtime'
++  cache = root / 'cache'
+   os.chdir(runtime)
+-  os.environ.update(CCNC_AUX_MODEL_DIR=str(STORE / 'ccnc_models'), CCNC_AUX_GPU='0', JETLINK_CACHE=str(cache),
++  os.environ.update(CCNC_AUX_MODEL_DIR=str(PX421_STORE / 'ccnc_models'), CCNC_AUX_GPU='0', JETLINK_CACHE=str(cache),
+                     OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1')
++  if mode == R2:
++    os.environ.update(CARROT_TRT_DEVICE_STATE='1', MKL_NUM_THREADS='1', BLIS_NUM_THREADS='1')
+   # Only import classes, never a candidate updater, stock boot or CAN driver setup.
+   entry = runtime / 'tools/jetlink/server.py'
+   sys.argv = [str(entry), '--backend', 'trt', '--transport', 'usb', '--cache', str(cache)]
+   ns = runpy.run_path(str(entry))
+   from jetlink import parallax_wire as px
+   from jetlink.transport.usbbulk import UsbBulkTransport
+-  require(px.CAPABILITY == WIRE[mode] and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
++  # In the pinned host, lack of both split plans selects standard PX420.
++  expected = 'carrot_parallax_v420_bsd' if mode == R2 else WIRE[mode]
++  require(px.CAPABILITY == expected and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
+   server = ns['server']
+-  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())
++  parent = ns['CarrotSession']
++  if mode == R2:
++    parent = r2_types(server, parent, ns['P'], runtime)
++  server.Session = session_type(parent, ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())
+
+   class PrebuiltHost(server.EngineHost):
+     def _load_engine(self, artifact):
+-      require(artifact == STORE / ENGINE, 'unexpected engine path')
++      require(artifact == root / engine, 'unexpected engine path')
+       try:
+         return super()._load_engine(artifact)
+       except Exception as exc:

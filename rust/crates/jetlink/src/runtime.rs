@@ -407,7 +407,7 @@ impl Runtime {
                     .map(|p| (p, crate::now_ns().max(1)));
                 self.grid8_current = false;
                 self.navigation_model = model.client.session.spec.navigation()
-                    || self.grid8_profile() == Some(Grid8::NooV8);
+                    || self.grid8_profile().is_some_and(Grid8::noo);
                 self.speed.clear();
                 match model.client.cancel_handle() {
                     Ok(handle) => self.cancel = Some(handle),
@@ -507,7 +507,9 @@ impl Runtime {
                     && self.status.decision.source == Source::Jetlink
                     && self.status.decision.phase == Phase::Active
                     && self.status.validated
-                    && self.selected_sha == crate::jetson_pick::PARALLAX_SHA
+                    && self
+                        .grid8_profile()
+                        .is_some_and(|p| self.selected_sha == p.model())
                     && frame == self.frame
                     && elapsed < WARM_FRAME
                     && self.started.elapsed() < WARM_FRAME;
@@ -574,7 +576,7 @@ impl Runtime {
     /// The Jetson's corrected prefix and the matching map, never a scene
     /// or policy tail. Route zero means no usable map for this camera frame.
     pub fn grid8_noo(&self) -> Option<(&[f32], u64, u64)> {
-        if self.grid8_receipt()?.0 != Grid8::NooV8 {
+        if !self.grid8_receipt()?.0.noo() {
             return None;
         }
         self.model.as_ref()?.adapter.noo_row()
@@ -695,6 +697,28 @@ impl Runtime {
             && camera_ready
             && self.small_runs >= 3
             && self.pending.is_none();
+        // P gear, lost calibration and missing time-aligned motion are never
+        // camera samples for r2. Keep the connection, fall back to native and
+        // require RESET_QUEUES on the first fully qualified camera pair.
+        let r2 = self.grid8_profile() == Some(Grid8::NooV8R2);
+        let (r2_sample, legacy_sample) = if r2 {
+            (
+                if ready && !prepare_only {
+                    sample()
+                } else {
+                    None
+                },
+                None,
+            )
+        } else {
+            (None, Some(sample))
+        };
+        let ready = ready && (!r2 || r2_sample.is_some());
+        if r2 && !ready {
+            if let Some(model) = self.model.as_mut() {
+                model.adapter.reset();
+            }
+        }
         self.status.validated = ready;
         self.update_source(ready);
         if !ready {
@@ -726,7 +750,7 @@ impl Runtime {
         } else {
             0
         };
-        let map = if model.client.session.grid8 == Some(Grid8::NooV8) && route_id != 0 {
+        let map = if model.client.session.grid8.is_some_and(Grid8::noo) && route_id != 0 {
             let (tx, rx) = mpsc::sync_channel(1);
             if let Err(error) = self.send(Work::ReadNoo(tx)) {
                 self.frame_failed(error);
@@ -757,7 +781,11 @@ impl Runtime {
                 count,
             )?;
             if grid8.is_some() && !prepare_only {
-                model.adapter.set_sample(frame, &mut packed, sample());
+                model.adapter.set_sample(
+                    frame,
+                    &mut packed,
+                    r2_sample.or_else(|| legacy_sample.and_then(|get| get())),
+                );
                 let map = match map {
                     Some(rx) => rx
                         .recv_timeout(WARM_FRAME.saturating_sub(self.started.elapsed()))
@@ -1243,6 +1271,50 @@ mod tests {
                 parse: Duration::ZERO,
             },
         }
+    }
+
+    #[test]
+    fn r2_without_qualified_motion_stays_native_and_requires_a_fresh_reset() {
+        let mut test = TestRuntime::new();
+        let (mut model, _peer) = model();
+        let profile = Grid8::NooV8R2;
+        model.client.session = crate::session_contract::SessionContract::negotiated(
+            serde_json::to_value(profile.spec().unwrap()).unwrap(),
+            crate::wire::Version::V2,
+            Some(profile),
+        )
+        .unwrap();
+        model.adapter = Adapter::for_session(&model.client.session).unwrap();
+        let packed = model
+            .adapter
+            .prepare_session(
+                &vec![0; contract::WARPED_BYTES],
+                [0.; 8],
+                [1., 0.],
+                [0.; 2],
+                &[0.; 47],
+                profile.packed_count(),
+            )
+            .unwrap();
+        assert_eq!(packed.len(), profile.packed_count());
+        model
+            .adapter
+            .parse(
+                &vec![0.; crate::px420_wire::REPLY],
+                Deadline::after(WARM_FRAME).unwrap(),
+            )
+            .unwrap();
+        assert!(!model.adapter.reset_next());
+        test.runtime.model = Some(model);
+        test.runtime.small_runs = 3;
+        test.runtime.grid8 = Some((profile, 123));
+        test.runtime.selected_sha = profile.model().into();
+        test.activate();
+        test.begin(FRAME, true);
+        assert!(test.work.try_recv().is_err());
+        assert_eq!(test.runtime.status.decision.source, Source::Native);
+        assert!(test.runtime.model.as_ref().unwrap().adapter.reset_next());
+        assert!(test.runtime.grid8_receipt().is_none());
     }
 
     #[test]

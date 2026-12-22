@@ -1,0 +1,204 @@
+"""Signed, parked PX421 → r2 transaction. The receiver owns the lock, lease and recovery."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import runpy
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+
+# The PC builder inserts the two part records, the pinned spec and module
+# bytes here. The receiver verifies this entire installer before run_path.
+# INSERT_RELEASE
+
+# The seven-member selector format is fixed on already paired Jetsons.
+# prepare_engine.py carries unmodified PX421 installer primitives. No code
+# from a staged plan, the service account, or the installed tree runs as root.
+HERE = Path(__file__).resolve().parent
+base = SimpleNamespace(**runpy.run_path(str(HERE / 'prepare_engine.py')))
+link, SERVER, require = base.link, base.SERVER, base.require
+maintenance, stopped, verify_addon = base.maintenance, base.stopped, base.verify_addon
+BUNDLES = {mode: (part['name'], part['sha256']) for mode, part in zip((link.PX, link.NOO), PARTS, strict=True)}
+OLD = link.TOOLS / 'nx4_grid8_v421_bsd'
+OLD_SELECTOR = '85b8406933e90c3ea9612aa038f12ead5bc78529978221989b4b3ae56454e4d9'
+# The receiver extracts this installer under its root-only TemporaryDirectory
+# on CARROT_DATA. It removes that directory after commit or recovery.
+RETIRED = HERE / 'retired-split-noo'
+
+
+def split_path():
+  path = link.PX421_STORE / link.NOO
+  require(path == link.DATA / 'nx4-grid8-px421/springbock_noo_v8', 'unknown retirement path')
+  link.trusted(link.PX421_STORE)
+  return path
+
+
+def write(path, data, mode=0o644):
+  # receiver.restore() writes the old entry point after a failed service
+  # restart, park lease or receipt. The serial-2 live check needs both
+  # original profiles, including their exact inode/ctime proofs, to retry.
+  if path == SERVER and os.path.lexists(RETIRED):
+    original = split_path()
+    link.trusted(RETIRED)
+    require(not os.path.lexists(original) and data == previous_hook(SERVER.read_bytes()), 'rollback conflict')
+    RETIRED.rename(original)
+    base.sync(original.parent)
+  base.write(path, data, mode)
+
+
+def previous_hook(target):
+  return target.replace(b'/nx4_grid8_r2_v1/', b'/nx4_grid8_v421_bsd/')
+
+
+def verify_previous_addon(original):
+  link.trusted(OLD)
+  for name, sha in {**base.DISPLAY, 'nx4_px_link.py': OLD_SELECTOR}.items():
+    link.trusted(OLD / name)
+    require(link.digest(OLD / name) == sha, 'unexpected PX421 module')
+  backup = OLD / base.BACKUP.name
+  base.trusted(backup)
+  require(backup.read_bytes() == original, 'wrong V8 backup')
+
+
+def entrypoint():
+  for path in (link.HOST, link.HOST / 'releases', link.BASE, link.BASE / 'tools', link.TOOLS, SERVER, OLD, OLD / base.BACKUP.name):
+    base.trusted(path)
+  require((link.HOST / 'current').resolve(strict=True) == link.BASE, 'unsupported V8')
+  original = (OLD / base.BACKUP.name).read_bytes()
+  old = base.patched(original)
+  target = old.replace(b'/nx4_grid8_v421_bsd/', b'/nx4_grid8_r2_v1/')
+  current = SERVER.read_bytes()
+  require(old != target and current in (old, target), 'requires an intact PX421 installation')
+  verify_previous_addon(original)
+  return current, original, target
+
+
+def addon_files():
+  files = base.addon_files()
+  require(set(MODULES) == set(link.MODULE_HASHES), 'r2 helper set')
+  for name, data in MODULES.items():
+    require(hashlib.sha256(data).hexdigest() == link.MODULE_HASHES[name], name)
+  return files
+
+
+def verify_previous():
+  # The shared plan and the per-profile proof for parallax421 stay intact.
+  link.validate(link.PX, full=True)
+  old = split_path()
+  if os.path.lexists(old):
+    link.trusted(old)
+    require(old.is_dir() and not old.is_mount() and {p.name for p in old.iterdir()} == {'nx4-manifest.json', 'runtime'},
+            'unexpected split store')
+    link.check_cache(link.PX421_STORE, link.NOO, full=False)
+    link.check_runtime(link.PX421_STORE, link.NOO)
+
+
+def verify_profiles(root):
+  verify_previous()
+  link.validate(link.R2, full=True, root=root)
+
+
+def copy_runtime(source, root):
+  manifest = source / 'nx4-manifest.json'
+  link.trusted(manifest)
+  index = root / 'px420-source.json'
+  write(index, manifest.read_bytes())
+  runtime = root / 'runtime'
+  runtime.mkdir(mode=0o755)
+  for name, expected in link.runtime_files(index).items():
+    src = source / 'runtime' / name
+    link.trusted(src)
+    dest = runtime / name
+    dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    data = src.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == expected, 'PX420 host changed: ' + name)
+    write(dest, data)
+  # Flush intermediate directories as well as the individual file writes.
+  for folder, _, _ in os.walk(runtime, topdown=False):
+    base.sync(folder)
+  return runtime
+
+
+def prepare(bundles, model, stamp):
+  require(model is None and not os.path.lexists(link.STORE), 'r2 prebuilt only')
+  require(shutil.disk_usage(link.DATA).free >= (2 << 30) + link.R2_BYTES + (32 << 20), 'insufficient space for separate r2 store')
+  account = pwd.getpwnam('jetlink')
+  require(account.pw_uid != 0, 'service account required')
+  stopped(stamp)
+  link.check_gate()
+  with tempfile.TemporaryDirectory(dir=link.DATA, prefix='.nx4-r2-') as temp:
+    root = Path(temp)
+    for name in ('cache', 'cache/engines', 'cache/models', 'modules'):
+      (root / name).mkdir(mode=0o755)
+    plan = root / link.R2_ENGINE
+    runtime = copy_runtime(split_path(), root)
+    assemble(bundles, PARTS, plan, link.R2_BYTES, link.R2_PLAN)
+    for name, data in MODULES.items():
+      write(root / 'modules' / name, data)
+    meta = dict(spec=SPEC, backend='trt', trt_version='10.3.0', device='Orin-sm87', plan_sha256=link.R2_PLAN)
+    write(plan.with_suffix('.json'), json.dumps(meta).encode())
+    write(root / 'cache/last-loaded.json', json.dumps(dict(sha256=link.R2_MODEL, backend='trt', frame_skip=4)).encode())
+    write(root / 'prepared.json', json.dumps(dict(plan=link.mark(plan), runtime=link.r2_runtime_marks(root, False))).encode())
+    root.chmod(0o755)
+    verify_profiles(root)
+    stopped(stamp)
+    env = dict(PATH='/usr/bin:/bin', OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
+               BLIS_NUM_THREADS='1', CARROT_TRT_DEVICE_STATE='1', JETLINK_CACHE=str(root / 'cache'))
+    subprocess.run([link.HOST / 'venv/bin/python', '-I', '-B', '-u', root / 'modules/r2_host.py', runtime, plan, link.TAG],
+                   cwd=root, env=env, timeout=120, user=account.pw_uid, group=account.pw_gid,
+                   extra_groups=os.getgrouplist('jetlink', account.pw_gid), check=True)
+    stopped(stamp)
+    link.check_gate()
+    require(not os.path.lexists(link.STORE), 'r2 store appeared')
+    base.sync(root / 'cache/engines')
+    base.sync(root / 'modules')
+    base.sync(root / 'cache')
+    base.sync(root)
+    root.rename(link.STORE)
+    base.sync(link.DATA)
+
+
+def install(action, stamp):
+  current, original, target = entrypoint()
+  if action == 'rollback-421':
+    link.validate(link.PX, full=True)
+    if current == target:
+      base.activate(stamp, current, previous_hook(target), lambda: verify_previous_addon(original))
+    return
+  require(action in ('check', 'install'), 'unknown action')
+  verify_profiles(link.STORE)
+  files = addon_files()
+  if current == target:
+    verify_addon(files)
+  elif action == 'install':
+    link.ADDON.mkdir(mode=0o755, exist_ok=True)
+    link.trusted(link.ADDON)
+    for path, data in {**files, base.BACKUP: original}.items():
+      if os.path.lexists(path):
+        link.trusted(path)
+        require(path.read_bytes() == data, 'unrelated r2 edit')
+      else:
+        write(path, data, 0o600 if path == base.BACKUP else 0o644)
+    verify_addon(files)
+    base.activate(stamp, current, target, lambda: verify_addon(files))
+  if action == 'install':
+    old = split_path()
+    if os.path.lexists(old):
+      stopped(stamp)
+      link.check_gate()
+      verify_addon(files)
+      require(SERVER.read_bytes() == target, 'r2 activation changed')
+      link.trusted(HERE)
+      link.trusted(old)
+      require(not old.is_mount() and not old.is_symlink() and old.is_dir() and not os.path.lexists(RETIRED),
+              'unsafe retirement')
+      # Never let the receiver's eventual recursive cleanup cross a nested
+      # mount, including a same-filesystem bind mount.
+      require(not any(line.split()[4] == str(old) or line.split()[4].startswith(str(old) + '/')
+                      for line in Path('/proc/self/mountinfo').read_text().splitlines()), 'mounted split runtime')
+      old.rename(RETIRED)
+      base.sync(old.parent)
+      base.sync(HERE)

@@ -1,4 +1,4 @@
-"""Private APK 100 r2 replay. Return only LE output bytes, never a transport or control message.
+"""Shared APK 100 r2 projection and digest-checked offline replay.
 
 Use one R2Replies per verified recording and pass each request/output hash pair
 from its trusted index. The graph runner owns the five recurrent queues. A new
@@ -43,16 +43,20 @@ def _helpers(root):
   from jetlink import parallax_wire as px
   from jetlink.spec import ModelSpec
 
+  spec = ModelSpec.from_dict(json.loads((root / 'openpilot/selfdrive/modeld/jetlink/jetson_model.json').read_bytes()))
+  return noo_math, strict_policy(px), spec
+
+
+def strict_policy(px, *, split=True):
   # HostPolicy normally logs an exception and returns an empty tail. A discarded
   # frame must instead invalidate this entire replay, including during warmup.
   class StrictPolicy(px.HostPolicy):
     def _discard(self):
       raise ValueError('PX420 discarded frame')
 
-  spec = ModelSpec.from_dict(json.loads((root / 'openpilot/selfdrive/modeld/jetlink/jetson_model.json').read_bytes()))
-  if not px.V8 or (px.PREFIX, px.ACTION_END, px.REPLY) != (PREFIX, ACTION_END, REPLY):
+  if px.V8 != split or (px.PREFIX, px.ACTION_END, px.REPLY) != (PREFIX, ACTION_END, REPLY):
     raise ValueError('Unexpected PX420 policy')
-  return noo_math, StrictPolicy, spec
+  return StrictPolicy
 
 
 class _Curb:
@@ -87,11 +91,10 @@ def _validate(row, mode):
     raise ValueError('Invalid PX420 scene')
 
 
-class R2Replies:
-  def __init__(self, bundle: Path, source_spec: dict):
-    R2.check(source_spec)
-    self._math, policy, camera_spec = _host(bundle.resolve())
-    self._px = policy(camera_spec)
+class Projection:
+  """Exactly one PX420 history and one pair of correction accumulators per engine."""
+  def __init__(self, math, policy):
+    self._math, self._px = math, policy
     self._amplitude = np.zeros(1, np.float64)
     self.reset()
 
@@ -122,6 +125,40 @@ class R2Replies:
     self._steer = self._math.direct_adjust(prefix, q.speed, self._amplitude[0], float(raw[22206]), self._steer)
     return prefix
 
+  def prepare(self, q):
+    if q.reset:
+      self.reset()
+    elif self._last is None or q.frame != self._last[0] + 1 or not 35_000_000 <= q.eof - self._last[1] <= 65_000_000:
+      raise ValueError('Discontinuous r2 history, RESET_QUEUES required')
+
+    self._ticks += 1
+    mode = int(q.motion[0]) if self._ticks >= 31 else 0
+    prepared = self._px.prepare(q.motion, q.inputs['traffic_convention'])
+    return mode, prepared
+
+  def finish(self, q, raw, pending):
+    mode, prepared = pending
+    if prepared is None or prepared[0] != q.motion[0] or (prepared[1] is not None) != bool(mode):
+      raise ValueError('Missing or unexpected PX420 prediction')
+    pred = prepared[1]
+    if mode and (pred.scene is None or (pred.source_frame, pred.source_timestamp_ns) != self._last):
+      raise ValueError('Missing scene or stale PX420 source')
+    # Parallax must see the unmodified camera outputs, even on a turn.
+    row = self._px.reply_prepared(raw[:22040], prepared)
+    if not np.array_equal(row[:PREFIX], raw[:PREFIX]):
+      raise ValueError('PX420 modified camera prefix')
+    row[:PREFIX] = self._correct(q, raw)
+    _validate(row, mode)
+    self._last = q.frame, q.eof
+    return row
+
+
+class R2Replies(Projection):
+  def __init__(self, bundle: Path, source_spec: dict):
+    R2.check(source_spec)
+    math, policy, camera_spec = _host(bundle.resolve())
+    super().__init__(math, policy(camera_spec))
+
   def step(self, body: bytes, raw: np.ndarray, *, body_sha256: str, raw_sha256: str) -> Reply:
     """Consume a single indexed pair. Mode 0 is a history sample, never a forecast."""
     try:
@@ -133,27 +170,9 @@ class R2Replies:
       q = replay.decode(body)
       if not q.eof or replay.HEADER.unpack_from(body)[1] & replay.WANT_STATE:
         raise ValueError('Expected a camera frame without telemetry')
-      if q.reset:
-        self.reset()
-      elif self._last is None or q.frame != self._last[0] + 1 or not 35_000_000 <= q.eof - self._last[1] <= 65_000_000:
-        raise ValueError('Discontinuous r2 history, RESET_QUEUES required')
-
-      self._ticks += 1
-      mode = int(q.motion[0]) if self._ticks >= 31 else 0
-      prepared = self._px.prepare(q.motion, q.inputs['traffic_convention'])
-      if prepared is None or prepared[0] != q.motion[0] or (prepared[1] is not None) != bool(mode):
-        raise ValueError('Missing or unexpected PX420 prediction')
-      pred = prepared[1]
-      if mode and (pred.scene is None or (pred.source_frame, pred.source_timestamp_ns) != self._last):
-        raise ValueError('Missing scene or stale PX420 source')
-      # Parallax must see the unmodified camera outputs, even on a turn.
-      row = self._px.reply_prepared(raw[:22040], prepared)
-      if not np.array_equal(row[:PREFIX], raw[:PREFIX]):
-        raise ValueError('PX420 modified camera prefix')
-      row[:PREFIX] = self._correct(q, raw)
-      _validate(row, mode)
-      self._last = q.frame, q.eof
-      return Reply(q.frame, mode, row.tobytes())
+      pending = self.prepare(q)
+      row = self.finish(q, raw, pending)
+      return Reply(q.frame, pending[0], row.tobytes())
     except Exception:
       self.reset()
       raise

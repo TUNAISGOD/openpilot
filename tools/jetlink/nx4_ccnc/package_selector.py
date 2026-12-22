@@ -9,11 +9,11 @@ ROOT = Path(__file__).resolve().parent
 FILES = ('install.py', 'nx4_px_link.py', 'prepare_engine.py', 'frame_timing.py', 'host_sensors.py', 'README.md')
 
 
-def build(dest):
+def build(dest, *, overrides=None):
   files = {}
   for name in FILES:
     folder = ROOT.parent if name == 'host_sensors.py' else ROOT if name == 'frame_timing.py' else ROOT / 'px_link'
-    data = (folder / name).read_bytes().replace(b'\r\n', b'\n')
+    data = overrides[name] if overrides and name in overrides else (folder / name).read_bytes().replace(b'\r\n', b'\n')
     if name.endswith('.py'):
       compile(data, name, 'exec')
     files[name] = data

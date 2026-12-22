@@ -8,6 +8,8 @@
 //! reaches the App. The car standing in P, stopped, with openpilot not engaged
 //! is as safe a moment: during the upload and the App's build the comma drives
 //! on its own model, and the App's model joins only by the usual gate.
+pub mod r2;
+
 use openpilot_cereal::{car_capnp::car_state, log_capnp::event};
 use openpilot_messaging::{runtime::SubMaster, state::Options};
 use std::{

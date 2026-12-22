@@ -1,9 +1,18 @@
-//! Jetlink v2 Grid8 codec. Both policies use the same camera graph.
+//! Jetlink v2 Grid8 codec. The r2 graph is distinct from the two split policies.
 //! Standalone PX 4.2.1 (23e807d05) and the original split NOO v8 (97bd415b4).
 //! Run independently with rustc --edition=2021 --test px420_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
 pub const SPEC_SHA: &str = "50f643820370cb61799f1c871b71ee3753ba517cc5e00a5813b1065a84cd2900";
+pub const R2_MODEL_SHA: &str = "0e42a00ec008efcce119cbafecf3f4924102316671b2625ca919a4bf8f5ba030";
+pub const R2_SPEC_SHA: &str = "971d000842c000f152a1cf8d592e11c16b27ad74f2dfc66f4fda53e4b6aa1b23";
+pub const R2_PLAN_SHA: &str = "59ff64e15c9d6271268b50298b9a29e82d80146a9282e3153bd5efea2df6aafa";
+pub const R2_PLAN_KEY: &str = "tuna_nx4_r2_plan_sha256";
+
+pub fn grid8_model(sha: &str) -> bool {
+    matches!(sha, MODEL_SHA | R2_MODEL_SHA)
+}
+
 // Older sources are recognized only for parked recovery to the base host.
 pub(crate) const PX407_SOURCE: &str = "4118bbfde0cc1e13729d9d25672e9e75acd39d21";
 pub(crate) const NOO407_SOURCE: &str = "70aafcf42002c02c6d75364876b08ebaa63cc92a";
@@ -24,15 +33,35 @@ pub const LEAD_SECONDS: [u8; 6] = [0, 2, 4, 6, 8, 10];
 pub enum Profile {
     Px421,
     NooV8,
+    NooV8R2,
 }
 
 impl Profile {
-    pub const ALL: [Self; 2] = [Self::Px421, Self::NooV8];
+    pub const ALL: [Self; 3] = [Self::Px421, Self::NooV8, Self::NooV8R2];
+
+    pub const fn noo(self) -> bool {
+        matches!(self, Self::NooV8 | Self::NooV8R2)
+    }
+
+    pub const fn model(self) -> &'static str {
+        match self {
+            Self::NooV8R2 => R2_MODEL_SHA,
+            _ => MODEL_SHA,
+        }
+    }
+
+    pub const fn spec_sha(self) -> &'static str {
+        match self {
+            Self::NooV8R2 => R2_SPEC_SHA,
+            _ => SPEC_SHA,
+        }
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Px421 => "parallax421",
             Self::NooV8 => "springbock_noo_v8",
+            Self::NooV8R2 => "springbock_noo_v8_r2",
         }
     }
 
@@ -43,7 +72,8 @@ impl Profile {
     pub const fn source(self) -> &'static str {
         match self {
             Self::Px421 => "a13462183fecceab35199ae8169fa4d896ede6a1",
-            Self::NooV8 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
+            // Both use the pinned NOO host for the PX420 tail.
+            Self::NooV8 | Self::NooV8R2 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
         }
     }
 
@@ -51,17 +81,18 @@ impl Profile {
         match self {
             Self::Px421 => "carrot_parallax_v421_bsd",
             Self::NooV8 => "carrot_springbock_noo_v8_px420_bsd",
+            Self::NooV8R2 => "carrot_springbock_noo_v8_r2_px420_bsd",
         }
     }
 
     pub fn packed_count(self) -> usize {
         match self {
             Self::Px421 => SPEED,
-            Self::NooV8 => PIXELS + 32768,
+            Self::NooV8 | Self::NooV8R2 => PIXELS + 32768,
         }
     }
 
-    /// The two policies share the graph, tensor digest and reply size. Bind
+    /// All policies share the reply size. Bind
     /// each connection to exactly one matching policy in the HELLO response.
     pub fn negotiate(
         self,
@@ -76,9 +107,15 @@ impl Profile {
         });
         if version != 2
             || !stateful_v2
-            || model != MODEL_SHA
-            || spec != SPEC_SHA
-            || policies.next() != Some((self.capability(), SPEC_SHA))
+            || model != self.model()
+            || spec != self.spec_sha()
+            || policies.next() != Some((self.capability(), self.spec_sha()))
+            || (self == Self::NooV8R2
+                && !hello
+                    .iter()
+                    .filter(|(k, _)| *k == R2_PLAN_KEY)
+                    .copied()
+                    .eq([(R2_PLAN_KEY, R2_PLAN_SHA)]))
             || policies.next().is_some()
         {
             return None;
@@ -222,6 +259,19 @@ impl Session {
         self.pending = None;
     }
 
+    /// Explicitly clear all five r2 feedback queues across a dropped camera tick.
+    pub fn needs_camera_reset(&self, frame: u32, packed: &[f32]) -> bool {
+        self.profile == Profile::NooV8R2
+            && self.last.is_some_and(|(prev, time, _)| {
+                prev.checked_add(1) != Some(frame)
+                    || !packed.get(BASE + 6..BASE + 10).is_some_and(|limbs| {
+                        counter(limbs)
+                            .checked_sub(time)
+                            .is_some_and(|dt| (35_000_000..=65_000_000).contains(&dt))
+                    })
+            })
+    }
+
     /// After the synthetic NOO warmup, send the all-zero reset request.
     /// Inspect the raw tail before any eligibility filtering can hide stale data.
     pub fn finish_warmup_reset(&mut self, frame: u32, row: &[f32]) -> bool {
@@ -240,7 +290,7 @@ impl Session {
         }
         let (scalars, map) = match self.profile {
             Profile::Px421 => (packed, &[][..]),
-            Profile::NooV8 => {
+            Profile::NooV8 | Profile::NooV8R2 => {
                 let (head, map) = packed.split_at(PIXELS);
                 let route = &head[ROUTE..COMMAND];
                 if head[SPEED] < 0. || !route.iter().copied().all(limb) {
@@ -274,7 +324,11 @@ impl Session {
             if let Some((prev, time, count)) = last {
                 let step = frame.checked_sub(prev)?;
                 let elapsed = eof.checked_sub(time)?;
-                if step == 0 || elapsed == 0 {
+                if step == 0
+                    || elapsed == 0
+                    || (self.profile == Profile::NooV8R2
+                        && (step != 1 || !(35_000_000..=65_000_000).contains(&elapsed)))
+                {
                     return None;
                 }
                 // Host V4Context(max_bridge=1) can hold a single missing tick.
@@ -303,7 +357,11 @@ impl Session {
         row: &'a [f32],
     ) -> Option<Reply<'a>> {
         let (expected, mode) = self.pending.take()?;
-        if frame != expected || row.len() != REPLY || !row.iter().all(|x| x.is_finite()) {
+        if frame != expected
+            || row.len() != REPLY
+            || !row.iter().all(|x| x.is_finite())
+            || (self.profile == Profile::NooV8R2 && elapsed_ns >= 50_000_000)
+        {
             self.reset();
             return None;
         }
@@ -330,6 +388,13 @@ impl Session {
             });
             reply.display = Scene::decode(&row[ACTION_END..]);
         }
+        if self.profile == Profile::NooV8R2
+            && ((mode == 0 && !zero(&row[PREFIX..]))
+                || (mode != 0 && (reply.forecast.is_none() || reply.display.is_none())))
+        {
+            self.reset();
+            return None;
+        }
         Some(reply)
     }
 }
@@ -344,9 +409,12 @@ mod tests {
             .negotiate(
                 2,
                 true,
-                MODEL_SHA,
-                SPEC_SHA,
-                &[(profile.capability(), SPEC_SHA)],
+                profile.model(),
+                profile.spec_sha(),
+                &[
+                    (profile.capability(), profile.spec_sha()),
+                    (R2_PLAN_KEY, R2_PLAN_SHA),
+                ],
             )
             .unwrap()
     }
@@ -383,6 +451,63 @@ mod tests {
             *x = i as f32;
         }
         r
+    }
+
+    #[test]
+    fn r2_requires_exact_plan_and_an_exclusive_capability() {
+        let key = (NooV8R2.capability(), R2_SPEC_SHA);
+        let pin = (R2_PLAN_KEY, R2_PLAN_SHA);
+        for bad in [
+            vec![key],
+            vec![key, pin, pin],
+            vec![key, (R2_PLAN_KEY, SPEC_SHA)],
+            vec![key, pin, (NooV8.capability(), SPEC_SHA)],
+            vec![(NooV8R2.capability(), SPEC_SHA), pin],
+        ] {
+            assert!(NooV8R2
+                .negotiate(2, true, R2_MODEL_SHA, R2_SPEC_SHA, &bad)
+                .is_none());
+        }
+        for other in [NooV8, Px421] {
+            assert!(other
+                .negotiate(2, true, R2_MODEL_SHA, R2_SPEC_SHA, &[key, pin])
+                .is_none());
+            assert!(NooV8R2
+                .negotiate(2, true, MODEL_SHA, SPEC_SHA, &[key, pin])
+                .is_none());
+        }
+        assert!(NooV8R2
+            .negotiate(3, true, R2_MODEL_SHA, R2_SPEC_SHA, &[key, pin])
+            .is_none());
+    }
+
+    #[test]
+    fn r2_rejects_late_stale_or_discontinuous_history() {
+        let mut s = session(NooV8R2);
+        let packed = |id| {
+            let mut v = input(id, 2);
+            v.resize(NooV8R2.packed_count(), 0.);
+            v
+        };
+        let zero = vec![0.; REPLY];
+        s.prepare(0, &packed(0)).unwrap();
+        assert!(s.finish(0, 2, 50_000_000, &zero).is_none());
+        s.prepare(0, &packed(0)).unwrap();
+        assert!(s.finish(0, 2, 1, &response()).is_none());
+        s.prepare(0, &packed(0)).unwrap();
+        assert!(s.finish(0, 2, 49_999_999, &zero).is_some());
+        assert!(!s.needs_camera_reset(1, &packed(1)));
+        assert!(s.needs_camera_reset(2, &packed(2)));
+        assert!(s.prepare(2, &packed(2)).is_none());
+        s.reset();
+        for id in 2..32 {
+            s.prepare(id, &packed(id)).unwrap();
+            assert!(s.finish(id, 2, 1, &zero).is_some());
+        }
+        let mut row = response();
+        row[ACTION_END + 1] = 0.;
+        s.prepare(32, &packed(32)).unwrap();
+        assert!(s.finish(32, 2, 1, &row).is_none());
     }
 
     #[test]
@@ -484,7 +609,7 @@ mod tests {
                 let mut p = input(bits, 2);
                 p[BASE + 3] = bits as f32;
                 p.resize(policy.packed_count(), 0.);
-                let with_map = policy == NooV8 && bits % 2 == 0;
+                let with_map = policy.noo() && bits % 2 == 0;
                 if with_map {
                     p[ROUTE + 3] = 1.;
                     for (i, pair) in p[PIXELS..].iter_mut().enumerate() {
@@ -497,7 +622,7 @@ mod tests {
                 payload.append_to(&mut tx);
                 assert_eq!(ptr, tx.as_ptr());
                 assert_eq!(&tx[..5], b"frame");
-                let end = if policy == NooV8 { PIXELS } else { SPEED };
+                let end = if policy.noo() { PIXELS } else { SPEED };
                 let mut reference: Vec<u8> =
                     p[..end].iter().flat_map(|x| x.to_le_bytes()).collect();
                 if with_map {
@@ -505,11 +630,12 @@ mod tests {
                 }
                 assert_eq!(payload.nbytes(), reference.len());
                 assert_eq!(&tx[5..], &reference);
-                assert!(s
-                    .finish(bits, 2, 1, &response())
-                    .unwrap()
-                    .forecast
-                    .is_none());
+                let row = if policy == NooV8R2 {
+                    vec![0.; REPLY]
+                } else {
+                    response()
+                };
+                assert!(s.finish(bits, 2, 1, &row).unwrap().forecast.is_none());
             }
         }
     }

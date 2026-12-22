@@ -67,18 +67,36 @@ pub const PARALLAX_SHA: &str = crate::px420_wire::MODEL_SHA;
 pub const PARALLAX421_ID: &str = crate::px420_wire::Profile::Px421.id();
 pub const PARALLAX421_NAME: &str = "Parallax 4.2.1";
 pub const NOO_V8_ID: &str = crate::px420_wire::Profile::NooV8.id();
+pub const R2_ID: &str = crate::px420_wire::Profile::NooV8R2.id();
+pub const R2_NAME: &str = "Springbock NOO v8 r2";
+pub const R2_SHA: &str = crate::px420_wire::R2_MODEL_SHA;
+pub(crate) const R2_SPEC: &[u8] = include_bytes!("../data/springbock_r2.json");
 pub const NOO_V8_NAME: &str = "Springbock NOO v8";
 
 impl crate::px420_wire::Profile {
+    pub(crate) fn spec(self) -> Result<ModelSpec, Error> {
+        match self {
+            Self::NooV8R2 => {
+                use sha2::{Digest, Sha256};
+                let raw: Value = serde_json::from_slice(R2_SPEC)?;
+                if format!("{:x}", Sha256::digest(serde_json::to_vec(&raw)?)) != self.spec_sha() {
+                    return Err(Error::Contract("r2 source spec hash"));
+                }
+                ModelSpec::parse(R2_SPEC)
+            }
+            _ => crate::parallax::spec(),
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Px421 => PARALLAX421_NAME,
             Self::NooV8 => NOO_V8_NAME,
+            Self::NooV8R2 => R2_NAME,
         }
     }
 }
 
-/// The two engines share a graph. A previous approval is only good for
+/// A previous approval is only good for
 /// this boot's warmed policy, even if selected.json still has the same SHA.
 pub(crate) fn grid8_pick(
     cache: &Path,
@@ -91,14 +109,14 @@ pub(crate) fn grid8_pick(
         || hello["carrot_source_commit"] != profile.source()
         || hello["carrot_boot_update_v1"] == true
         || hello["engine_state"] == "failed"
-        || (health_error(hello) && hello["loaded"] != PARALLAX_SHA)
-        || !cached(hello, PARALLAX_SHA)
+        || (health_error(hello) && hello["loaded"] != profile.model())
+        || !cached(hello, profile.model())
     {
         return Err(Error::Contract("Grid8 USB engine unavailable"));
     }
-    let spec = crate::parallax::spec()?;
+    let spec = profile.spec()?;
     if !parked
-        && (hello["loaded"] != PARALLAX_SHA
+        && (hello["loaded"] != profile.model()
             || crate::parallax::profile(cache).current_id != Some(profile.id())
             || !crate::selection::approved(cache)?.is_some_and(|old| old == spec))
     {
@@ -239,9 +257,9 @@ pub fn grid8_blocked_reason(link: &Value, parked: bool, id: &str) -> Option<&'st
         return Some("nx4_link_required");
     }
     let available = crate::px420_wire::Profile::from_id(id).is_some()
-        && link["orin_grid8_ready"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|v| v == id));
+        && link["orin_grid8_ready"].as_array().is_some_and(|ids| {
+            ids.iter().any(|v| v == id) && !(id == NOO_V8_ID && ids.iter().any(|v| v == R2_ID))
+        });
     (!available).then_some("parallax_host_required")
 }
 
@@ -493,6 +511,9 @@ pub(crate) fn choices(cache: &Path, hello: &Value, parked: bool) -> Result<OrinC
 
 pub(crate) fn supports_v2(spec: &ModelSpec) -> bool {
     match spec.sha256.as_str() {
+        R2_SHA => crate::px420_wire::Profile::NooV8R2
+            .spec()
+            .is_ok_and(|expected| *spec == expected),
         PARALLAX_SHA => crate::parallax::spec().is_ok_and(|expected| *spec == expected),
         LS2_SHA => ls2_spec().is_ok_and(|expected| same_contract(spec, &expected)),
         SPRINGBOK_SHA => springbok_spec().is_ok_and(|expected| same_contract(spec, &expected)),

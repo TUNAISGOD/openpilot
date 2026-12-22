@@ -30,7 +30,7 @@ fn route_delivery(
 ) -> &'static str {
     match profile {
         Some(Grid8::Px421) => "unsupported",
-        Some(Grid8::NooV8) => {
+        Some(Grid8::NooV8 | Grid8::NooV8R2) => {
             if packed
                 .get(px::ROUTE..px::COMMAND)
                 .is_some_and(|id| id.iter().any(|x| *x != 0.))
@@ -250,7 +250,14 @@ struct AppSelection {
 }
 
 impl AppSelection {
+    fn isolated_probe(&self) -> bool {
+        self.cache == std::path::Path::new(crate::park::r2::CACHE)
+    }
+
     fn parked(&self) -> bool {
+        if self.isolated_probe() {
+            return crate::park::r2::private_parked();
+        }
         (self.parked)() || crate::park::in_park()
     }
 
@@ -317,14 +324,17 @@ impl<T: Transport> Client<T> {
             && self.app.is_some()
         {
             let cache = &self.app.as_ref().ok_or(Error::Closed)?.cache;
-            let capability = crate::parallax::boot_profile(cache)
+            let policy = crate::parallax::boot_profile(cache)
                 .requested_id
-                .and_then(Grid8::from_id)
-                .map_or(crate::parallax::CAPABILITY, Grid8::capability);
-            hello["client"][capability] = json!(px::SPEC_SHA);
+                .and_then(Grid8::from_id);
+            offer_grid8(&mut hello, policy);
+            if policy == Some(Grid8::NooV8R2)
+                && self.app.as_ref().is_some_and(AppSelection::isolated_probe)
+            {
+                hello["client"][PROBE_KEY] = json!(true);
+            }
             // Ask for the new inventory even on LS2. An older selector
             // ignores this field and can still serve its original NOO v8.
-            hello["client"][NX4_GRID8] = json!(true);
         }
         let pick = self
             .app
@@ -1261,9 +1271,7 @@ impl<T: Transport> Client<T> {
         mut state: Value,
         expected: &crate::model_spec::ModelSpec,
     ) -> Result<OrinEngine, Error> {
-        if expected.sha256 == crate::jetson_pick::PARALLAX_SHA
-            && state["spec"] != serde_json::to_value(expected)?
-        {
+        if px::grid8_model(&expected.sha256) && state["spec"] != serde_json::to_value(expected)? {
             return Ok(OrinEngine::Unavailable("orin_engine_rejected"));
         }
         if state["state"] != "ready"
@@ -1388,8 +1396,10 @@ impl<T: Transport> Client<T> {
                     // Bind both greetings to the same versioned target. A
                     // return to base must also work with the old selector.
                     if let Some(policy) = Grid8::from_id(target) {
-                        switch["client"][policy.capability()] = json!(px::SPEC_SHA);
-                        switch["client"][NX4_GRID8] = json!(true);
+                        offer_grid8(&mut switch, Some(policy));
+                        if policy == Grid8::NooV8R2 && app.isolated_probe() {
+                            switch["client"][PROBE_KEY] = json!(true);
+                        }
                     }
                     // The retry record is durable now. Check park again before sending.
                     if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request {
@@ -1414,12 +1424,20 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
-        if hello["carrot_wifi_v1"] == true {
+        let isolated = self.app.as_ref().is_some_and(AppSelection::isolated_probe);
+        if isolated && (!crate::park::r2::private_parked() || !nx4_available(&hello)) {
+            return Err(Error::Contract(
+                "parked NX4 USB required for private replay",
+            ));
+        }
+        if !isolated && hello["carrot_wifi_v1"] == true {
             self.wifi = Some(crate::wifi::Publisher::spawn()?);
             self.provision_wifi(true)?;
         }
         self.boot_update(&hello)?;
-        self.start_hud(&hello);
+        if !isolated {
+            self.start_hud(&hello);
+        }
         let aux_offered = hello[crate::aux::CAPABILITY] == true;
         let aux_compact = hello[crate::aux::CAPABILITY_V2] == true;
         let path = if self.transport.gadget() {
@@ -1467,6 +1485,12 @@ impl<T: Transport> Client<T> {
             app.orin_key = Some(policy.id().into());
             app.parked_setup = parked;
             let pick = crate::jetson_pick::grid8_pick(&app.cache, &hello, parked, policy)?;
+            if policy == Grid8::NooV8R2
+                && (app.isolated_probe() != (hello[PROBE_KEY] == true)
+                    || (app.isolated_probe() && !parked))
+            {
+                return Err(Error::Contract("wrong r2 diagnostic session"));
+            }
             self.grid8 = Some(negotiate_grid8(policy, &hello)?);
             self.require_setup()?;
             orin_ready = Some(match self.prepare_orin(&pick, None)? {
@@ -1502,7 +1526,7 @@ impl<T: Transport> Client<T> {
                 self.require_upload()?;
                 self.wait_ls2_inventory(&payload, &mut hello, until)?;
                 None
-            } else if local_base {
+            } else if local_base || isolated {
                 // The optional PX selector must never provision an engine on V8.
                 None
             } else {
@@ -1634,7 +1658,7 @@ impl<T: Transport> Client<T> {
         if !valid_sha(&selected) {
             return Err(Error::Contract("App loaded model identity"));
         }
-        if selected == crate::jetson_pick::PARALLAX_SHA && (!parallax || orin_ready.is_none()) {
+        if px::grid8_model(&selected) && (!parallax || orin_ready.is_none()) {
             return Err(Error::Contract(
                 "Parallax requires the signed Orin USB runtime",
             ));
@@ -1825,7 +1849,10 @@ impl<T: Transport> Client<T> {
         if let Some(policy) = grid8 {
             identity.insert("grid8_profile".into(), policy.id().into());
             identity.insert("grid8_source".into(), policy.source().into());
-            identity.insert(policy.capability().into(), px::SPEC_SHA.into());
+            identity.insert(policy.capability().into(), policy.spec_sha().into());
+            if policy == Grid8::NooV8R2 {
+                identity.insert(px::R2_PLAN_KEY.into(), px::R2_PLAN_SHA.into());
+            }
         }
         identity.insert(
             "runtime_version".into(),
@@ -2054,6 +2081,12 @@ impl<T: Transport> Client<T> {
         if !self.ready || self.dead {
             return Err(Error::Closed);
         }
+        let deadline = if self.session_contract().grid8 == Some(Grid8::NooV8R2) {
+            // Bound the actual USB wait too, including synthetic warmup and reset.
+            Deadline(deadline.0.min(crate::now_ns().saturating_add(50_000_000)))
+        } else {
+            deadline
+        };
         deadline.remaining()?;
         if self.grid8.is_some() && self.last_frame.is_none() && !reset {
             return Err(Error::Contract("Grid8 first frame requires reset"));
@@ -2065,6 +2098,11 @@ impl<T: Transport> Client<T> {
         if self.sequence >= 0xffff_fffe {
             return Err(Error::Contract("sequence exhausted; reconnect"));
         }
+        let reset = reset
+            || self
+                .grid8
+                .as_ref()
+                .is_some_and(|s| s.needs_camera_reset(frame, packed));
         let grid8 = if let Some(session) = &mut self.grid8 {
             if reset {
                 session.reset();
@@ -2081,13 +2119,15 @@ impl<T: Transport> Client<T> {
         if want_state {
             self.telemetry_at = crate::now_ns().saturating_add(1_000_000_000);
         }
-        let v2_map = self.transport.version() == wire::Version::V2
-            && self.session_contract().spec.navigation();
+        // r2 owns its map inside Grid8. Never send the standard NAV_MAP flag
+        // or take a second mapsd snapshot for that same camera exposure.
+        let navigation = grid8.is_none() && self.session_contract().spec.navigation();
+        let v2_map = self.transport.version() == wire::Version::V2 && navigation;
         let mut frame_map = None;
         let map = if v2_map {
             // The Jetson v2 codec expects the image on every inference.
             openpilot_mapsd::output::changed_image(&mut frame_map, crate::now_ns())
-        } else if self.session_contract().spec.navigation() {
+        } else if navigation {
             if reset {
                 self.map_sent = None; // RESET_QUEUES clears the server's map
             }
@@ -2231,6 +2271,11 @@ impl<T: Transport> Client<T> {
         }
         output.extend(values);
         self.session_contract().check_output(&output)?;
+        if self.session_contract().grid8 == Some(Grid8::NooV8R2)
+            && send_started.elapsed() >= Duration::from_millis(50)
+        {
+            return Err(Error::Deadline);
+        }
         if let Some(session) = &mut self.grid8 {
             // Check the unfiltered tail on a queue clear, before discarding
             // any ineligible action. Never let synthetic history reach IPC.
@@ -2429,6 +2474,7 @@ impl<T: Transport> Backend for Client<T> {
 
 use crate::parallax::NX4_BASE;
 const NX4_LINK: &str = "tuna_nx4_px_v1";
+const PROBE_KEY: &str = "tuna_nx4_r2_parked_probe_v1";
 const NX4_GRID8: &str = "tuna_nx4_grid8_v421_bsd";
 const NX4_GRID8_420: &str = "tuna_nx4_grid8_v420_bsd";
 const NX4_GRID8_407: &str = "tuna_nx4_grid8_v1";
@@ -2460,6 +2506,14 @@ fn warmup_motion(packed: &mut [f32], frame: u32) {
     ]);
 }
 
+fn offer_grid8(hello: &mut Value, policy: Option<Grid8>) {
+    let capability = policy.map_or(crate::parallax::CAPABILITY, Grid8::capability);
+    hello["client"][capability] = json!(policy.map_or(px::SPEC_SHA, Grid8::spec_sha));
+    hello["client"][NX4_GRID8] = json!(true);
+    // Discovery is separate from selection. Older peers ignore this non-policy field.
+    hello["client"][px::R2_PLAN_KEY] = json!(px::R2_PLAN_SHA);
+}
+
 fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> {
     // A second policy key is ambiguous even if its value is null or malformed.
     let offers: Vec<_> = hello
@@ -2472,8 +2526,8 @@ fn negotiate_grid8(profile: Grid8, hello: &Value) -> Result<px::Session, Error> 
         .negotiate(
             2,
             hello["stateful_v2"] == true,
-            px::MODEL_SHA,
-            px::SPEC_SHA,
+            profile.model(),
+            profile.spec_sha(),
             &offers,
         )
         .ok_or(Error::Contract("Grid8 policy negotiation"))
@@ -2499,6 +2553,7 @@ fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
             (true, "parallax420") => "parallax420",
             (true, crate::jetson_pick::NOO_V8_ID) => Grid8::NooV8.id(),
             (true, _) => return None,
+            (false, crate::jetson_pick::R2_ID) => return None,
             (false, id) => Grid8::from_id(id)?.id(),
         };
         if ids.contains(&id) {
@@ -2507,6 +2562,12 @@ fn grid8_inventory(hello: &Value) -> Option<Vec<&'static str>> {
         ids.push(id);
     }
     ids.retain(|id| *id != "parallax420");
+    // The signed r2 selector carries its own PX420 host. Its plan pin
+    // replaces split NOO, even during a staggered client update.
+    if !old && hello[px::R2_PLAN_KEY] == px::R2_PLAN_SHA {
+        ids.retain(|id| *id != Grid8::NooV8.id());
+        ids.push(Grid8::NooV8R2.id());
+    }
     Some(ids)
 }
 
@@ -2618,12 +2679,25 @@ fn nx4_transition(
         return Err(Error::Closed);
     }
     let mode = nx4_mode(hello);
-    let target =
-        requested.filter(|p| grid8_inventory(hello).is_some_and(|ids| ids.contains(&p.id())));
+    let inventory = grid8_inventory(hello);
+    let ready = |p: Grid8| inventory.as_ref().is_some_and(|ids| ids.contains(&p.id()));
+    let target = requested.filter(|p| ready(*p));
     let failed = LocalBoot::failed(&app.cache, request)?;
     if hello["carrot_source_commit"] == NX4_BASE && crate::physical::legacy_usb_peer(hello) {
         // A missing selector or unavailable policy must not displace a healthy V8.
         LocalBoot::set_active(&app.cache, None)?;
+        if requested == Some(Grid8::NooV8)
+            && ready(Grid8::NooV8R2)
+            && mode == Some("base")
+            && nx4_available(hello)
+            && !app.isolated_probe()
+            && app.parked()
+            && (app.connected)()
+        {
+            // Keep the saved base (LS2 on the paired installer). r2 always
+            // requires a separate parked pick, even after a reboot.
+            app.nx4_request = Some(crate::parallax::retire_noo(&app.cache, request)?);
+        }
         if let Some(policy) =
             target.filter(|_| !failed && mode == Some("base") && nx4_available(hello))
         {

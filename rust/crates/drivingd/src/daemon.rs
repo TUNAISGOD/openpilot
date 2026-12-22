@@ -348,7 +348,8 @@ pub fn run(
             [1.0, 0.0]
         };
         let usb_navigation = runtime.usb_navigation_model();
-        let noo_v8 = external.grid8_profile() == Some(Profile::NooV8);
+        let noo_v8 = external.grid8_profile().is_some_and(Profile::noo);
+        let r2 = external.grid8_profile() == Some(Profile::NooV8R2);
         // NOO input v0: built at 5 Hz for the log, every frame for NavModelCommand 2.
         let v_ego = f64::from(sources.car.get_v_ego());
         let noo_now = process::monotonic();
@@ -513,7 +514,9 @@ pub fn run(
                 } else {
                     parallax_motion()
                 }?;
-                if configured == 0 {
+                // r2 needs the real frame and EOF for all five feedback queues
+                // even in independent NOO mode. Wire mode 0 authorizes no PX action.
+                if configured == 0 && !r2 {
                     return None;
                 }
                 let request = parallax::Request::new(motion.mode, sources.car);

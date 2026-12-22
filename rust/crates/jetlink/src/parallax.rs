@@ -237,6 +237,37 @@ impl LocalBoot {
     }
 }
 
+// Maintenance restarts the host on V8. Give the already approved, live choice
+// its normal two attempts to return, even if it used them on this boot. Never
+// replace a preference, clear a rejection or grant approval to another choice.
+pub(crate) fn return_ready(cache: &Path, id: &str, arm: bool) -> Result<(), Error> {
+    use crate::jetson_pick::{base_choice, LS2_ID};
+    let (choice, request) = read_choice(cache)?;
+    let mut state = LocalBoot::read(cache)?;
+    let target = choice.as_ref().and_then(Choice::target);
+    let expected = target.map_or(LS2_ID, Grid8::id);
+    if base_choice(cache)? != LS2_ID
+        || expected != id
+        || choice
+            .as_ref()
+            .is_some_and(|c| c.requested && target.is_none())
+        || state.active != target.is_some()
+        || (state.active
+            && (state.active_grid8.as_deref() != target.map(Grid8::capability)
+                || (state.request == request && state.failed)))
+    {
+        return Err(Error::Contract(
+            "saved choice differs from the live baseline",
+        ));
+    }
+    if arm && state.request == request && (state.to_px != 0 || state.to_base != 0) {
+        state.to_px = 0;
+        state.to_base = 0;
+        store_json(cache, LocalBoot::FILE, &state)?;
+    }
+    Ok(())
+}
+
 pub fn save(cache: &Path, requested: bool, parked: bool) -> Result<(), Error> {
     if requested {
         return Err(Error::Contract("retired Parallax policy"));
@@ -253,6 +284,30 @@ fn store(cache: &Path, target: Option<Grid8>, parked: bool) -> Result<(), Error>
     if !parked {
         return Err(Error::Contract("orin_park_required"));
     }
+    fs::create_dir_all(cache)?;
+    let _guard = choice_lock(cache)?;
+    write_choice(cache, target)
+}
+
+fn choice_lock(cache: &Path) -> std::io::Result<fs::File> {
+    let dir = fs::File::open(cache)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+/// A verified replacement inventory retires only the exact split request
+/// sent in HELLO. Serialize with Web picks, preserving the base/LS2 chain.
+pub(crate) fn retire_noo(cache: &Path, request: LocalRequest) -> Result<LocalRequest, Error> {
+    let _guard = choice_lock(cache)?;
+    let (saved, current) = read_choice(cache)?;
+    if current != request || saved.and_then(|choice| choice.target()) != Some(Grid8::NooV8) {
+        return Err(Error::Closed);
+    }
+    write_choice(cache, None)?;
+    Ok(local_request(cache)?)
+}
+
+fn write_choice(cache: &Path, target: Option<Grid8>) -> Result<(), Error> {
     store_json(
         cache,
         FILE,
@@ -679,6 +734,17 @@ mod tests {
         LocalBoot::reject(cache, request).unwrap();
         assert!(!profile(cache).failed);
         assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8.id()));
+    }
+
+    #[test]
+    fn retirement_does_not_overwrite_new_web_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        save_grid8(cache, Grid8::NooV8.id(), true).unwrap();
+        let stale = local_request(cache).unwrap();
+        save_grid8(cache, Grid8::NooV8R2.id(), true).unwrap();
+        assert!(matches!(retire_noo(cache, stale), Err(Error::Closed)));
+        assert_eq!(profile(cache).requested_id, Some(Grid8::NooV8R2.id()));
     }
 
     #[test]

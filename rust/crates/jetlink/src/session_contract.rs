@@ -30,13 +30,13 @@ impl SessionContract {
         grid8: Option<Profile>,
     ) -> Result<Self, Error> {
         let spec = ModelSpec::parse(&serde_json::to_vec(&raw)?)?;
-        if grid8.is_some() != (spec.sha256 == crate::px420_wire::MODEL_SHA) {
+        if grid8.is_some() != crate::px420_wire::grid8_model(&spec.sha256) {
             return Err(Error::Contract("missing or misplaced Grid8 policy"));
         }
         // The native contract keeps its historic v2 layout. Approved Orin
         // navigation models use the same local scalar layout as v3.
         let packed = if let Some(profile) = grid8 {
-            if version != Version::V2 || raw != serde_json::to_value(crate::parallax::spec()?)? {
+            if version != Version::V2 || raw != serde_json::to_value(profile.spec()?)? {
                 return Err(Error::Contract("Grid8 graph or protocol mismatch"));
             }
             profile.packed_count()

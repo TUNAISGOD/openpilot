@@ -165,7 +165,7 @@ impl Backend for MobileBackend {
             Client::app(transport, self.cache.clone())
         };
         client.status = Arc::clone(&self.status);
-        if !self.legacy {
+        if !self.legacy && self.cache != std::path::Path::new(crate::park::r2::CACHE) {
             client.set_aux(crate::aux::shared());
         }
         let owner = Arc::clone(&self.owner);

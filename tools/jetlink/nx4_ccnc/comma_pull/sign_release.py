@@ -10,6 +10,9 @@ from pathlib import Path
 def manifest(folder, serial, version):
   if not (2 <= serial <= 2147483647 and re.fullmatch('[0-9]{3,6}', version)):
     raise ValueError('invalid serial or PX version')
+  # The fixed-size v2 envelope uses suffix 42102 for two opaque,
+  # ordered halves of the pinned r2 plan. Other suffixes still hold archives.
+  whole = hashlib.sha256() if version == '42102' else None
   files = []
   for name, limit in [('grid8-timing.tar', 2), (f'nx4-parallax-px{version}.tar.gz', 512), (f'nx4-noo-px{version}.tar.gz', 512)]:
     p = folder / name
@@ -17,8 +20,19 @@ def manifest(folder, serial, version):
     if not p.is_file() or p.is_symlink() or not 0 < size <= limit << 20:
       raise ValueError(name)
     with p.open('rb') as f:
-      digest = hashlib.file_digest(f, 'sha256').hexdigest()
+      if whole is not None and files:
+        if serial <= 2 or size != 395003414:
+          raise ValueError('Wrong r2 part size or release serial')
+        part = hashlib.sha256()
+        while block := f.read(1 << 20):
+          part.update(block)
+          whole.update(block)
+        digest = part.hexdigest()
+      else:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
     files.append(dict(name=name, size=size, sha256=digest))
+  if whole is not None and whole.hexdigest() != '59ff64e15c9d6271268b50298b9a29e82d80146a9282e3153bd5efea2df6aafa':
+    raise ValueError('Unexpected r2 plan')
   # Both transport names require the same suffix, but this release only
   # updates standalone Parallax. Reject a different NOO before signing.
   if version == '421' and files[2]['sha256'] != '76bbe36376fd6ecd370e4f13d885beda7e23e0f8e9abc6d7d27b652eb6d100f1':

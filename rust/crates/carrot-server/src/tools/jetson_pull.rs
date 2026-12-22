@@ -4,7 +4,7 @@ use super::{
     context::Context,
     pull_progress::{observe, scaled, JETSON},
 };
-use openpilot_jetlink::{jetson_pick::LS2_SHA, park};
+use openpilot_jetlink::{jetson_pick, park::r2};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, path::Path, process::Stdio, time::Duration};
@@ -19,9 +19,10 @@ const SPEC: &str = "tools/jetlink/nx4_ccnc/jetson-release.json";
 // The original unsigned set is immutable even when SPEC advances to a signed release.
 const V1: &str =
     include_str!("../../../../../tools/jetlink/nx4_ccnc/pull_update/initial-release.json");
-const PARK: &str = "젯슨 보류 · P단 정차 및 주행 보조 해제를 확인한 뒤 Git Pull을 다시 실행하세요.";
+const PARK: &str =
+    "젯슨 보류 · P단 정차, 주행 보조 해제 및 JetlinkMode 0를 확인한 뒤 Git Pull을 다시 실행하세요.";
 const BASE: &str =
-    "젯슨 보류 · LS2 Nav v2 A0와 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
+    "젯슨 보류 · 검증된 기존 모델과 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
 const FAIL: &str = "젯슨 업데이트 미확인 · 재부팅 전 젯슨 연결과 서비스 상태를 확인하세요.";
 const INVALID: &str = "젯슨 보류 · 배포 목록 또는 서명 형식 오류";
 const PACKAGE: &str = "젯슨 보류 · 설치 파일 다운로드 또는 SHA-256 검증 실패";
@@ -79,6 +80,13 @@ fn parse(raw: &str) -> Check<Release> {
     {
         return Err(INVALID);
     }
+    // 42102 retains the paired v2 receiver's three-slot envelope. The last
+    // two assets are ordered halves of one plan, never standalone archives.
+    if version == "42102"
+        && (r.serial <= 2 || r.files[1..].iter().any(|part| part.size != 395_003_414))
+    {
+        return Err(INVALID);
+    }
     if version == "421" {
         // The deployed receiver requires matching suffixes. Only standalone
         // Parallax changes, even if a different NOO archive was signed.
@@ -116,29 +124,43 @@ fn reason(message: &str) -> &'static str {
         _ => FAIL,
     }
 }
-fn usb(link: &serde_json::Value) -> Check<Ipv4Addr> {
-    let health = &link["telemetry"]["carrot_health"];
-    if link["state"] != "ready"
-        || link["transport"] != "usb"
-        || link["orin_nx4_local"] != true
-        || link["orin_nx4_mode"] != "base"
-        || link["sha256"] != LS2_SHA
-        || link["orin_hello_error"] == true
-        || link["severity"] == "error"
-        || health["severity"] == "error"
-    {
+fn usb(link: &serde_json::Value, signed_r2: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
+    let baseline = r2::verified(link, false).ok_or(BASE)?;
+    // Only 42102 handles a live PX421 baseline (including retired split NOO).
+    // Earlier upgrades still require an active LS2 session.
+    if !signed_r2 && baseline.id != jetson_pick::LS2_ID {
         return Err(BASE);
     }
-    health["addresses"]
+    let ip = link["telemetry"]["carrot_health"]["addresses"]
         .as_array()
         .ok_or(BASE)?
         .iter()
         .filter_map(|e| e["address"].as_str()?.parse::<Ipv4Addr>().ok())
         .find(|ip| matches!(ip.octets(), [192, 168, 60, 2..=254]))
-        .ok_or(BASE)
+        .ok_or(BASE)?;
+    Ok((baseline, ip))
 }
-fn peer() -> Check<Ipv4Addr> {
-    usb(&crate::egpu_library::fresh_jetlink_status())
+
+fn peer(signed_r2: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
+    if !r2::parked() {
+        return Err(PARK);
+    }
+    let session = usb(&crate::egpu_library::fresh_jetlink_status(), signed_r2)?;
+    if r2::live() != Some(session.0) {
+        return Err(BASE);
+    }
+    Ok(session)
+}
+
+fn after_install(original: r2::Baseline, signed_r2: bool) -> r2::Baseline {
+    if signed_r2 && original.id == jetson_pick::NOO_V8_ID {
+        r2::Baseline {
+            id: jetson_pick::LS2_ID,
+            ..original
+        }
+    } else {
+        original
+    }
 }
 
 async fn verified(path: &Path, a: &Asset) -> Check<tokio::fs::File> {
@@ -237,21 +259,43 @@ async fn line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Check<String>
     Err(FAIL)
 }
 
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Pull(&'a Context),
+    Parked(&'a Path, &'a str),
+}
+
 async fn install(
-    ctx: &Context,
+    source: Source<'_>,
     raw: &str,
     sig: &str,
     r: Release,
     updated: &mut bool,
 ) -> Check<Outcome> {
-    let ip = peer()?;
+    let _lock = r2::operation_lock().map_err(|_| FAIL)?;
+    let signed_r2 = r.files[1].name == "nx4-parallax-px42102.tar.gz" && r.serial > 2;
+    let (original, ip) = peer(signed_r2)?;
+    if let Source::Parked(_, expected) = source {
+        if !signed_r2 || original.id != expected {
+            return Err(BASE);
+        }
+    }
+    let progress = |phase: &str, percent| {
+        if let Source::Pull(ctx) = source {
+            ctx.pull_progress(JETSON, phase, percent, None);
+        }
+    };
+    let unchanged = || {
+        if peer(signed_r2)? != (original, ip) {
+            return Err(BASE);
+        }
+        Ok(())
+    };
     let total = r.files.iter().map(|a| a.size).sum::<u64>();
     let mut files = Vec::new();
     // Probe before downloading. A missing local cache on an up-to-date pair is normal.
     for attempt in 0..2 {
-        if peer()? != ip {
-            return Err(BASE);
-        }
+        unchanged()?;
         let mut child = Command::new("/usr/bin/ssh")
             .kill_on_drop(true)
             .args([
@@ -294,6 +338,7 @@ async fn install(
             .await
             .map_err(|_| FAIL)??;
         if first == "ALREADY" && child.wait().await.map_err(|_| FAIL)?.success() {
+            unchanged()?;
             return Ok(CURRENT);
         }
         if first != "READY" {
@@ -307,20 +352,30 @@ async fn install(
                 .map_err(|_| FAIL)?;
             let mut prepared = 0;
             for a in &r.files {
-                ctx.append(&format!("Jetson · {} 검증 중\n", a.name))
-                    .map_err(|_| FAIL)?;
-                files.push(asset(ctx, a, r.serial, prepared, total).await?);
+                files.push(match source {
+                    Source::Pull(ctx) => {
+                        ctx.append(&format!("Jetson · {} 검증 중\n", a.name))
+                            .map_err(|_| FAIL)?;
+                        asset(ctx, a, r.serial, prepared, total).await?
+                    }
+                    Source::Parked(folder, _) => verified(&folder.join(&a.name), a).await?,
+                });
                 prepared += a.size;
             }
             continue;
         }
-        ctx.append("Jetson · USB 전송 및 설치 중, P단과 전원을 유지하세요.\n")
-            .map_err(|_| FAIL)?;
+        if let Source::Pull(ctx) = source {
+            ctx.append("Jetson · USB 전송 및 설치 중, P단과 전원을 유지하세요.\n")
+                .map_err(|_| FAIL)?;
+        }
         let mut sent = 0;
-        ctx.pull_progress(JETSON, "transferring", 55, Some((0, total)));
+        if let Source::Pull(ctx) = source {
+            ctx.pull_progress(JETSON, "transferring", 55, Some((0, total)));
+        }
         for (f, a) in files.iter_mut().zip(&r.files) {
             let mut remaining = a.size;
             while remaining > 0 {
+                unchanged()?;
                 let chunk = remaining.min(2 * 1024 * 1024);
                 if tokio::io::copy(&mut (&mut *f).take(chunk), &mut tx)
                     .await
@@ -331,15 +386,17 @@ async fn install(
                 }
                 remaining -= chunk;
                 sent += chunk;
-                ctx.pull_progress(
-                    JETSON,
-                    "transferring",
-                    55 + scaled(sent, total, 30),
-                    Some((sent, total)),
-                );
+                if let Source::Pull(ctx) = source {
+                    ctx.pull_progress(
+                        JETSON,
+                        "transferring",
+                        55 + scaled(sent, total, 30),
+                        Some((sent, total)),
+                    );
+                }
             }
         }
-        ctx.pull_progress(JETSON, "verifying", 85, None);
+        progress("verifying", 85);
         let mut held: Option<tokio::net::UnixStream> = None;
         loop {
             match timeout(Duration::from_secs(90), line(&mut rx))
@@ -355,14 +412,8 @@ async fn install(
                             return Err(FAIL);
                         }
                     } else {
-                        let link = crate::egpu_library::fresh_jetlink_status();
-                        if usb(&link)? != ip {
-                            return Err(BASE);
-                        }
-                        let generation = openpilot_jetlink::rpc::generation(
-                            link["generation"].as_str().ok_or(BASE)?,
-                        )
-                        .map_err(|_| BASE)?;
+                        unchanged()?;
+                        let generation = original.generation;
                         let mut lease = tokio::net::UnixStream::connect(
                             openpilot_jetlink::owner::maintenance::SOCKET,
                         )
@@ -379,17 +430,18 @@ async fn install(
                         }
                         held = Some(lease);
                     }
-                    if !park::maintenance_parked() {
+                    if !r2::parked() {
                         return Err(PARK);
                     }
                     tx.write_all(b"PARKED\n").await.map_err(|_| FAIL)?;
                     if first_check {
-                        ctx.pull_progress(JETSON, "installing", 88, None);
+                        progress("installing", 88);
                     }
                 }
                 "ALREADY" if held.is_none() => {
                     drop(tx);
                     if child.wait().await.map_err(|_| FAIL)?.success() {
+                        unchanged()?;
                         return Ok(CURRENT);
                     }
                     return Err(FAIL);
@@ -397,19 +449,32 @@ async fn install(
                 "UPDATED" if held.is_some() => {
                     *updated = true;
                     drop(tx);
-                    ctx.pull_progress(JETSON, "reconnecting", 95, None);
+                    progress("reconnecting", 95);
                     if !child.wait().await.map_err(|_| FAIL)?.success() {
                         return Err(FAIL);
                     }
                     drop(held);
                     // The pre-stop snapshot is accepted for three seconds.
                     tokio::time::sleep(Duration::from_secs(3)).await;
-                    for _ in 0..45 {
-                        if peer().is_ok() {
-                            return Ok((
-                                "done",
-                                "젯슨 업데이트 완료 · LS2 및 CCNC 연결을 확인했습니다.",
-                            ));
+                    for _ in 0..90 {
+                        let state = crate::egpu_library::fresh_jetlink_status();
+                        if after_install(original, signed_r2).restored(&state)
+                            && usb(&state, signed_r2).is_ok()
+                            && r2::live() == r2::verified(&state, false)
+                            && (!signed_r2
+                                || jetson_pick::grid8_blocked_reason(
+                                    &state,
+                                    r2::parked(),
+                                    jetson_pick::R2_ID,
+                                )
+                                .is_none())
+                        {
+                            let message = if original.id == jetson_pick::NOO_V8_ID {
+                                "젯슨 업데이트 완료 · LS2와 CCNC 연결을 확인했습니다. r2는 주차 중 모델 선택에서 직접 선택하세요."
+                            } else {
+                                "젯슨 업데이트 완료 · 기존 모델 및 CCNC의 새 USB 연결을 확인했습니다."
+                            };
+                            return Ok(("done", message));
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -429,7 +494,7 @@ pub(super) async fn run(ctx: &Context, target: &str) -> Result<Outcome, Outcome>
 }
 
 async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<Outcome> {
-    if !park::maintenance_parked() {
+    if !r2::parked() {
         return Err(PARK);
     }
     if target.len() != 40
@@ -469,13 +534,24 @@ async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<O
             return Err(INVALID);
         }
     }
+    supervise(Source::Pull(ctx), &raw, &sig, release, updated).await
+}
+
+async fn supervise(
+    source: Source<'_>,
+    raw: &str,
+    sig: &str,
+    release: Release,
+    updated: &mut bool,
+) -> Check<Outcome> {
+    let stopped = || matches!(source, Source::Pull(ctx) if *ctx.runner.stopped.borrow());
     let work = timeout(
         Duration::from_secs(1200),
-        install(ctx, &raw, &sig, release, updated),
+        install(source, raw, sig, release, updated),
     );
     tokio::pin!(work);
     loop {
-        if *ctx.runner.stopped.borrow() || !park::maintenance_parked() {
+        if stopped() || !r2::parked() {
             return Err(PARK);
         }
         tokio::select! {
@@ -483,6 +559,36 @@ async fn run_checked(ctx: &Context, target: &str, updated: &mut bool) -> Check<O
             _=tokio::time::sleep(Duration::from_millis(100))=>{}
         }
     }
+}
+
+// Explicit local example only. No Git target, web endpoint, fallback download
+// or receipt override. The paired receiver verifies the signature before READY.
+pub async fn install_parked_r2(folder: &Path, expected: &str) -> Check<Outcome> {
+    if !paired() || !r2::parked() {
+        return Err(PARK);
+    }
+    let raw = std::fs::read_to_string(folder.join("jetson-release.json")).map_err(|_| INVALID)?;
+    let sig =
+        std::fs::read_to_string(folder.join("jetson-release.json.sig")).map_err(|_| INVALID)?;
+    let sig = sig.trim_end();
+    let release = parse(&raw)?;
+    if sig.len() != 128
+        || !sig
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(INVALID);
+    }
+    let mut updated = false;
+    let result = supervise(
+        Source::Parked(folder, expected),
+        &raw,
+        sig,
+        release,
+        &mut updated,
+    )
+    .await;
+    result.map_err(|e| failure(e, updated).1)
 }
 
 #[cfg(test)]
@@ -544,9 +650,35 @@ mod tests {
         }
     }
     #[test]
+    fn r2_paired_transfer_requires_both_half_slots_and_a_new_serial() {
+        let mut data: serde_json::Value = serde_json::from_str(V1).unwrap();
+        data["serial"] = 3.into();
+        for i in 1..=2 {
+            let part = &mut data["files"][i];
+            part["name"] = part["name"]
+                .as_str()
+                .unwrap()
+                .replace("px420", "px42102")
+                .into();
+            part["size"] = 395_003_414.into();
+        }
+        assert!(parse(&data.to_string()).is_ok());
+        data["serial"] = 2.into();
+        assert!(parse(&data.to_string()).is_err());
+        data["serial"] = 3.into();
+        for size in [395_003_413, 395_003_415, 790_006_828] {
+            data["files"][2]["size"] = size.into();
+            assert!(parse(&data.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn requires_ccnc_ls2_and_usb_endpoint() {
-        let good = json!({"state":"ready","transport":"usb","orin_nx4_local":true,"orin_nx4_mode":"base","sha256":LS2_SHA,"telemetry":{"carrot_health":{"addresses":[{"address":"10.1.2.3"},{"address":"192.168.60.34"}]}}});
-        assert_eq!(usb(&good).unwrap().octets(), [192, 168, 60, 34]);
+        let good = json!({"state":"ready","transport":"usb","peer":{"protocol":2,"carrot_host":"jetson"},
+          "generation":"0123456789abcdef0123456789abcdef","orin_hello_error":false,
+          "orin_nx4_local":true,"orin_nx4_mode":"base","sha256":jetson_pick::LS2_SHA,
+          "telemetry":{"carrot_health":{"severity":"ok","addresses":[{"address":"10.1.2.3"},{"address":"192.168.60.34"}]}}});
+        assert_eq!(usb(&good, false).unwrap().1.octets(), [192, 168, 60, 34]);
         for k in [
             "state",
             "transport",
@@ -557,7 +689,24 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad[k] = serde_json::Value::Null;
-            assert!(usb(&bad).is_err());
+            assert!(usb(&bad, false).is_err());
+        }
+        for id in [jetson_pick::NOO_V8_ID, jetson_pick::PARALLAX421_ID] {
+            let mut grid = good.clone();
+            grid["orin_nx4_mode"] = id.into();
+            grid["grid8_profile"] = id.into();
+            grid["sha256"] = jetson_pick::PARALLAX_SHA.into();
+            assert_eq!(usb(&grid, true).unwrap().0.id, id);
+            assert!(usb(&grid, false).is_err());
+            let original = usb(&grid, true).unwrap().0;
+            let next = after_install(original, true);
+            assert!(!next.restored(&good));
+            let mut fresh = good.clone();
+            fresh["generation"] = "1123456789abcdef0123456789abcdef".into();
+            assert_eq!(next.restored(&fresh), id == jetson_pick::NOO_V8_ID);
+            assert_eq!(after_install(original, false), original);
+            grid["sha256"] = "0".repeat(64).into();
+            assert!(usb(&grid, true).is_err());
         }
         for address in [
             "192.168.60.1",
@@ -567,7 +716,7 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad["telemetry"]["carrot_health"]["addresses"][1]["address"] = json!(address);
-            assert!(usb(&bad).is_err());
+            assert!(usb(&bad, false).is_err());
         }
     }
     #[tokio::test(flavor = "current_thread")]

@@ -3,8 +3,8 @@ use openpilot_cereal::log_capnp::{
     frame_data::ImageSensor, init_data::DeviceType, live_calibration_data::Status,
 };
 use openpilot_msgq::VisionStream;
-use openpilot_ui_framework::geometry::Rect;
 pub use openpilot_ui_core::calibration_math::{multiply, rotation, Matrix};
+use openpilot_ui_framework::geometry::Rect;
 const VIEW: Matrix = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
 #[derive(Clone, Copy)]
 pub struct Intrinsic {

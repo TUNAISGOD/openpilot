@@ -72,7 +72,7 @@ pub fn policy_session(
     selected: Option<Profile>,
     receipt: Option<(Profile, u64)>,
 ) -> Option<Session> {
-    if sha != openpilot_jetlink::jetson_pick::PARALLAX_SHA {
+    if sha != selected?.model() {
         return None;
     }
     match (selected, receipt) {
@@ -81,7 +81,8 @@ pub fn policy_session(
                 // The 4.2.1 retrain keeps the 4.2.0 cereal payload and control gates.
                 // Only the version-pinned Jetlink handshake selects a policy.
                 Profile::Px421 => Grid8Profile::Parallax420,
-                Profile::NooV8 => Grid8Profile::SpringbockNooV8Px420,
+                // r2 has its own engine and HELLO, but uses exactly the PX420 action policy.
+                Profile::NooV8 | Profile::NooV8R2 => Grid8Profile::SpringbockNooV8Px420,
             };
             Some(Session {
                 profile,
@@ -608,6 +609,15 @@ mod tests {
         ] {
             assert_eq!(policy_session(sha, profile, reply), None);
         }
+        let r2 = Profile::NooV8R2;
+        assert!(policy_session(r2.model(), Some(r2), receipt).is_none());
+        assert!(policy_session(PARALLAX_SHA, Some(r2), Some((r2, 8))).is_none());
+        assert_eq!(
+            policy_session(r2.model(), Some(r2), Some((r2, 8)))
+                .unwrap()
+                .profile,
+            Grid8Profile::SpringbockNooV8Px420
+        );
         let session = policy_session(PARALLAX_SHA, Some(Profile::NooV8), receipt).unwrap();
         assert_eq!(session.profile, Grid8Profile::SpringbockNooV8Px420);
         assert_eq!(session.profile as u8, 4);

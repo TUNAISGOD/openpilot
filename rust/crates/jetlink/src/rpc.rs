@@ -164,7 +164,13 @@ impl ProxyClient {
                 || hello.identity.get("artifact_sha256") != Some(&session.spec.sha256)
                 || hello.identity.get("grid8_source").map(String::as_str) != Some(profile.source())
                 || hello.identity.get(profile.capability()).map(String::as_str)
-                    != Some(crate::px420_wire::SPEC_SHA)
+                    != Some(profile.spec_sha())
+                || (profile == crate::px420_wire::Profile::NooV8R2
+                    && hello
+                        .identity
+                        .get(crate::px420_wire::R2_PLAN_KEY)
+                        .map(String::as_str)
+                        != Some(crate::px420_wire::R2_PLAN_SHA))
                 || hello
                     .identity
                     .keys()

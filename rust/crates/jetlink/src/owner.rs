@@ -396,16 +396,29 @@ fn serve(
     let mut diagnostics =
         RuntimeDiagnostics::new("jetlinkd", 1.0).with_peak_metric("usb_exchange_ms");
     let mut aux_logged = None::<Instant>;
+    use crate::{park::r2, px420_wire::Profile};
+    let private = path == Path::new(r2::SOCKET);
+    let mut timing = if private && backend.session_contract().grid8 == Some(Profile::NooV8R2) {
+        Some(fs::File::create_new(Path::new(r2::ROOT).join(format!(
+            "peer-{}.jsonl",
+            rpc::encode_generation(generation)
+        )))?)
+    } else {
+        None
+    };
     let maintenance = if backend.jetson_peer()
-        && backend.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA
-    {
+        && (backend.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA
+            || matches!(
+                backend.session_contract().grid8,
+                Some(Profile::Px421 | Profile::NooV8)
+            )) {
         maintenance::listener(path)
     } else {
         None
     };
     while !stop.load(Ordering::Acquire) {
         if let Some(request) = maintenance::requested(&maintenance, generation) {
-            return maintenance::hold(request, ready, stop, crate::park::maintenance_parked);
+            return maintenance::hold(request, ready, stop, r2::parked);
         }
         scheduling.update(onroad);
         let (mut stream, _) = match listener.accept() {
@@ -446,12 +459,7 @@ fn serve(
                 while !stop.load(Ordering::Acquire) {
                     if let Some(request) = maintenance::requested(&maintenance, generation) {
                         let _ = stream.shutdown(Shutdown::Both);
-                        return maintenance::hold(
-                            request,
-                            ready,
-                            stop,
-                            crate::park::maintenance_parked,
-                        );
+                        return maintenance::hold(request, ready, stop, r2::parked);
                     }
                     scheduling.update(onroad);
                     let loop_started = Instant::now();
@@ -490,6 +498,9 @@ fn serve(
                     };
                     let received = Instant::now();
                     let frame = request_frame(&payload).unwrap_or_default();
+                    if private && (!r2::private_parked() || timing.is_none()) {
+                        return Err(Error::Contract("unleased or non-r2 diagnostic frame"));
+                    }
                     let mut trace = FrameTrace::new(frame);
                     let (reply, deadline, exchange) =
                         match infer_request_traced(backend, generation, &payload, &mut trace) {
@@ -509,6 +520,23 @@ fn serve(
                         break;
                     }
                     let replied = Instant::now();
+                    // Only the private owner sees the wire timing header. Capture
+                    // it after the reply without changing USB or model RPC framing.
+                    if let Some(file) = &mut timing {
+                        use std::io::Write;
+                        let [gpu, before_gpu, host] =
+                            trace.peer_us.ok_or(Error::Contract("missing r2 timings"))?;
+                        let usb_ns = trace
+                            .usb
+                            .and_then(|u| u.read_done_ns?.checked_sub(u.write_first_submit_ns));
+                        writeln!(
+                            file,
+                            "{}",
+                            serde_json::json!({"frame":frame, "gpu_us":gpu,
+                            "pre_gpu_us":before_gpu, "host_us":host, "usb_exchange_ns":exchange.as_nanos(),
+                            "usb_submit_to_read_ns":usb_ns})
+                        )?;
+                    }
                     trace.stage("after_primary_reply");
                     let ready = auxiliary_deadline(&stream, deadline);
                     if let Err(error) = backend.after_primary(ready, &mut trace) {

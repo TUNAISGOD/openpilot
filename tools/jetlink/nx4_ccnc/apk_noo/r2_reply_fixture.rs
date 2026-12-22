@@ -23,10 +23,18 @@ fn main() -> io::Result<()> {
             .is_none());
     }
 
-    // Construct the existing decoder's own test session as in grid8_fixture.rs.
-    let p = Profile::NooV8;
+    let p = Profile::NooV8R2;
     let mut decoder = p
-        .negotiate(2, true, MODEL_SHA, SPEC_SHA, &[(p.capability(), SPEC_SHA)])
+        .negotiate(
+            2,
+            true,
+            model,
+            spec,
+            &[
+                (p.capability(), spec),
+                (wire::R2_PLAN_KEY, wire::R2_PLAN_SHA),
+            ],
+        )
         .unwrap();
     let mut input = io::stdin().lock();
     let mut ticks = 0;
