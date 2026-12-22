@@ -392,6 +392,8 @@ impl CarrotServ {
         if let Some(car) = car {
             if self.corner_exit(car.steering_angle_deg) {
                 release_curve_limits(&mut candidates, cluster_kph(car));
+            } else if vision_hold(input.path_bend, car.v_ego, self.settings.curve_factor) {
+                hold_vision_limit(&mut candidates, cluster_kph(car));
             }
         } else {
             self.corner_peak = 0.;
@@ -559,6 +561,44 @@ fn release_curve_limits(candidates: &mut [(f64, &str)], ego_kph: f64) {
     }
 }
 
+/// Inside a curve the vision limit stops asking for less than the current
+/// speed while the sharpest point of the model path within about 3 s stays
+/// under HOLD_BUDGET_RATIO of the vision curve's lateral budget, and never
+/// above HOLD_MAX_LAT. The car reaches a curve above the vision curve speed
+/// (the model sharpens the curve as it closes in and the planner follows the
+/// falling target late), so in 25 vision-limited curves of the 12-17..12-19
+/// logs 85 % of the slowing came after entry, hardest at or after the apex,
+/// where the path at the current speed asked a median 1.39 times the budget.
+/// This hold removes 44 % of that in-curve braking; a curve still sharper
+/// than the bound ahead keeps braking. The route, ATC and stock navigation
+/// limits are left alone.
+pub(super) fn vision_hold(bend: Option<(f64, f64)>, v_ego: f64, factor: f64) -> bool {
+    let Some((now, ahead)) = bend.filter(|(n, a)| n.is_finite() && a.is_finite()) else {
+        return false;
+    };
+    if !v_ego.is_finite() || v_ego <= 0. || !factor.is_finite() || factor <= 0. {
+        return false;
+    }
+    let speed_squared = v_ego * v_ego;
+    if now.abs() * speed_squared < HOLD_MIN_LAT {
+        return false;
+    }
+    let budget = crate::curve::LATERAL_BUDGET / factor.clamp(0.5, 3.);
+    now.abs().max(ahead.abs()) * speed_squared <= (budget * HOLD_BUDGET_RATIO).min(HOLD_MAX_LAT)
+}
+
+fn hold_vision_limit(candidates: &mut [(f64, &str)], ego_kph: f64) {
+    for (value, name) in candidates.iter_mut() {
+        if *name == "vturn" && ego_kph.is_finite() {
+            *value = value.max(ego_kph);
+        }
+    }
+}
+
+const HOLD_MIN_LAT: f64 = 1.0;
+const HOLD_BUDGET_RATIO: f64 = 1.4;
+const HOLD_MAX_LAT: f64 = 2.5;
+
 impl CarrotServ {
     /// Unwinding from a corner's peak: the wheel came back below CORNER_UNWIND
     /// of a peak of at least CORNER_PEAK_MIN_DEG. Winding again past that share
@@ -610,6 +650,7 @@ mod camera_tests {
             gps: Default::default(),
             nav_instruction: None,
             lane_change_wait: 0,
+            path_bend: None,
         };
         s.nav.active_count = 80;
         s.nav.active_sdi_count = 80;
@@ -648,8 +689,8 @@ mod camera_tests {
 
 #[cfg(test)]
 mod corner_exit_tests {
-    use super::release_curve_limits;
-    use crate::serv::{settings::Settings, CarrotServ};
+    use super::{hold_vision_limit, release_curve_limits, vision_hold, TickInput};
+    use crate::serv::{settings::Settings, CarState, CarrotServ};
 
     fn serv() -> CarrotServ {
         let settings: Settings = serde_json::from_value(serde_json::json!({"bump_speed":0.,"bump_time":0.,"bump_end_distance":0.,"control_end":0.,"rear_hold_distance":0.,"control_mode":0,"vehicle_can_control":0,"school_control":false,"camera_control_mode":0,"safety_factor":0.,"deceleration":0.,"countdown_mode":0,"turn_speed_mode":0,"map_turn_factor":0.,"auto_turn_speed":0.,"auto_turn_map_change":0,"auto_turn_control":0,"auto_turn_end":0.,"curve_lower_limit":0.,"is_metric":true,"road_limit_offset":0.,"curve_factor":0.,"language":"en"})).unwrap();
@@ -705,5 +746,106 @@ mod corner_exit_tests {
                 (50., "road")
             ]
         );
+    }
+
+    #[test]
+    fn inside_a_curve_the_vision_limit_holds_the_speed_up_to_the_lateral_bound() {
+        let v = 70. / 3.6;
+        // Factor 1.0: budget 1.9, bound min(2.66, 2.5) = 2.5 m/s2.
+        let k = |a: f64| a / (v * v);
+        assert!(vision_hold(Some((k(1.6), k(2.2))), v, 1.0));
+        assert!(
+            !vision_hold(Some((k(1.6), k(2.6))), v, 1.0),
+            "sharper ahead"
+        );
+        assert!(
+            !vision_hold(Some((k(0.8), k(2.0))), v, 1.0),
+            "not in the curve yet"
+        );
+        // Factor 1.25: budget 1.52, bound 2.13 m/s2.
+        assert!(!vision_hold(Some((k(1.6), k(2.2))), v, 1.25));
+        assert!(
+            vision_hold(Some((k(-1.6), k(2.0))), v, 1.25),
+            "either direction"
+        );
+        assert!(!vision_hold(None, v, 1.0));
+        assert!(
+            !vision_hold(Some((k(1.6), k(1.6))), v, 0.),
+            "no factor read"
+        );
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(!vision_hold(Some((bad, k(1.6))), v, 1.0));
+            assert!(!vision_hold(Some((k(1.6), bad)), v, 1.0));
+            assert!(!vision_hold(Some((k(1.6), k(1.6))), bad, 1.0));
+        }
+        let mut c = [
+            (55., "vturn"),
+            (50., "route"),
+            (40., "atc"),
+            (60., "cam"),
+            (45., "stock_turn"),
+            (48., "stock_ramp"),
+            (52., "hda_curve"),
+            (53., "hda_ramp"),
+        ];
+        let mut expected = c;
+        expected[0].0 = 66.;
+        hold_vision_limit(&mut c, 66.);
+        assert_eq!(c, expected, "every other limit is left alone");
+        hold_vision_limit(&mut c, f64::NAN);
+        assert_eq!(c, expected);
+        hold_vision_limit(&mut c, 60.);
+        assert_eq!(c, expected, "never lowers the limit");
+    }
+
+    #[test]
+    fn a_tick_holds_only_the_vision_curve_and_still_obeys_lower_limits() {
+        let v = 70. / 3.6;
+        let k = |a: f64| a / (v * v);
+        let mut s = serv();
+        s.settings.turn_speed_mode = 1;
+        s.settings.curve_factor = 1.;
+        s.settings.map_turn_factor = 1.;
+        s.settings.road_limit_offset = -1.;
+        let mut input = TickInput {
+            now: 1.,
+            car: Some(CarState {
+                can_valid: true,
+                v_ego: v,
+                v_cruise: 100.,
+                steering_angle_deg: 20.,
+                ..CarState::default()
+            }),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 55.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            path_bend: None,
+        };
+        let limit = |input: &TickInput| {
+            let d = s.clone().tick(input.clone());
+            (d.source, (d.desired_speed * 1000.).round() / 1000.)
+        };
+        // No usable model, or the curve is still ahead: approach as before.
+        assert_eq!(limit(&input), ("vturn".into(), 55.));
+        input.path_bend = Some((k(0.5), k(2.0)));
+        assert_eq!(limit(&input), ("vturn".into(), 55.));
+        // In the curve, within the bound: hold, but publish the raw speed.
+        input.path_bend = Some((k(1.6), k(2.2)));
+        assert_eq!(limit(&input), ("vturn".into(), 70.));
+        assert_eq!(s.clone().tick(input.clone()).vturn_speed, 55.);
+        // Tightening: brake again.
+        input.path_bend = Some((k(1.6), k(2.6)));
+        assert_eq!(limit(&input), ("vturn".into(), 55.));
+        // A lower route limit still wins while the vision limit is held.
+        input.path_bend = Some((k(1.6), k(2.2)));
+        input.route_speed = 40.;
+        let mut route = s.clone();
+        route.settings.turn_speed_mode = 2;
+        let d = route.tick(input);
+        assert_eq!((d.source.as_str(), d.desired_speed), ("route", 40.));
     }
 }

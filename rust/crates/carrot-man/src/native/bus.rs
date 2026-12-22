@@ -595,6 +595,7 @@ mod stock_tests {
             gps: Default::default(),
             nav_instruction: None,
             lane_change_wait: 0,
+            path_bend: None,
         };
         let mut j = Junction {
             turn: Turn {

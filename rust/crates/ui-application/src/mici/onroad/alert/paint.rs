@@ -8,6 +8,17 @@ use openpilot_ui_framework::{
     widget::{Frame, Widget},
     Error,
 };
+pub(super) fn height(alert: &Alert, full: f64) -> f64 {
+    match alert.alert_type.split('/').next().unwrap_or_default() {
+        "preLaneChangeLeft"
+        | "preLaneChangeRight"
+        | "parallaxBlinkerLeft"
+        | "parallaxBlinkerRight"
+        | "laneChange" => (full * 0.583).round_ties_even(),
+        "laneChangeBlocked" => (full * 0.833).round_ties_even(),
+        _ => full.trunc(),
+    }
+}
 impl Alerts {
     pub(super) fn background(&self, draw: &mut dyn Draw, alert: &Alert) -> Result<(), Error> {
         let (r, g, b) = match alert.status {
@@ -25,13 +36,7 @@ impl Alerts {
         );
         let clear = color(r, g, b, 0);
         let rect = self.state.rect;
-        let height = match alert.alert_type.split('/').next().unwrap_or_default() {
-            "preLaneChangeLeft" | "preLaneChangeRight" | "laneChange" => {
-                (f64::from(rect.height) * 0.583).round_ties_even()
-            }
-            "laneChangeBlocked" => (f64::from(rect.height) * 0.833).round_ties_even(),
-            _ => f64::from(rect.height).trunc(),
-        };
+        let height = height(alert, f64::from(rect.height));
         let fill = (height * 0.2).round_ties_even();
         draw.rounded(
             Rect {

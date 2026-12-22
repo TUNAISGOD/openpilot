@@ -450,6 +450,7 @@ mod tests {
             gps: Default::default(),
             nav_instruction: None,
             lane_change_wait: 0,
+            path_bend: None,
         };
         (CarrotServ::new(settings), input, junction)
     }
@@ -912,6 +913,7 @@ mod tests {
             gps: Default::default(),
             nav_instruction: None,
             lane_change_wait: 0,
+            path_bend: None,
         };
         let baseline = serv.clone().tick(input.clone());
         let with_match = serv.tick_with_stock_junction(input, Some(junction));

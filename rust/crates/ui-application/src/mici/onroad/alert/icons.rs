@@ -19,6 +19,14 @@ pub(super) enum Side {
     Left,
     Right,
 }
+/// The side whose turn-signal icon an event shows.
+pub(super) fn turn_signal(name: &str) -> Option<Side> {
+    match name {
+        "preLaneChangeLeft" | "parallaxBlinkerLeft" => Some(Side::Left),
+        "preLaneChangeRight" | "parallaxBlinkerRight" => Some(Side::Right),
+        _ => None,
+    }
+}
 pub(super) struct Icon {
     texture: Texture,
     side: Side,
@@ -62,15 +70,9 @@ impl Alerts {
         let mut margin = (20.0, 18.0);
         let mut signal = false;
         match alert.alert_type.split('/').next().unwrap_or_default() {
-            "preLaneChangeLeft" => {
-                side = Some(Side::Left);
-                texture = Some(self.icons[0]);
-                margin = (2.0, 5.0);
-                signal = true;
-            }
-            "preLaneChangeRight" => {
-                side = Some(Side::Right);
-                texture = Some(self.icons[1]);
+            name if turn_signal(name).is_some() => {
+                side = turn_signal(name);
+                texture = Some(self.icons[usize::from(side != Some(Side::Left))]);
                 margin = (2.0, 5.0);
                 signal = true;
             }

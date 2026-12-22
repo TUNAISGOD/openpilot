@@ -1,3 +1,4 @@
+mod blinker;
 mod icons;
 mod paint;
 use crate::{
@@ -59,19 +60,33 @@ impl Alerts {
     }
     pub fn current(&mut self) -> Result<Option<Alert>, Error> {
         let input = Input::read(&self.context)?;
-        Ok(match self.policy.select(&input) {
-            Selection::Current(alert) => {
-                self.previous = Some(alert.clone());
-                Some(alert)
-            }
-            Selection::Fallback(alert) => Some(alert),
-            Selection::None => None,
-        })
+        let messages = self.context.messages.borrow();
+        Ok(resolve(
+            self.policy.select(&input),
+            &mut self.previous,
+            || blinker::acknowledgment(&messages.state, input.now),
+        ))
     }
     pub fn will_render(&mut self) -> Result<(Option<Alert>, bool), Error> {
         let current = self.current()?;
         let absent = current.is_none();
         Ok((current.or_else(|| self.previous.clone()), absent))
+    }
+}
+/// The turn-signal acknowledgment fills in only for an empty alert. It never
+/// becomes the previous alert, so it disappears with its conditions.
+fn resolve(
+    selection: Selection,
+    previous: &mut Option<Alert>,
+    signal: impl FnOnce() -> Option<Alert>,
+) -> Option<Alert> {
+    match selection {
+        Selection::Current(alert) => {
+            *previous = Some(alert.clone());
+            Some(alert)
+        }
+        Selection::Fallback(alert) => Some(alert),
+        Selection::None => signal().inspect(|_| *previous = None),
     }
 }
 impl Widget for Alerts {
