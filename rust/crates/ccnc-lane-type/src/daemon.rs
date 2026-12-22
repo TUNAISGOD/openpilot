@@ -34,6 +34,61 @@ pub const COUNTERS: [&str; 10] = [
     "drop_frame_id_after",
 ];
 
+// Keep counters numeric and bounded. Peer-provided text is never a key.
+const ERROR_REASONS: [&str; 7] = [
+    "frame_budget",
+    "aux_busy",
+    "aux_timeout",
+    "aux_unavailable",
+    "invalid_geometry",
+    "camera_model",
+    "other",
+];
+
+fn error_reason(error: &str) -> &'static str {
+    match error.split(':').next().unwrap_or_default() {
+        "StripNet frame budget exhausted" => "frame_budget",
+        "primary_busy" | "slot_busy" | "superseded" => "aux_busy",
+        "timeout" | "expired" | "stale" => "aux_timeout",
+        "jetlinkd socket"
+            if error.contains("timed out") || error.contains("temporarily unavailable") =>
+        {
+            "aux_timeout"
+        }
+        "loading" | "unavailable" | "jetlinkd is not running" | "jetlinkd socket" | "no socket" => {
+            "aux_unavailable"
+        }
+        "laneLineProbs" | "invalid_lane_geometry" => "invalid_geometry",
+        "camera_model" => "camera_model",
+        _ => "other",
+    }
+}
+
+#[derive(Default)]
+struct StepErrors {
+    counts: [u64; ERROR_REASONS.len()],
+    last_log: [Option<i64>; ERROR_REASONS.len()],
+}
+
+impl StepErrors {
+    fn record(&mut self, reason: &str, frame: u32, now: i64) -> Option<Value> {
+        let category = error_reason(reason);
+        let i = ERROR_REASONS
+            .iter()
+            .position(|&r| r == category)
+            .expect("fixed category");
+        self.counts[i] = self.counts[i].saturating_add(1);
+        if self.last_log[i].is_some_and(|last| (0..5_000_000_000).contains(&(now - last))) {
+            return None;
+        }
+        self.last_log[i] = Some(now);
+        Some(
+            json!({"event":"ccncLaneMarkingError","frameId":frame,"at_ns":now,
+            "category":category,"count":self.counts[i],"reason":reason.chars().take(160).collect::<String>()}),
+        )
+    }
+}
+
 /// common.transformations.camera DEVICE_CAMERAS fcam: (width, height, focal length).
 pub fn road_camera(device: &str, sensor: &str) -> Option<(usize, usize, f64)> {
     const AR_OX: (usize, usize, f64) = (1928, 1208, 2648.);
@@ -206,6 +261,9 @@ pub struct Daemon {
     pub recogniser: Recogniser,
     pub policy: DisplayPolicy,
     pub counters: [u64; 10],
+    errors: StepErrors,
+    invalid_geometry_sides: u64,
+    deferred_sides: u64,
     pub odometer: f64,
     pub last_stamp: Option<i64>,
     pub info: ModelInfo,
@@ -231,6 +289,46 @@ fn alc_yellow_heads<T>(yellow: [Option<T>; 2]) -> [Option<T>; 2] {
 #[cfg(test)]
 mod tests {
     use super::alc_yellow_heads;
+
+    #[test]
+    fn step_errors_are_bounded_and_throttled_per_reason_across_successes() {
+        let mut errors = super::StepErrors::default();
+        for (i, message) in [
+            "StripNet frame budget exhausted",
+            "primary_busy: no slot",
+            "expired: input",
+            "loading: session",
+            "laneLineProbs",
+            "camera_model: x/y",
+            "other text",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let entry = errors.record(message, 12, 1).unwrap();
+            assert_eq!(entry["category"], super::ERROR_REASONS[i]);
+            assert_eq!(entry["frameId"], 12);
+            assert_eq!(entry["reason"], *message);
+            assert_eq!(entry["count"], 1);
+        }
+        assert!(errors
+            .record("slot_busy: different detail", 13, 5_000_000_000)
+            .is_none());
+        let entry = errors
+            .record(
+                &format!("primary_busy: {}", "가".repeat(200)),
+                14,
+                5_000_000_001,
+            )
+            .unwrap();
+        assert_eq!(entry["reason"].as_str().unwrap().chars().count(), 160);
+        assert_eq!(entry["count"], 3);
+        assert_eq!(errors.counts.iter().sum::<u64>(), 9);
+        assert_eq!(
+            super::error_reason("jetlinkd socket: Resource temporarily unavailable (os error 11)"),
+            "aux_timeout"
+        );
+    }
 
     #[test]
     fn block_only_publishes_fresh_unknowns_even_with_a_confirmed_yellow_boundary() {
@@ -283,6 +381,14 @@ mod tests {
             ..Default::default()
         };
         let image = Nv12::from_buffer(&[0; 6], 2, 2, 2, 4).unwrap();
+        let bad = ModelV2 {
+            lane_lines: vec![Line::default(); 3],
+            ..Default::default()
+        };
+        assert!(
+            matches!(daemon.step(&bad, camera, Some((7, camera as u64, &image, "exact", camera)),
+            || sent, |_| None, DisplayOptions::default(), true), Step::Error(e) if e == "laneLineProbs")
+        );
         let Step::Published { packet, .. } = daemon.step(
             &inputs,
             camera,
@@ -300,6 +406,13 @@ mod tests {
         ) else {
             panic!("expected a block-only StripNet packet")
         };
+        for key in super::COUNTERS {
+            assert!(packet["counters"][key].is_u64(), "{key}");
+        }
+        assert_eq!(packet["counters"]["processed"], 1);
+        assert_eq!(packet["counters"]["errors"], 1);
+        assert_eq!(packet["counters"]["error_invalid_geometry"], 1);
+        assert_eq!(packet["counters"]["error_other"], 0);
         assert_eq!(packet["alcBlock"]["left"], "yellow");
         for side in ["left", "right"] {
             assert_eq!(packet[side]["type"], "unknown");
@@ -359,6 +472,9 @@ impl Daemon {
             recogniser,
             policy: DisplayPolicy::default(),
             counters: [0; 10],
+            errors: StepErrors::default(),
+            invalid_geometry_sides: 0,
+            deferred_sides: 0,
             odometer: 0.,
             last_stamp: None,
             info,
@@ -506,8 +622,8 @@ impl Daemon {
             calibration.rpy_calib[2] as f64,
         ];
         let result = (|| {
-            let camera =
-                road_camera(device, sensor).ok_or_else(|| format!("('{device}', '{sensor}')"))?;
+            let camera = road_camera(device, sensor)
+                .ok_or_else(|| format!("camera_model: {device}/{sensor}"))?;
             let k = intrinsics(camera, image.width, image.height);
             let shift = 0f64.max(v_ego) * offset_s;
             let frame = Frame {
@@ -546,7 +662,11 @@ impl Daemon {
             Ok(v) => v,
             Err(e) => {
                 count(&mut self.counters, "errors");
-                return Step::Error(e.to_string());
+                let reason = e.to_string();
+                if let Some(event) = self.errors.record(&reason, model.frame_id, clock()) {
+                    eprintln!("{event}");
+                }
+                return Step::Error(reason);
             }
         };
         if let Some(d) = drop_check(clock()) {
@@ -562,6 +682,11 @@ impl Daemon {
             return Step::Dropped(d);
         }
         let now = clock();
+        // Geometry and scheduling skips produce unknown sides, not failed frames.
+        for side in &raw {
+            self.invalid_geometry_sides += u64::from(side.reason == "invalid_lane_geometry");
+            self.deferred_sides += u64::from(side.reason == "aux_deferred");
+        }
         let confirmed = self.policy.confirm(stamp, &raw, now);
         self.recogniser.observe_confirmation(&confirmed, &frame);
         count(&mut self.counters, "processed");
@@ -569,7 +694,7 @@ impl Daemon {
         let timing = json!({
             "processingMs": (now - start) as f64 / 1e6, "cameraToPublishMs": (now - stamp) as f64 / 1e6,
             "frameOffsetMs": offset_s * 1e3, "frameMatch": kind, "extractMs": t.extract_ms, "inferMs": t.infer_ms,
-            "engine": "rust",
+            "engine": "rust", "inferSideMs": t.infer_side_ms,
         });
         let displayed = [0, 1].map(|side| {
             let mark = confirmed[side]
@@ -637,11 +762,19 @@ impl Daemon {
         now: i64,
         timing: Value,
     ) -> Value {
-        let counters: Map<String, Value> = COUNTERS
+        let mut counters: Map<String, Value> = COUNTERS
             .iter()
             .zip(self.counters)
             .map(|(k, v)| (k.to_string(), json!(v)))
             .collect();
+        for (key, value) in ERROR_REASONS.iter().zip(self.errors.counts) {
+            counters.insert(format!("error_{key}"), json!(value));
+        }
+        counters.insert(
+            "invalid_geometry_sides".into(),
+            json!(self.invalid_geometry_sides),
+        );
+        counters.insert("aux_deferred_sides".into(), json!(self.deferred_sides));
         let mut data = json!({
             "type": PACKET_TYPE, "version": PACKET_VERSION, "mode": "stripnet", "frameId": frame_id, "cameraMonoTimeNanos": camera_ns,
             "publishMonoTimeNanos": now, "timing": timing, "counters": counters,
@@ -658,6 +791,8 @@ impl Daemon {
                 m.insert("double".into(), json!(x.double));
                 m.insert("blue".into(), json!(x.blue));
                 m.insert("pUnknown".into(), json!(x.p_unknown));
+                m.insert("modelTypeConfidence".into(), json!(x.model_type_confidence));
+                m.insert("laneChangeInfer".into(), json!(x.lane_change_infer));
             }
             let mut entry = json!({"raw": rawj});
             for (head, h) in [

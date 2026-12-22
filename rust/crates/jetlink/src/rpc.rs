@@ -10,6 +10,7 @@ use std::{
 pub const MAX_PACKET: usize = 1 << 20;
 pub const REQUEST_BYTES: usize = 29;
 pub(crate) const SLOW_FRAME: u8 = b'S';
+pub(crate) const INFER_FAILED: u8 = b'F';
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub ready: bool,
@@ -269,7 +270,7 @@ impl ProxyClient {
         trace: &mut crate::fault::FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         let result = self.infer_inner(frame, warped, packed, deadline, reset, trace);
-        if result.is_err() && !matches!(result, Err(Error::SlowFrame)) {
+        if result.is_err() && !matches!(result, Err(Error::SlowFrame | Error::R2InferFailed)) {
             trace.mark_failed();
             self.close();
         }
@@ -315,11 +316,17 @@ impl ProxyClient {
         trace.stage("ipc_validate");
         if self.session.grid8 == Some(crate::px420_wire::Profile::NooV8R2)
             && reply.len() == 21
-            && reply[0] == SLOW_FRAME
             && reply[1..17] == self.generation
             && reply[17..21] == frame.to_le_bytes()
         {
-            return Err(Error::SlowFrame);
+            match reply[0] {
+                SLOW_FRAME => return Err(Error::SlowFrame),
+                INFER_FAILED => {
+                    trace.peer_reply(frame, 3);
+                    return Err(Error::R2InferFailed);
+                }
+                _ => {}
+            }
         }
         if reply.len() != 21 + self.session.spec.reply_count()? * 4
             || reply[0] != b'R'

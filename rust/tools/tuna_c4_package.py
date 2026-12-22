@@ -16,6 +16,11 @@ import tarfile
 import tempfile
 import time
 
+try:
+    import lzma
+except ImportError:  # The legacy gzip archive can still be installed.
+    lzma = None
+
 
 MANIFEST = "rust/tuna-c4-manifest.json"
 ARCHIVE = "tuna-c4.tar.gz"
@@ -29,6 +34,8 @@ HELPER = "rust/tools/device_stage_update.sh"
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 BUFFER = 1024 * 1024
+PART_FORMAT = "xz"
+CHECKSUMS = "SHA256SUMS"
 
 
 class PackageError(ValueError):
@@ -181,6 +188,83 @@ def release_url(commit):
     return f"https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-{commit}/{ARCHIVE}"
 
 
+def part_name(name):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
+        raise PackageError("invalid incremental binary name")
+    return f"tuna-c4-{name}.xz"
+
+
+def incremental_parts(manifest):
+    # The optional index is never a source of paths, URLs or raw digests.
+    # Keep the schema-1 binaries and archive entries byte-for-byte compatible.
+    if lzma is None:
+        raise PackageError("XZ decoder unavailable")
+    index = manifest["incremental"]
+    parts = index["parts"]
+    if index["format"] != PART_FORMAT or not isinstance(parts, dict) or parts.keys() != manifest["binaries"].keys():
+        raise PackageError("unsupported or incomplete incremental package")
+    for name, raw in manifest["binaries"].items():
+        part = parts[name]
+        if (
+            part["asset"] != part_name(name)
+            or type(part["size"]) is not int or part["size"] <= 0
+            or not SHA256.fullmatch(part["sha256"])
+            or type(part["raw_size"]) is not int or part["raw_size"] != raw["size"]
+            or part["raw_sha256"] != raw["sha256"]
+        ):
+            raise PackageError(f"{name}: invalid incremental descriptor")
+    return parts
+
+
+def unpack_part(path, part, expected, destination):
+    if lzma is None:
+        raise PackageError("XZ decoder unavailable")
+    if describe(path) != {"size": part["size"], "sha256": part["sha256"]}:
+        raise PackageError(f"{path.name}: compressed size or SHA-256 mismatch")
+    # Preset 6 uses an 8 MiB dictionary. Bound both the decoder and output,
+    # and require a single complete stream with no trailing data.
+    try:
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=32 * BUFFER)
+        with path.open("rb") as src, destination.open("xb") as dst:
+            hasher = hashlib.sha256()
+            remaining = expected["size"]
+            while not decoder.eof:
+                chunk = src.read(BUFFER) if decoder.needs_input else b""
+                if decoder.needs_input and not chunk:
+                    raise PackageError(f"{path.name}: truncated XZ stream")
+                data = decoder.decompress(chunk, max_length=min(BUFFER, remaining + 1))
+                remaining -= len(data)
+                if remaining < 0:
+                    raise PackageError(f"{path.name}: oversized executable")
+                hasher.update(data)
+                dst.write(data)
+            if decoder.unused_data or src.read(1) or remaining or hasher.hexdigest() != expected["sha256"]:
+                raise PackageError(f"{path.name}: invalid XZ stream, raw size or SHA-256 mismatch")
+            dst.flush()
+            os.fsync(dst.fileno())
+    except lzma.LZMAError as error:
+        raise PackageError(f"{path.name}: invalid XZ stream") from error
+    check_elf(destination)
+    destination.chmod(0o755)
+
+
+def verify_parts(directory, manifest):
+    if "incremental" not in manifest:
+        return
+    with tempfile.TemporaryDirectory() as work:
+        for name, part in incremental_parts(manifest).items():
+            binary = Path(work) / name
+            unpack_part(directory / part["asset"], part, manifest["binaries"][name], binary)
+            binary.unlink()
+
+
+def checksums(data, manifest):
+    # Preserve the legacy two-file check even when the client has no parts.
+    # The checked manifest covers every compressed and decompressed digest.
+    entries = [(Path(MANIFEST).name, digest(data)), (ARCHIVE, manifest["archive"]["sha256"])]
+    return "".join(f"{sha256}  {name}\n" for name, sha256 in entries).encode()
+
+
 def unpack_package(archive, manifest, destination):
     if describe(archive) != manifest["archive"]:
         raise PackageError("release archive size or SHA-256 mismatch")
@@ -206,6 +290,8 @@ def pack(root, source, bin_dir, output):
     if not SHA.fullmatch(source) or git(root, "rev-parse", f"{source}^{{commit}}").stdout.strip() != source.encode():
         raise PackageError("use the full SHA of the committed build source")
     inputs, names = metadata(root, source)
+    if lzma is None or len(names) + 3 > 1000:
+        raise PackageError("packing needs Python lzma and at most 1,000 release assets")
     binaries = {}
     for name in names:
         path = bin_dir / name
@@ -228,13 +314,31 @@ def pack(root, source, bin_dir, output):
             "url": release_url(source), **inputs,
             "archive": describe(archive), "binaries": binaries,
         }
-        # Re-read the archive so a changed build output cannot produce a bad manifest.
+        # Build every part from the verified archive, including binaries that
+        # did not change in this release. No earlier release is needed on pull.
+        parts = {}
         with tempfile.TemporaryDirectory(dir=work) as verified:
             unpack_package(archive, data, Path(verified))
+            for name, raw in binaries.items():
+                path = Path(work) / part_name(name)
+                with (Path(verified) / name).open("rb") as src, lzma.open(path, "xb", preset=6) as dst:
+                    shutil.copyfileobj(src, dst, BUFFER)
+                parts[name] = {
+                    "asset": path.name, **describe(path),
+                    "raw_size": raw["size"], "raw_sha256": raw["sha256"],
+                }
+        data["incremental"] = {"format": PART_FORMAT, "parts": parts}
+        verify_parts(Path(work), data)
         manifest = Path(work) / Path(MANIFEST).name
         manifest.write_bytes((json.dumps(data, indent=2, sort_keys=True) + "\n").encode())
+        sums = Path(work) / CHECKSUMS
+        sums.write_bytes(checksums(manifest.read_bytes(), data))
+        for part in parts.values():
+            path = Path(work) / part["asset"]
+            path.replace(output / path.name)
         archive.replace(output / ARCHIVE)
         manifest.replace(output / manifest.name)
+        sums.replace(output / CHECKSUMS)
 
 
 def main():
@@ -254,11 +358,18 @@ def main():
         pack(args.root, args.source_commit, args.bin_dir, args.output_dir)
     else:
         commit = git(args.root, "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}").stdout.decode().strip()
-        manifest = check_manifest(args.root, commit, blob(args.root, commit, MANIFEST))
+        data = blob(args.root, commit, MANIFEST)
+        manifest = check_manifest(args.root, commit, data)
         with tempfile.TemporaryDirectory() as directory:
             if shutil.disk_usage(directory).free < sum(entry["size"] for entry in manifest["binaries"].values()):
                 raise PackageError("insufficient space to verify the executable files")
             unpack_package(args.archive, manifest, Path(directory))
+        verify_parts(args.archive.parent, manifest)
+        if "incremental" in manifest:
+            if (args.archive.parent / Path(MANIFEST).name).read_bytes() != data:
+                raise PackageError("release manifest differs from the Git commit")
+            if (args.archive.parent / CHECKSUMS).read_bytes() != checksums(data, manifest):
+                raise PackageError("invalid release checksums")
 
 
 if __name__ == "__main__":

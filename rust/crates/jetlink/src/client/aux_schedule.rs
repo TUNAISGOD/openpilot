@@ -100,6 +100,30 @@ impl Schedule {
             .is_ok_and(|slack| slack >= needed.max(floor))
     }
 
+    // A healthy r2 round trip often leaves 10-12 ms after modeld's warp.
+    // Only the pinned StripNet request can use every other such slot. Require
+    // room for *two* full primary writes and the usual 5 ms peer reserve.
+    // A slow bulk sample must still veto the write, including after framing.
+    pub(super) fn strip_fits(&self, deadline: Deadline, bytes: usize) -> bool {
+        self.strip_reserve(crate::now_ns(), bytes)
+            .is_some_and(|needed| deadline.remaining().is_ok_and(|slack| slack >= needed))
+    }
+
+    fn strip_reserve(&self, now: u64, bytes: usize) -> Option<Duration> {
+        let (size, cost) = self.primary_send?;
+        if size < bytes || cost.is_zero() {
+            return None;
+        }
+        let mut needed = Duration::from_millis(10).max(cost * 2 + MIN_SLACK);
+        if let Some((at, size, cost)) = self.last_bulk {
+            if now.saturating_sub(at) < BULK_HISTORY_NS {
+                let estimate = cost.mul_f64(bytes as f64 / size as f64);
+                needed = needed.max(estimate.max(cost) * 2 + MIN_SLACK);
+            }
+        }
+        Some(needed)
+    }
+
     pub(super) fn in_flight(&self) -> Option<u64> {
         self.in_flight.map(|(id, _)| id)
     }
@@ -139,6 +163,19 @@ impl Schedule {
         id(message.header.kind, aux::MSG_RESP, &message.payload)
             .is_some_and(|reply| Some(reply) == self.in_flight())
     }
+}
+
+/// The local hub assigns this digest after checking the model file. A
+/// similarly sized upload or another model must never get the short slot.
+pub(super) fn strip_request(kind: u16, payload: &[u8]) -> bool {
+    kind == aux::MSG_REQ
+        && aux::decode(payload).is_ok_and(|(head, data)| {
+            head["sha256"] == super::front::STRIP_SHA
+                && head["outputs"] == serde_json::json!(["type", "color"])
+                && head["outputs_dtype"] == "f16"
+                && ((head["input"] == "u8" && data.len() == 49_152)
+                    || (head.get("input").is_none() && data.len() == 196_608))
+        })
 }
 
 pub(super) fn id(kind: u16, expected: u16, payload: &[u8]) -> Option<u64> {
@@ -185,6 +222,25 @@ mod tests {
     }
 
     #[test]
+    fn strip_budget_requires_a_measured_primary_and_respects_backpressure() {
+        let mut s = Schedule::default();
+        let now = crate::now_ns();
+        let size = 196_748;
+        let slot = Deadline(now + 11_500_000);
+        assert_eq!(s.strip_reserve(now, size), None);
+        s.primary_send = Some((426_000, Duration::from_micros(1568)));
+        let floor = Some(Duration::from_millis(10));
+        assert_eq!(s.strip_reserve(now, size), floor);
+        assert!(!s.strip_fits(Deadline(now + 9_999_999), size));
+        assert_eq!(s.strip_reserve(now, 426_001), None);
+        s.sent(now, slot, size, Duration::from_millis(4));
+        assert_eq!(s.strip_reserve(now, size), Some(Duration::from_millis(13)));
+        assert_eq!(s.strip_reserve(now + BULK_HISTORY_NS, size), floor);
+        assert!(!s.strip_fits(slot, size));
+        assert!(!s.write_fits(slot, size, true));
+    }
+
+    #[test]
     fn short_slot_retry_still_protects_the_bulk_margin() {
         let mut schedule = Schedule::default();
         let now = crate::now_ns();
@@ -228,6 +284,11 @@ mod tests {
         assert!(!plan.admit(Some(Deadline(now)), now));
         assert!(!plan.admit(Some(Deadline(now + 110_000_000)), now + 99_999_999));
         assert!(plan.admit(Some(Deadline(now + 120_000_000)), now + 100_000_000));
+        // An expired Deadline(0) from a late ('S') or failed ('F') reply must also
+        // suppress auxiliary sends (including narrow 11.5 ms slots) for 100 ms.
+        assert!(!plan.admit(Some(Deadline(0)), now + 200_000_000));
+        assert!(!plan.admit(Some(Deadline(now + 281_500_000)), now + 270_000_000));
+        assert!(plan.admit(Some(Deadline(now + 311_500_000)), now + 300_000_000));
         plan.sent(now, Deadline(now - 1), 196_746, Duration::from_millis(9));
         assert!(!plan.admit(Some(Deadline(now + 520_000_000)), now + 499_999_999));
         assert!(plan.admit(Some(Deadline(now + 520_000_000)), now + 500_000_000));

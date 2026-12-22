@@ -72,7 +72,7 @@ enum Complete {
     Connected(Box<Model>),
     Inferred {
         model: Box<Model>,
-        output: Option<Box<DrivingPrediction>>,
+        output: Result<Box<DrivingPrediction>, Error>,
         frame: u32,
         completed_ns: u64,
         stages: Stages,
@@ -383,13 +383,16 @@ impl Runtime {
         // A cancelled worker is drained before any new work is submitted.
     }
     fn retire_r2_frame(&mut self) {
+        self.reject_r2_frame(Error::SlowFrame);
+    }
+    fn reject_r2_frame(&mut self, error: Error) {
         // Keep active-loss notification and the supervisor's disengagement
         // fault. Only the local RPC and the USB owner survive this handoff.
-        if self.status.decision.source == Source::Jetlink {
+        if self.status.decision.source == Source::Jetlink && matches!(error, Error::SlowFrame) {
             self.status.delay_mono_time = crate::now_ns();
             self.diagnostics.record(self.trace, "primary_slow", None);
         }
-        self.retire(Error::SlowFrame);
+        self.retire(error);
         if let Some(pending) = self.pending.as_mut() {
             pending.handed_off = true;
         }
@@ -486,14 +489,18 @@ impl Runtime {
                 let on_time = self.started.elapsed() < WARM_FRAME;
                 if self.grid8_profile() == Some(Grid8::NooV8R2)
                     && (discard
-                        || output.is_none()
+                        || output.is_err()
                         || elapsed >= WARM_FRAME
                         || (sent_by == Source::Jetlink && !on_time))
                 {
                     model.adapter.reset();
                     self.model = Some(model);
                     if !pending.handed_off {
-                        self.retire_r2_frame();
+                        self.reject_r2_frame(output.err().unwrap_or(Error::SlowFrame));
+                    } else if let Err(Error::R2InferFailed) = output {
+                        // The 50 ms handoff predated this more specific reply.
+                        // Preserve the original handoff time and fault latch.
+                        self.detail = Error::R2InferFailed.to_string();
                     }
                     return None;
                 }
@@ -590,7 +597,7 @@ impl Runtime {
                 if discard {
                     None
                 } else {
-                    output.map(|prediction| *prediction)
+                    output.ok().map(|prediction| *prediction)
                 }
             }
             Err(error) => {
@@ -1138,11 +1145,16 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Option<Complete>, Er
                 let replied = Instant::now();
                 trace.stage("parse");
                 let output = Box::new(model.adapter.parse(&values, deadline)?);
-                Ok::<_, Error>((Some(output), replied))
+                Ok::<_, Error>((Ok(output), replied))
             })();
             let (output, replied) = match parsed {
                 Ok(output) => output,
-                Err(Error::SlowFrame) => (None, Instant::now()),
+                Err(error @ (Error::SlowFrame | Error::R2InferFailed)) => {
+                    if matches!(error, Error::R2InferFailed) {
+                        diagnostics.record(trace, "infer_failed", Some(&error));
+                    }
+                    (Err(error), Instant::now())
+                }
                 Err(error) => {
                     diagnostics.record(trace, "primary_failed", Some(&error));
                     return Err(error);
@@ -1338,7 +1350,7 @@ mod tests {
     fn complete(model: Box<Model>, frame: u32, completed_ns: u64, elapsed_ms: u64) -> Complete {
         Complete::Inferred {
             model,
-            output: Some(Box::new(prediction(PEER))),
+            output: Ok(Box::new(prediction(PEER))),
             frame,
             completed_ns,
             stages: Stages {
@@ -1527,6 +1539,47 @@ mod tests {
             assert!(test.runtime.detail.is_empty());
             assert_eq!(test.runtime.status.handoff_mono_time, handoff);
             assert_eq!(test.runtime.status.decision.source, Source::Native);
+            assert!(test.fault_exists());
+        }
+    }
+
+    #[test]
+    fn r2_infer_failed_before_or_after_cutoff_keeps_native_and_requires_reset() {
+        for late in [false, true] {
+            let mut test = TestRuntime::new();
+            test.activate();
+            test.submit(FRAME, FRAME_BUDGET_NS);
+            let (mut model, _peer) = model();
+            model.client.session.grid8 = Some(Grid8::NooV8R2);
+            let runtime = &mut test.runtime;
+            runtime.cancel = Some(model.client.cancel_handle().unwrap());
+            runtime.jetson_peer = true;
+            runtime.grid8 = Some((Grid8::NooV8R2, 123));
+            runtime.status.validated = true;
+            runtime.started = Instant::now();
+            let mut result = complete(model, FRAME, crate::now_ns(), if late { 67 } else { 25 });
+            if let Complete::Inferred { output, .. } = &mut result {
+                *output = Err(Error::R2InferFailed);
+            }
+            if late {
+                runtime.started -= WARM_FRAME;
+                assert!(runtime.finish(None).is_none());
+                let handoff = runtime.status.handoff_mono_time;
+                assert!(runtime.collect(Ok(result), false).is_none());
+                assert_eq!(runtime.status.handoff_mono_time, handoff);
+            } else {
+                test.results.send(Ok(result)).unwrap();
+                assert_eq!(
+                    runtime.finish(Some(prediction(STANDBY))).unwrap().plan[0][0],
+                    STANDBY
+                );
+            }
+            assert!(runtime.detail.contains("INFER_FAILED"));
+            assert!(runtime.grid8_receipt().is_none() && runtime.grid8_noo().is_none());
+            assert!(runtime.status.parallax.is_none() && !runtime.status.validated);
+            assert_eq!(runtime.status.decision.source, Source::Native);
+            assert!(runtime.model.as_ref().unwrap().adapter.reset_next());
+            assert!(runtime.cancel.is_some() && !runtime.abandoned);
             assert!(test.fault_exists());
         }
     }

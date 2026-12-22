@@ -164,7 +164,10 @@ impl Link {
         self.cancel = None;
         Ok(())
     }
-    fn teardown(&mut self) -> Result<(), Error> {
+    fn teardown(&mut self, detached: bool) -> Result<(), Error> {
+        if let Some(server) = &self.server {
+            server.note_teardown(detached);
+        }
         if let Some(cancel) = &self.cancel {
             cancel.cancel()?;
         }
@@ -436,7 +439,11 @@ fn run() -> Result<(), EntryError> {
             // Stop and join the old RPC worker before changing either socket
             // or cache. A teardown error exits to manager's normal restart.
             if let Some(current) = &mut link {
-                owner.disable(|| current.teardown())?;
+                owner.disable(|| {
+                    current.teardown(!openpilot_jetlink::physical::device_attached(
+                        transport_mode,
+                    ))
+                })?;
             }
             link = None;
             ls2_wait = None;
@@ -511,7 +518,7 @@ fn run() -> Result<(), EntryError> {
                 // physical detach; reconnect over the retained cable owner.
                 current.stop_inference()?;
             } else {
-                owner.disable(|| current.teardown())?;
+                owner.disable(|| current.teardown(!attached))?;
                 link = None;
                 if !attached {
                     protocol = openpilot_jetlink::protocol_choice::ProtocolChoice::parse(
@@ -620,7 +627,7 @@ fn run() -> Result<(), EntryError> {
                         )
                     })();
                     if let Err(error) = prepared {
-                        if let Err(cleanup) = candidate.teardown() {
+                        if let Err(cleanup) = candidate.teardown(false) {
                             return Err(Error::Native(format!(
                                 "{error}; unsafe Jetlink cleanup: {cleanup}"
                             )));
@@ -739,7 +746,7 @@ fn run() -> Result<(), EntryError> {
         thread::sleep(Duration::from_millis(if isolated { 50 } else { 500 }));
     }
     if let Some(link) = &mut link {
-        link.teardown()?;
+        link.teardown(false)?;
     }
     Ok(())
 }

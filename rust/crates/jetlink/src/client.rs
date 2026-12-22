@@ -180,6 +180,7 @@ fn jetson_sensors(telemetry: &Value) -> Value {
 pub const NAV_MAP_FLAG: u32 = 1 << 3;
 const WANT_HIDDEN_FLAG: u32 = 1 << 2;
 const MAX_RETAINED_INFER_TX: usize = 1 << 20;
+const MAX_R2_INFER_FAILURES: u8 = 3;
 
 enum OrinEngine {
     Ready(Value),
@@ -191,6 +192,8 @@ pub struct Client<T: Transport> {
     infer_tx: Vec<u8>,
     sequence: u32,
     last_frame: Option<u32>,
+    r2_infer_failures: u8,
+    usb_error: Option<&'static str>,
     ready: bool,
     dead: bool,
     session: Option<crate::session_contract::SessionContract>,
@@ -365,6 +368,8 @@ impl<T: Transport> Client<T> {
             infer_tx: Vec::new(),
             sequence: 0,
             last_frame: None,
+            r2_infer_failures: 0,
+            usb_error: None,
             ready: false,
             dead: false,
             session: None,
@@ -664,10 +669,22 @@ impl<T: Transport> Client<T> {
         // Preprocessing may have used the slot. Preserve upload ordering,
         // but fail a stale camera job locally instead of clogging the wire.
         trace.aux_tx = Some((kind, payload.len()));
-        let frame = if self
-            .aux_schedule
-            .write_fits(until, payload.len(), jetson_usb)
-        {
+        trace.aux_slack_us = Some(until.0.saturating_sub(crate::now_ns()) / 1_000);
+        let strip = aux_schedule::strip_request(kind, &payload);
+        trace.aux_strip = Some(strip);
+        let measured_strip = strip
+            && jetson_usb
+            && trace.peer_status == Some(0)
+            && trace.usb.is_some_and(|u| {
+                u.write_attempts == 1 && u.write_retries == 0 && u.write_short == 0
+            })
+            && (self.session_contract().grid8 == Some(Grid8::NooV8R2)
+                || self.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA);
+        let fits = |size| {
+            self.aux_schedule.write_fits(until, size, jetson_usb)
+                || (measured_strip && self.aux_schedule.strip_fits(until, size))
+        };
+        let frame = if fits(payload.len()) {
             let sequence = self
                 .sequence
                 .checked_add(1)
@@ -681,9 +698,7 @@ impl<T: Transport> Client<T> {
             )?;
             // A context switch or allocating the USB frame can exhaust either
             // time budget. Do not consume a sequence number while deferring.
-            (hub.may_transmit(kind, &payload)
-                && self.aux_schedule.write_fits(until, bytes.len(), jetson_usb))
-            .then_some((sequence, bytes))
+            (hub.may_transmit(kind, &payload) && fits(bytes.len())).then_some((sequence, bytes))
         } else {
             None
         };
@@ -713,7 +728,7 @@ impl<T: Transport> Client<T> {
         let elapsed = started.elapsed();
         trace.aux_last_tx_us = Some(elapsed.as_micros() as u64);
         trace.stage("aux_usb_send_end");
-        result?;
+        result.inspect_err(|_| self.usb_error = Some("usb_write_err"))?;
         self.aux_schedule
             .sent(crate::now_ns(), until, payload.len(), elapsed);
         self.aux_schedule.issued(kind, &payload, crate::now_ns());
@@ -992,7 +1007,9 @@ impl<T: Transport> Client<T> {
             self.transport.gadget(),
             self.transport.version(),
         )?;
-        self.transport.send(&bytes, deadline)?;
+        self.transport
+            .send(&bytes, deadline)
+            .inspect_err(|_| self.usb_error = Some("usb_write_err"))?;
         Ok(sequence)
     }
     fn next_sequence(&mut self) -> Result<u32, Error> {
@@ -1050,7 +1067,7 @@ impl<T: Transport> Client<T> {
         if self.infer_tx.capacity() > MAX_RETAINED_INFER_TX {
             self.infer_tx = Vec::new();
         }
-        sent?;
+        sent.inspect_err(|_| self.usb_error = Some("usb_write_err"))?;
         Ok(sequence)
     }
     fn expect(&mut self, kind: u16, sequence: u32, deadline: Deadline) -> Result<Message, Error> {
@@ -1071,6 +1088,7 @@ impl<T: Transport> Client<T> {
             {
                 Ok(message) => message,
                 Err(error) => {
+                    self.usb_error = Some("usb_read_err");
                     if let Some(trace) = trace.as_deref_mut() {
                         trace.partial_receive = self.transport.partial_receive();
                     }
@@ -1941,14 +1959,28 @@ impl<T: Transport> Client<T> {
             } else if parallax {
                 packed.fill(0.);
             }
-            let answer = self.infer(
+            let mut trace = FrameTrace::new(frame);
+            let answer = self.infer_traced(
                 frame,
                 &warped,
                 &packed,
                 Deadline::after(Duration::from_secs(3))?,
                 !synthetic || frame == 0,
+                &mut trace,
             );
-            if matches!(answer, Err(Error::SlowFrame)) && !retried {
+            if trace.peer_status.is_some_and(|code| code != 0) {
+                eprintln!(
+                    "{}",
+                    json!({"event":"jetlinkWarmupRejected","frame_id":frame,
+                    "wire_seq":trace.wire_seq,"peer_status":trace.peer_status,"elapsed_ms":trace.elapsed_ms})
+                );
+            }
+            // Only an actual cold overrun gets the existing qualification retry.
+            let late_failure = matches!(answer, Err(Error::R2InferFailed))
+                && trace
+                    .elapsed_ms
+                    .is_some_and(|ms| ms >= crate::runtime::WARM_FRAME.as_secs_f64() * 1000.);
+            if !retried && (matches!(answer, Err(Error::SlowFrame)) || late_failure) {
                 // Retry one cold start, never use a late synthetic forecast
                 // or splice the old history into the qualification run.
                 retried = true;
@@ -2270,18 +2302,28 @@ impl<T: Transport> Client<T> {
             wire::word(&response.payload, 0),
             wire::word(&response.payload, 4),
         );
-        // The signed r2 host resets its policy and returns a header-only
-        // INFER_FAILED on its own 50 ms timeout. Earlier failures, mismatched
-        // replies and partial reads are still fatal.
+        trace.peer_reply(answered, status);
+        // The signed host collapses all policy exceptions (including its
+        // deadline) to the same reset, zero timings and header-only failure.
+        // Only this exact matched reply leaves a synchronized, reusable r2 link.
         if r2
             && answered == frame
             && status == 3
             && response.payload.len() == 20
             && trace.peer_us == Some([0; 3])
-            && send_started.elapsed() >= crate::runtime::WARM_FRAME
         {
             deadline.remaining()?;
-            return Err(Error::SlowFrame);
+            self.r2_infer_failures = self.r2_infer_failures.saturating_add(1);
+            trace.infer_failures = Some(self.r2_infer_failures);
+            if let Ok(mut status) = self.status.try_lock() {
+                status["timings"] = Value::Null;
+                status["noo_sample_ns"] = Value::Null;
+                status["noo_delivery"] = Value::Null;
+            }
+            if self.r2_infer_failures < MAX_R2_INFER_FAILURES {
+                return Err(Error::R2InferFailed);
+            }
+            // Repeated errors require a new HELLO.
         }
         if status != 0 {
             let name = match status {
@@ -2528,16 +2570,24 @@ impl<T: Transport> Backend for Client<T> {
         trace: &mut FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         let result = self.infer_inner(frame, warped, packed, deadline, reset, trace);
-        if matches!(result, Err(Error::SlowFrame)) {
+        if result.is_ok() {
+            self.r2_infer_failures = 0;
+        } else if matches!(result, Err(Error::SlowFrame | Error::R2InferFailed)) {
             if let Some(session) = &mut self.grid8 {
                 session.reset();
             }
             self.last_frame = Some(frame);
-        } else if result.is_err() {
+        } else {
             trace.mark_failed();
             self.close();
         }
         result
+    }
+    fn wire_diagnostic(&self) -> (Option<u32>, Option<&'static str>) {
+        (
+            (self.sequence != 0).then_some(self.sequence),
+            self.usb_error.filter(|_| self.transport.gadget()),
+        )
     }
     fn dead(&self) -> bool {
         self.dead
@@ -3173,6 +3223,71 @@ mod tests {
         client.pump_aux(Some(Deadline::after(Duration::from_secs(1))?), &mut trace)?;
         assert_eq!(client.aux_schedule.in_flight(), Some(17));
         assert_eq!(&client.transport.sent[0][32..32 + payload.len()], &payload);
+        Ok(())
+    }
+
+    #[test]
+    fn r2_short_slots_admit_only_measured_strip_requests_between_primaries() -> Result<(), Error> {
+        use crate::aux::{self, MSG_REQ};
+        let strip = |id, compact| {
+            let mut head = json!({"id":id,"sha256":front::STRIP_SHA,"outputs":["type","color"],"outputs_dtype":"f16"});
+            if compact {
+                head["input"] = json!("u8");
+            }
+            let input = if compact {
+                vec![0; 49_152]
+            } else {
+                128f32.to_le_bytes().repeat(49_152)
+            };
+            aux::encode(&head, &[&input]).unwrap()
+        };
+        let warmup = strip(1, true);
+        assert_eq!((MSG_REQ, warmup.len()), (16403, 49302));
+        assert!(aux_schedule::strip_request(MSG_REQ, &warmup));
+        assert!(!aux_schedule::strip_request(aux::MSG_CHUNK, &warmup));
+        assert!(!aux_schedule::strip_request(
+            MSG_REQ,
+            &ccnc_message(MSG_REQ, 0, 1, &vec![0; 49_152]).payload
+        ));
+
+        let (mut client, _, _) = t6w5_ccnc_client();
+        client.jetson_peer = true;
+        let profile = Grid8::NooV8R2;
+        client.transport.version = wire::Version::V2;
+        client.session = Some(crate::session_contract::SessionContract::negotiated(
+            serde_json::to_value(profile.spec()?)?,
+            wire::Version::V2,
+            Some(profile),
+        )?);
+        let mut trace = FrameTrace::new(516);
+        trace.peer_reply(516, 0);
+        trace.usb = Some(crate::fault::UsbTrace {
+            write_attempts: 1,
+            ..Default::default()
+        });
+        client.aux_schedule.primary_send = Some((426_000, Duration::from_micros(1568)));
+        let lane = strip(2, false);
+        assert_eq!(lane.len(), 196_745);
+        let hub = client.aux.clone().unwrap();
+        hub.queue_test_job(2, lane.clone());
+        let slot = || Deadline::after(Duration::from_micros(11_800)).map(Some);
+        client.pump_aux(None, &mut trace)?; // Next primary already queued.
+        client.pump_aux(slot()?, &mut trace)?; // Reserve alternate short slots.
+        assert!(client.transport.sent.is_empty());
+        client.pump_aux(slot()?, &mut trace)?;
+        assert_eq!(client.aux_schedule.in_flight(), Some(2));
+        assert_eq!(trace.aux_strip, Some(true));
+        assert_eq!(&client.transport.sent[0][32..32 + lane.len()], &lane);
+        hub.queue_test_job(3, strip(3, false));
+        client.pump_aux(slot()?, &mut trace)?;
+        assert_eq!(client.transport.sent.len(), 1);
+        client.deliver_aux(&ccnc_message(aux::MSG_RESP, 1, 2, &[]));
+        client.aux_schedule.primary_send = Some((426_000, Duration::from_millis(4)));
+        client.pump_aux(slot()?, &mut trace)?;
+        client.pump_aux(slot()?, &mut trace)?;
+        assert!(trace.aux_deferred);
+        assert_eq!(client.transport.sent.len(), 1);
+        assert_eq!(client.sequence, 1);
         Ok(())
     }
 

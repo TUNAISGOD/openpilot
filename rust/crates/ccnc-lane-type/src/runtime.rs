@@ -504,7 +504,6 @@ pub fn run() -> crate::Result<()> {
     let mut recogniser = Recogniser::new(model);
     recogniser.set_sides(initial_sides);
     let mut daemon = Daemon::new(recogniser);
-    let mut last_error = None;
     let mut offset = init_boottime_offset(monotonic_ns, || clock_ns(ClockId::Boottime));
     let mut last_eof_boot: Option<u64> = None;
     let mut next_sample = 0;
@@ -744,17 +743,9 @@ pub fn run() -> crate::Result<()> {
                     &serde_json::to_vec(&packet)?,
                     publish_time,
                 ))?;
-                last_error = None;
             }
-            Step::Error(error) => {
-                if last_error.as_deref() != Some(error.as_str()) {
-                    eprintln!("ccnc_lane_type: {error}");
-                }
-                last_error = Some(error);
-            }
-            // step already cleared what marking_daemon.py clears for these
-            // (policy on stale/error, scanner on a late drop); the shown paint stays.
-            Step::Stale | Step::Dropped(_) | Step::Mismatch => {}
+            // step records failures before returning, even when nothing can be published.
+            Step::Error(_) | Step::Stale | Step::Dropped(_) | Step::Mismatch => {}
         }
     }
     Ok(())

@@ -16,7 +16,36 @@ pub const LANECHANGE_SPEED: f64 = 24. / 3.6;
 pub const LEAD_GATE_DREL: f64 = 4.;
 pub const C2_BLINKER_PROB: f64 = 0.3;
 pub const LANECHANGE_CONFIDENCE: f64 = 0.9;
-const MIN_SIDE_BUDGET: Duration = Duration::from_millis(15);
+
+/// One real request per camera sample. Advance only on success so periodic
+/// contention cannot consistently steal the same side's turn.
+#[derive(Default)]
+struct SideSchedule {
+    next: usize,
+    retry_at: Option<Instant>,
+    failures: u8,
+}
+
+impl SideSchedule {
+    fn select(&self, valid: [bool; 2], now: Instant) -> Option<usize> {
+        if self.retry_at.is_some_and(|t| now < t) {
+            return None;
+        }
+        [self.next, 1 - self.next].into_iter().find(|&i| valid[i])
+    }
+
+    fn finish(&mut self, side: usize, success: bool, now: Instant) {
+        if success {
+            self.next = 1 - side;
+            self.failures = 0;
+            self.retry_at = None;
+        } else {
+            // Continue evaluating skip/reset conditions on intervening frames.
+            self.retry_at = Some(now + Duration::from_millis(50 << self.failures));
+            self.failures = (self.failures + 1).min(3);
+        }
+    }
+}
 
 /// The frame dict marking_daemon.main builds for Recogniser.process.
 #[derive(Clone, Debug)]
@@ -49,6 +78,7 @@ pub struct Timing {
 pub struct Recogniser {
     pub model: StripModel,
     filter: StripFilter,
+    schedule: SideSchedule,
     dip_since: [Option<i64>; 2],
     crossing_y: [Option<f64>; 2],
     crossing_min: [Option<f64>; 2],
@@ -126,6 +156,7 @@ impl Recogniser {
         Recogniser {
             model,
             filter: StripFilter::default(),
+            schedule: SideSchedule::default(),
             dip_since: [None; 2],
             crossing_y: [None; 2],
             crossing_min: [None; 2],
@@ -170,6 +201,7 @@ impl Recogniser {
     pub fn reset(&mut self) {
         self.model.reset_warm();
         self.filter.reset();
+        self.schedule = SideSchedule::default();
         self.dip_since = [None; 2];
         self.crossing_y = [None; 2];
         self.crossing_min = [None; 2];
@@ -300,6 +332,15 @@ impl Recogniser {
 
     /// Recogniser.process: the per-side raw (filtered) results.
     pub fn process(&mut self, image: &Nv12, frame: &Frame) -> crate::Result<[SideResult; 2]> {
+        self.process_with(image, frame, StripModel::forward_timed)
+    }
+
+    fn process_with(
+        &mut self,
+        image: &Nv12,
+        frame: &Frame,
+        infer: impl FnOnce(&StripModel, &[f32], Duration) -> crate::Result<(Vec<f32>, Vec<f32>)>,
+    ) -> crate::Result<[SideResult; 2]> {
         let lifecycle = self.lifecycle_resets(frame);
         let extract_start = Instant::now();
         let mut out: [Option<SideResult>; 2] = [None, None];
@@ -362,7 +403,6 @@ impl Recogniser {
         let strip_bufs = &mut self.strip_bufs;
         let mut stages = strip::Stages::default();
         let mut valid = [false; 2];
-        let mut strips: Vec<usize> = Vec::with_capacity(2);
         if eligible.len() == 2 && mode != crate::tail::Sides::Seq {
             let [c0, c1] = caches; // eligible == [0, 1]
             let [sc0, sc1] = scratches;
@@ -390,10 +430,10 @@ impl Recogniser {
                 valid[side] = ok;
             }
         }
+        let infer_start = Instant::now();
+        let selected = self.schedule.select(valid, infer_start);
         for &side in &eligible {
-            if valid[side] {
-                strips.push(side);
-            } else {
+            if Some(side) != selected {
                 out[side] = Some(filter_input(
                     "unknown",
                     "unknown",
@@ -401,63 +441,36 @@ impl Recogniser {
                     0.,
                     frame.stamp,
                     false,
-                    "invalid_lane_geometry",
+                    if valid[side] {
+                        "aux_deferred"
+                    } else {
+                        "invalid_lane_geometry"
+                    },
                 ));
             }
         }
-        let infer_start = Instant::now();
-        let model = &self.model;
-        let record = self.record;
-        let warm = model.is_warm();
-        let run = |s: &[f32], budget: Duration| -> crate::Result<((Decision, Option<Diag>), f64)> {
-            let t0 = Instant::now();
-            let (t, c) = model.forward_timed(s, budget)?;
-            let ms = t0.elapsed().as_nanos() as f64 / 1e6;
-            let d = model.decide4(&t, &c);
-            Ok((
-                (
-                    d,
-                    record.then(|| Diag {
-                        strip_sha: strip_sha(s),
-                        type_logits: t,
-                        color_logits: c,
-                    }),
-                ),
-                ms,
-            ))
-        };
         let mut infer_side_ms = [0.; 2];
-        // Run remote Jetlink inference sequentially over a single socket within
-        // the shared two-slot frame budget so both sides never collide on Jetson's worker.
-        let mut decisions: Vec<(usize, (Decision, Option<Diag>))> =
-            Vec::with_capacity(strips.len());
-        for &side in &strips {
-            let budget = if warm {
-                let remaining =
-                    crate::model::FRAME_INFER_BUDGET.saturating_sub(infer_start.elapsed());
-                if remaining < MIN_SIDE_BUDGET {
-                    return Err("StripNet frame budget exhausted".into());
-                }
-                remaining
-            } else {
-                crate::model::FRAME_INFER_BUDGET
-            };
-            let (r, ms) = run(&strip_bufs[side], budget)?;
-            infer_side_ms[side] = ms;
-            decisions.push((side, r));
-        }
-        let now = Instant::now();
-        self.timing = Timing {
-            extract_ms: (infer_start - extract_start).as_nanos() as f64 / 1e6,
-            infer_ms: (now - infer_start).as_nanos() as f64 / 1e6,
-            stages,
-            wait_ms: wait_ns as f64 / 1e6,
-            infer_side_ms,
-        };
         let mut models: [Option<Decision>; 2] = [None, None];
         self.last = [None, None];
-        for (side, (r, diag)) in decisions {
-            self.last[side] = diag;
+        if let Some(side) = selected {
+            let input = &strip_bufs[side];
+            let budget = crate::model::FRAME_INFER_BUDGET;
+            let result = infer(&self.model, input, budget).and_then(|pair| {
+                if infer_start.elapsed() >= budget {
+                    Err("StripNet frame budget exhausted".into())
+                } else {
+                    Ok(pair)
+                }
+            });
+            self.schedule.finish(side, result.is_ok(), Instant::now());
+            let (t, c) = result?;
+            infer_side_ms[side] = infer_start.elapsed().as_secs_f64() * 1e3;
+            let r = self.model.decide4(&t, &c);
+            self.last[side] = self.record.then(|| Diag {
+                strip_sha: strip_sha(input),
+                type_logits: t,
+                color_logits: c,
+            });
             let mut o = filter_input(
                 r.kind,
                 r.color,
@@ -473,10 +486,19 @@ impl Recogniser {
                 double: r.double,
                 blue: r.blue,
                 p_unknown: r.p_unknown,
+                model_type_confidence: r.type_confidence,
+                lane_change_infer: Self::lanechange_infer(frame),
             });
             out[side] = Some(o);
             models[side] = Some(r);
         }
+        self.timing = Timing {
+            extract_ms: (infer_start - extract_start).as_secs_f64() * 1e3,
+            infer_ms: infer_start.elapsed().as_secs_f64() * 1e3,
+            stages,
+            wait_ms: wait_ns as f64 / 1e6,
+            infer_side_ms,
+        };
         let blue_evidence = [0, 1].map(|side| {
             self.allow_blue
                 && models[side]
@@ -511,6 +533,11 @@ impl Recogniser {
             }
         }
         for side in 0..2 {
+            // A scheduled gap is neither a new observation nor contrary
+            // evidence. Keep the original stamps, gap limit and reset gates.
+            if out[side].reason == "aux_deferred" && !out[side].tracking_reset {
+                continue;
+            }
             let r = &models[side];
             let learned = r.as_ref().is_some_and(|r| r.reason == "strip_model");
             let (mut p, mut py) = match r {
@@ -563,6 +590,111 @@ impl Recogniser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contention_backs_off_without_stealing_the_other_sides_turn() {
+        let mut schedule = SideSchedule::default();
+        let mut now = Instant::now();
+        let mut attempts = 0;
+        for _ in 0..1200 {
+            // One minute at 20 Hz with no usable slots.
+            if let Some(side) = schedule.select([true; 2], now) {
+                attempts += 1;
+                schedule.finish(side, false, now);
+            }
+            now += Duration::from_millis(50);
+        }
+        assert!(attempts < 160);
+        now += Duration::from_millis(400);
+        for side in [0, 1, 0, 1] {
+            assert_eq!(schedule.select([true; 2], now), Some(side));
+            schedule.finish(side, true, now);
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(schedule.select([false, true], now), Some(1));
+        assert_eq!(schedule.select([false; 2], now), None);
+    }
+
+    #[test]
+    fn alternate_fresh_strips_confirm_both_sides_without_reusing_skipped_samples() {
+        let model = StripModel::load(
+            include_bytes!("../assets/lane_strip_v4.json"),
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../openpilot/selfdrive/carrot/xiaoge/assets/lane_strip_v4.onnx"),
+        )
+        .unwrap();
+        let mut recogniser = Recogniser::new(model);
+        recogniser.threads = 1;
+        let mut policy = crate::display::DisplayPolicy::default();
+        let pixels = vec![128; 320 * 240 * 3 / 2];
+        let image = Nv12::from_buffer(&pixels, 320, 240, 320, 320 * 240).unwrap();
+        let mut frame = Frame {
+            lines: [-1.8, 1.8].map(|y| LineF64 {
+                x: vec![0., 10., 25.],
+                y: vec![y; 3],
+                z: vec![1.25; 3],
+            }),
+            probs: [0.99; 2],
+            rpy: [0.; 3],
+            k: [[240., 0., 160.], [0., 240., 120.], [0., 0., 1.]],
+            stamp: 1_000_000_000,
+            odometer: 1.,
+            blinker: true,
+            lcs: 1,
+            v_ego: 11.,
+            lead_d_rel: None,
+        };
+        for side in [0, 1, 0, 1] {
+            let raw = recogniser
+                .process_with(&image, &frame, |_, input, budget| {
+                    assert_eq!(budget, Duration::from_millis(150));
+                    assert_eq!(input.len(), 49_152);
+                    assert!(input.iter().all(|&v| v == 128.));
+                    Ok((vec![10., 0., 0., 0., 0.], vec![10., 0., -1e4]))
+                })
+                .unwrap();
+            assert_eq!(raw[side].kind, "dashed");
+            assert_eq!(raw[1 - side].reason, "aux_deferred");
+            assert!(!raw[1 - side].dashed_observed);
+            let confirmed = policy.confirm(frame.stamp, &raw, frame.stamp + 50_000_000);
+            if frame.odometer == 4. {
+                assert_eq!(confirmed[0].kind.unwrap().stamp, frame.stamp - 100_000_000);
+                assert_eq!(confirmed[1].kind.unwrap().stamp, frame.stamp);
+            }
+            frame.stamp += 100_000_000;
+            frame.odometer += 1.;
+        }
+        // A weak type candidate during a lane change must not refresh the latch.
+        let raw = recogniser
+            .process_with(&image, &frame, |_, _, _| {
+                Ok((vec![1., 0., -10., -10., -10.], vec![10., 0., -1e4]))
+            })
+            .unwrap();
+        assert_eq!(raw[0].kind, "unknown");
+        assert_eq!(raw[0].type_confidence, 0.);
+        assert!(raw[0].extras.unwrap().lane_change_infer);
+        assert!(policy
+            .confirm(frame.stamp, &raw, frame.stamp + 500_000_000)
+            .iter()
+            .all(|s| s.kind.is_none()));
+
+        // At standstill an unlatched 92% dashed candidate is still below
+        // the ordinary window threshold (2 * |0.92 - 0.5| < 0.90).
+        recogniser.reset();
+        frame.blinker = false;
+        frame.lcs = 0;
+        frame.v_ego = 0.;
+        let raw = recogniser
+            .process_with(&image, &frame, |_, _, _| {
+                Ok((vec![2.44, 0., -10., -10., -10.], vec![10., 0., -1e4]))
+            })
+            .unwrap();
+        let extra = raw[0].extras.unwrap();
+        assert!(!extra.lane_change_infer);
+        assert_eq!(extra.type_class, "dashed");
+        assert!((0.90..0.95).contains(&extra.model_type_confidence));
+        assert_eq!(raw[0].kind, "unknown");
+    }
 
     #[test]
     fn blue_evidence_requires_a_narrow_stripe() {

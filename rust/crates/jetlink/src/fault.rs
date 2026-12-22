@@ -78,6 +78,18 @@ pub struct FrameTrace {
     pub(crate) aux_deferred: bool,
     pub(crate) aux_tx: Option<(u16, usize)>,
     pub(crate) peer_us: Option<[u32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) aux_strip: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) aux_slack_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_status: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_frame_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) elapsed_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) infer_failures: Option<u8>,
     /// Type (if its header arrived), bytes buffered, and payload bytes announced.
     pub(crate) partial_receive: Option<(Option<u16>, usize, Option<u32>)>,
 }
@@ -103,6 +115,12 @@ impl FrameTrace {
             aux_deferred: false,
             aux_tx: None,
             peer_us: None,
+            aux_strip: None,
+            aux_slack_us: None,
+            peer_status: None,
+            peer_frame_id: None,
+            elapsed_ms: None,
+            infer_failures: None,
             partial_receive: None,
         }
     }
@@ -120,6 +138,15 @@ impl FrameTrace {
         self.aux_last_receive_us = Some(us);
         self.aux_messages += 1;
         self.aux_bytes += bytes;
+    }
+
+    pub(crate) fn peer_reply(&mut self, frame: u32, status: u32) {
+        self.peer_frame_id = Some(frame);
+        self.peer_status = Some(status);
+        self.elapsed_ms = Some((crate::now_ns() - self.started_ns) as f64 / 1e6);
+        if status != 0 {
+            self.mark_failed();
+        }
     }
 
     pub(crate) fn mark_failed(&mut self) {
@@ -155,19 +182,35 @@ impl FrameTrace {
 }
 
 #[derive(Serialize)]
+pub(crate) struct Disconnect {
+    pub reason: &'static str,
+    pub phase: &'static str,
+    pub errno: Option<i32>,
+    pub generation: String,
+    pub uptime_ns: u64,
+    pub last_frame_id: Option<u32>,
+    pub last_wire_seq: Option<u32>,
+    pub last_peer_status: Option<u32>,
+    pub parked: bool,
+    pub onroad: Option<bool>,
+}
+
+#[derive(Serialize)]
 struct Record {
     at_ns: u64,
     outcome: &'static str,
     error: Option<&'static str>,
     #[serde(flatten)]
-    frame: FrameTrace,
+    frame: Option<FrameTrace>,
+    #[serde(flatten)]
+    disconnect: Option<Disconnect>,
 }
 
 impl Record {
     // A disconnect can end an interval before runtimeTiming publishes its
     // peak. Mirror slow/failed USB frames from the bounded diagnostic worker.
     fn usb_event(&self) -> Option<LogRecord> {
-        if self.frame.wire_seq.is_none() || self.outcome == "aux_deferred" {
+        if self.frame.is_some_and(|f| f.wire_seq.is_none()) || self.outcome == "aux_deferred" {
             return None;
         }
         let Value::Object(mut fields) = Value::from_json(serde_json::to_value(self).ok()?).ok()?
@@ -179,7 +222,12 @@ impl Record {
         if let Some(kind) = self.error {
             fields.insert("error_kind".into(), Value::Text(kind.into()));
         }
-        LogRecord::event("jetlinkUsbFrame", Vec::new(), fields).ok()
+        let name = if self.disconnect.is_some() {
+            "jetlinkOwnerDisconnect"
+        } else {
+            "jetlinkUsbFrame"
+        };
+        LogRecord::event(name, Vec::new(), fields).ok()
     }
 }
 
@@ -275,6 +323,7 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Io(_) => "io",
         Error::Contract(_) => "contract",
         Error::Peer(_) => "peer",
+        Error::R2InferFailed => "infer_failed",
         Error::Json(_) => "json",
         Error::Parse(_) => "parse",
         Error::Native(_) => "native",
@@ -297,25 +346,41 @@ impl Diagnostics {
                     if let (Some(logger), Some(record)) = (&mut logger, event.usb_event()) {
                         let _ = logger.emit(log_site!(), record);
                     }
-                    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= MAX_LOG_BYTES)
-                        && fs::rename(&path, &previous).is_err()
+                    let Ok(mut bytes) = serde_json::to_vec(&event) else {
+                        continue;
+                    };
+                    bytes.push(b'\n');
+                    let len = bytes.len() as u64;
+                    if len > MAX_LOG_BYTES
+                        || (fs::metadata(&path)
+                            .is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES - len)
+                            && fs::rename(&path, &previous).is_err())
                     {
                         continue;
                     }
-                    if let (Ok(mut file), Ok(mut bytes)) = (
-                        OpenOptions::new()
-                            .append(true)
-                            .create(true)
-                            .mode(0o600)
-                            .open(&path),
-                        serde_json::to_vec(&event),
-                    ) {
-                        bytes.push(b'\n');
+                    if let Ok(mut file) = OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .mode(0o600)
+                        .open(&path)
+                    {
                         let _ = file.write_all(&bytes);
                     }
                 }
             });
         Self(worker.ok().map(|_| tx))
+    }
+
+    pub(crate) fn disconnect(&self, event: Disconnect, error: Option<&Error>) {
+        if let Some(tx) = &self.0 {
+            let _ = tx.try_send(Record {
+                at_ns: crate::now_ns(),
+                outcome: "disconnect",
+                error: error.map(error_kind),
+                frame: None,
+                disconnect: Some(event),
+            });
+        }
     }
 
     pub(crate) fn record(
@@ -328,11 +393,19 @@ impl Diagnostics {
             if error.is_some() {
                 trace.mark_failed();
             }
+            // Even a deadline or broken IPC during delivery cannot hide the
+            // complete failure header already received on the wire.
+            let outcome = match trace.peer_status {
+                Some(3) => "infer_failed",
+                Some(code) if code != 0 => "peer_status",
+                _ => outcome,
+            };
             let _ = tx.try_send(Record {
                 at_ns: crate::now_ns(),
                 outcome,
                 error: error.map(error_kind),
-                frame: trace,
+                frame: Some(trace),
+                disconnect: None,
             });
         }
     }

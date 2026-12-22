@@ -448,7 +448,8 @@ fn r2_slow_replies_drain_and_reset_without_dropping_the_owner_or_socket() {
         );
         match frame {
             31 => assert_eq!(result.unwrap()[grid::PREFIX], 2.),
-            32 | 34 => assert!(matches!(result, Err(Error::SlowFrame))),
+            32 => assert!(matches!(result, Err(Error::SlowFrame))),
+            34 => assert!(matches!(result, Err(Error::R2InferFailed))),
             _ => assert!(result.unwrap()[grid::PREFIX..].iter().all(|x| *x == 0.)),
         }
         assert!(!proxy.dead());
@@ -465,6 +466,163 @@ fn r2_slow_replies_drain_and_reset_without_dropping_the_owner_or_socket() {
     ));
     assert!(proxy.dead());
     server.stop(Duration::from_secs(2)).unwrap();
+    let log = cache.join("carrot-jetlink-owner-diagnostics.jsonl");
+    let until = Instant::now() + Duration::from_secs(2);
+    let failure = loop {
+        if let Some(event) = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["frame_id"] == 34)
+        {
+            break event;
+        }
+        assert!(Instant::now() < until, "missing owner failure diagnostic");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(failure["outcome"], "infer_failed");
+    assert_eq!(failure["peer_status"], 3);
+    assert_eq!(failure["wire_seq"], 75);
+    assert_eq!(failure["peer_us"], json!([0, 0, 0]));
+    assert!(failure["elapsed_ms"].as_f64().unwrap() >= 50.);
+}
+
+#[test]
+fn r2_usb_disconnect_preserves_generation_and_failed_read_after_rotation() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let r2 = grid::Profile::NooV8R2;
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    let client = usb(
+        cache,
+        nx4_peer(r2.id()),
+        serde_json::to_value(r2.spec().unwrap()).unwrap(),
+        grid::REPLY,
+        true,
+    );
+    let path = cache.join("owner.sock");
+    let log = cache.join("carrot-jetlink-owner-diagnostics.jsonl");
+    std::fs::write(&log, vec![b' '; 512 * 1024]).unwrap();
+    let mut server = crate::owner::Server::spawn(client, &path).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !server.ready.load(Ordering::Acquire) {
+        assert!(Instant::now() < until, "{}", server.error.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut proxy = crate::rpc::ProxyClient::connect(&path).unwrap();
+    let mut packed = proxy.session.resting_packed().unwrap();
+    warmup_motion(&mut packed, 0);
+    // The fixture has no further input. A host-side transfer status 5 is
+    // not a protocol status; the comma sees only its endpoint close.
+    assert!(matches!(
+        proxy.infer(
+            0,
+            &vec![0; contract::WARPED_BYTES],
+            &packed,
+            Deadline::after(Duration::from_millis(145)).unwrap(),
+            true
+        ),
+        Err(Error::Closed)
+    ));
+    server.stop(Duration::from_secs(2)).unwrap();
+    let event = loop {
+        if let Some(event) = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["outcome"] == "disconnect")
+        {
+            break event;
+        }
+        assert!(Instant::now() < until, "missing owner disconnect");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(event["reason"], "usb_read_err");
+    assert_eq!(event["error"], "closed");
+    assert_eq!(
+        event["generation"],
+        crate::rpc::encode_generation(server.generation)
+    );
+    assert_eq!(event["last_frame_id"], 0);
+    assert_eq!(event["last_wire_seq"], 40);
+    assert!(event["last_peer_status"].is_null());
+    assert!(event["uptime_ns"].as_u64().unwrap() > 0);
+    assert!(event["parked"].is_boolean() && event.get("onroad").is_some());
+    assert_eq!(
+        log.with_extension("previous.jsonl")
+            .metadata()
+            .unwrap()
+            .len(),
+        512 * 1024
+    );
+    assert!(log.metadata().unwrap().len() < 512 * 1024);
+}
+
+#[test]
+fn r2_only_recovers_matched_infer_failures_and_bounds_the_streak() {
+    let profile = grid::Profile::NooV8R2;
+    let image = vec![0; contract::WARPED_BYTES];
+    for (answer, status, extra, timing) in [
+        (0, 3, false, 0),
+        (1, 3, false, 0),
+        (0, 3, true, 0),
+        (0, 3, false, 2),
+        (0, 2, false, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        px::save_grid8(dir.path(), profile.id(), true).unwrap();
+        let mut client = usb(
+            dir.path(),
+            nx4_peer(profile.id()),
+            serde_json::to_value(profile.spec().unwrap()).unwrap(),
+            grid::REPLY,
+            true,
+        );
+        client.connect().unwrap();
+        client.session_start().unwrap();
+        let mut packed = client.session_contract().resting_packed().unwrap();
+        for frame in 0..5 {
+            warmup_motion(&mut packed, frame);
+            let seq = client.sequence + 1;
+            let mut msg = if frame == 1 {
+                reply(seq, frame, 0, &[0.; grid::REPLY])
+            } else {
+                reply(seq, frame + answer, status, if extra { &[0.] } else { &[] })
+            };
+            msg.payload[8] = timing;
+            client.transport.replies.push_back(msg);
+            let mut trace = FrameTrace::new(frame);
+            let result = client.infer_traced(
+                frame,
+                &image,
+                &packed,
+                Deadline::after(Duration::from_millis(145)).unwrap(),
+                frame == 0,
+                &mut trace,
+            );
+            assert_eq!(trace.wire_seq, Some(seq));
+            if frame == 1 {
+                assert!(result.is_ok());
+                assert_eq!(client.r2_infer_failures, 0);
+                continue;
+            }
+            assert_eq!(trace.peer_status, Some(status));
+            assert_eq!(trace.peer_frame_id, Some(frame + answer));
+            if frame == 4 || answer != 0 || status != 3 || extra || timing != 0 {
+                assert!(matches!(result, Err(Error::Peer(_))));
+                assert!(client.dead());
+                break;
+            }
+            assert!(matches!(result, Err(Error::R2InferFailed)));
+            assert!(!client.dead());
+            assert!(client
+                .grid8
+                .as_ref()
+                .unwrap()
+                .needs_camera_reset(frame + 1, &packed));
+        }
+    }
 }
 
 #[test]

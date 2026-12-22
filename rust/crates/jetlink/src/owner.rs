@@ -1,7 +1,7 @@
 pub mod maintenance;
 use crate::{
     contract::{self, Identity},
-    fault::{Diagnostics, FrameTrace},
+    fault::{Diagnostics, Disconnect, FrameTrace},
     rpc, Deadline, Error,
 };
 use openpilot_logging::{log_site, producer::Factory, runtime::RuntimeDiagnostics, Number};
@@ -75,6 +75,10 @@ pub trait Backend: Send + 'static {
         _trace: &mut FrameTrace,
     ) -> Result<Vec<f32>, Error> {
         self.infer(frame, warped, packed, deadline, reset)
+    }
+    /// Last sequence (including idle/control messages) and terminal USB I/O direction.
+    fn wire_diagnostic(&self) -> (Option<u32>, Option<&'static str>) {
+        (None, None)
     }
     fn dead(&self) -> bool;
     fn close(&mut self);
@@ -182,11 +186,16 @@ fn infer_request_traced(
     let exchange = exchange_started.elapsed();
     trace.stage("owner_output_validation");
     let (kind, output) = match result {
-        Err(Error::SlowFrame)
+        Err(error @ (Error::SlowFrame | Error::R2InferFailed))
             if backend.session_contract().grid8 == Some(crate::px420_wire::Profile::NooV8R2) =>
         {
-            // A local receipt only. Never synthesize a zero driving prediction.
-            (rpc::SLOW_FRAME, Vec::new())
+            // Local receipts only. Neither can carry a driving prediction.
+            let kind = if matches!(error, Error::R2InferFailed) {
+                rpc::INFER_FAILED
+            } else {
+                rpc::SLOW_FRAME
+            };
+            (kind, Vec::new())
         }
         result => {
             let output = result?;
@@ -203,6 +212,16 @@ fn infer_request_traced(
         response.extend(value.to_le_bytes());
     }
     Ok((response, deadline, exchange))
+}
+
+fn reply_auxiliary_deadline(kind: u8, stream: &UnixStream, deadline: Deadline) -> Option<Deadline> {
+    if kind == b'R' {
+        auxiliary_deadline(stream, deadline)
+    } else {
+        // Return an already-expired deadline so aux_schedule applies its 100 ms
+        // backoff after a late ('S') or failed ('F') reply without sending anything.
+        Some(Deadline(0))
+    }
 }
 
 fn auxiliary_deadline(stream: &UnixStream, deadline: Deadline) -> Option<Deadline> {
@@ -267,8 +286,51 @@ impl FrameTimes {
     }
 }
 
+struct OwnerLog<'a> {
+    failures: &'a Diagnostics,
+    phase: &'static str,
+    last_frame_id: Option<u32>,
+    last_peer_status: Option<u32>,
+}
+
+impl OwnerLog<'_> {
+    fn reason(
+        &self,
+        error: Option<&Error>,
+        teardown: Option<bool>,
+        usb: Option<&'static str>,
+    ) -> &'static str {
+        if let Some(detached) = teardown {
+            return if detached { "detach" } else { "owner_exit" };
+        }
+        match error {
+            None => "owner_exit",
+            Some(Error::Contract(
+                "model picked on the comma" | "parked Orin model preparation requested",
+            )) => "picked_in_park",
+            _ if self.phase == "hello" => "hello_failed",
+            _ if self.phase == "primary" && self.last_peer_status.is_some_and(|s| s != 0) => {
+                "peer_status"
+            }
+            Some(Error::Deadline) if self.phase == "idle" => "idle_timeout",
+            Some(Error::Io(e))
+                if self.phase == "idle"
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                "idle_timeout"
+            }
+            Some(Error::Deadline) => "deadline",
+            _ => usb.unwrap_or(self.phase),
+        }
+    }
+}
+
 pub struct Server {
     stop: Arc<AtomicBool>,
+    teardown: Arc<std::sync::OnceLock<bool>>,
     connection: Arc<Mutex<Option<UnixStream>>>,
     done: mpsc::Receiver<Result<(), Error>>,
     worker: Option<JoinHandle<()>>,
@@ -290,6 +352,8 @@ impl Server {
         let connection = Arc::new(Mutex::new(None));
         let (done_tx, done) = mpsc::channel();
         let worker_stop = Arc::clone(&stop);
+        let teardown = Arc::new(std::sync::OnceLock::new());
+        let worker_teardown = Arc::clone(&teardown);
         let worker_ready = Arc::clone(&ready);
         let worker_connection = Arc::clone(&connection);
         let worker_path = path.to_owned();
@@ -297,6 +361,13 @@ impl Server {
         let worker = thread::Builder::new()
             .name("jetlink-usb-owner".into())
             .spawn(move || {
+                let started_ns = crate::now_ns();
+                let mut log = OwnerLog {
+                    failures: &failures,
+                    phase: "hello",
+                    last_frame_id: None,
+                    last_peer_status: None,
+                };
                 let result = serve(
                     &mut backend,
                     &worker_path,
@@ -304,7 +375,7 @@ impl Server {
                     &worker_stop,
                     &worker_ready,
                     &worker_connection,
-                    &failures,
+                    &mut log,
                 );
                 // A post-reply selector change exits serve before its normal
                 // per-client cleanup. Release the cancellation clone now so
@@ -312,12 +383,36 @@ impl Server {
                 if let Ok(mut slot) = worker_connection.lock() {
                     slot.take();
                 }
+                // Capture the initiating cause before publishing an error
+                // that makes the manager cancel this same owner.
+                let (last_wire_seq, usb) = backend.wire_diagnostic();
+                let reason = log.reason(result.as_ref().err(), worker_teardown.get().copied(), usb);
                 if let Err(error) = &result {
                     if let Ok(mut slot) = worker_error.lock() {
                         *slot = error.to_string().chars().take(240).collect();
                     }
                 }
                 worker_ready.store(false, Ordering::Release);
+                failures.disconnect(
+                    Disconnect {
+                        reason,
+                        generation: rpc::encode_generation(generation),
+                        phase: log.phase,
+                        errno: match &result {
+                            Err(Error::Io(e)) => e.raw_os_error(),
+                            _ => None,
+                        },
+                        uptime_ns: crate::now_ns().saturating_sub(started_ns),
+                        last_frame_id: log.last_frame_id,
+                        last_wire_seq,
+                        last_peer_status: log.last_peer_status,
+                        parked: crate::park::in_park() || crate::park::offroad(),
+                        onroad: openpilot_params::Params::for_runtime()
+                            .ok()
+                            .and_then(|p| p.get_bool("IsOnroad").ok()),
+                    },
+                    result.as_ref().err(),
+                );
                 backend.close();
                 if let Err(error) = done_tx.send(result) {
                     eprintln!("jetlink owner receiver closed: {error}");
@@ -325,6 +420,7 @@ impl Server {
             })?;
         Ok(Self {
             stop,
+            teardown,
             connection,
             done,
             worker: Some(worker),
@@ -335,6 +431,11 @@ impl Server {
             stop_invoked: false,
         })
     }
+    /// Set before cancelling I/O so the resulting endpoint error is attributable.
+    pub fn note_teardown(&self, detached: bool) {
+        let _ = self.teardown.set(detached);
+    }
+
     /// A kernel-stuck USB worker is detached after the bound; it never blocks modeld shutdown.
     pub fn stop(&mut self, timeout: Duration) -> Result<(), Error> {
         self.stop_invoked = true;
@@ -390,9 +491,11 @@ fn serve(
     stop: &AtomicBool,
     ready: &AtomicBool,
     connection: &Mutex<Option<UnixStream>>,
-    failures: &Diagnostics,
+    log: &mut OwnerLog<'_>,
 ) -> Result<(), Error> {
+    let failures = log.failures;
     let identity = backend.connect()?;
+    log.phase = "owner_exit";
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -442,7 +545,9 @@ fn serve(
         let (mut stream, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                log.phase = "idle";
                 backend.idle()?;
+                log.phase = "owner_exit";
                 thread::park_timeout(Duration::from_millis(5));
                 continue;
             }
@@ -453,7 +558,9 @@ fn serve(
             .map_err(|_| Error::Contract("connection mutex poisoned"))? = Some(stream.try_clone()?);
         let hello = rpc::recv_packet(&mut stream, Deadline::after(Duration::from_millis(500))?);
         if matches!(hello.as_deref(), Ok(b"H")) {
+            log.phase = "session_start";
             backend.session_start(generation)?;
+            log.phase = "owner_exit";
             let info = rpc::Hello {
                 ready: true,
                 jetson_peer: backend.jetson_peer(),
@@ -520,17 +627,22 @@ fn serve(
                         return Err(Error::Contract("unleased or non-r2 diagnostic frame"));
                     }
                     let mut trace = FrameTrace::new(frame);
-                    let (reply, deadline, exchange) =
-                        match infer_request_traced(backend, generation, &payload, &mut trace) {
-                            Ok(result) => result,
-                            Err(error) => {
-                                failures.record(trace, "primary_failed", Some(&error));
-                                if backend.dead() {
-                                    return Err(error);
-                                }
-                                break;
+                    let result = infer_request_traced(backend, generation, &payload, &mut trace);
+                    if trace.wire_seq.is_some() {
+                        log.last_frame_id = Some(frame);
+                        log.last_peer_status = trace.peer_status;
+                    }
+                    let (reply, deadline, exchange) = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            failures.record(trace, "primary_failed", Some(&error));
+                            if backend.dead() {
+                                log.phase = "primary";
+                                return Err(error);
                             }
-                        };
+                            break;
+                        }
+                    };
                     let answered = Instant::now();
                     trace.stage("owner_ipc_reply");
                     if let Err(error) = rpc::send_packet(&mut stream, &reply, deadline) {
@@ -556,12 +668,15 @@ fn serve(
                         )?;
                     }
                     trace.stage("after_primary_reply");
-                    let ready = auxiliary_deadline(&stream, deadline);
+                    let ready = reply_auxiliary_deadline(reply[0], &stream, deadline);
                     if let Err(error) = backend.after_primary(ready, &mut trace) {
+                        log.phase = "post_reply_failed";
                         failures.record(trace, "post_reply_failed", Some(&error));
                         return Err(error);
                     }
-                    if trace.aux_ack_timeout {
+                    if reply[0] == rpc::INFER_FAILED {
+                        failures.record(trace, "infer_failed", Some(&Error::R2InferFailed));
+                    } else if trace.aux_ack_timeout {
                         failures.record(trace, "aux_ack_timeout", None);
                     } else if replied.duration_since(received) >= crate::runtime::WARM_FRAME {
                         failures.record(trace, "primary_slow", None);
@@ -621,6 +736,54 @@ mod frame_times_tests {
     }
 
     #[test]
+    fn teardown_distinguishes_management_actions_idle_and_peer_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let failures = Diagnostics::start(&dir.path().join("socket"), "test.jsonl");
+        let mut log = OwnerLog {
+            failures: &failures,
+            phase: "hello",
+            last_frame_id: None,
+            last_peer_status: None,
+        };
+        assert_eq!(
+            log.reason(Some(&Error::Deadline), None, None),
+            "hello_failed"
+        );
+        log.phase = "idle";
+        assert_eq!(
+            log.reason(Some(&Error::Deadline), None, Some("usb_read_err")),
+            "idle_timeout"
+        );
+        assert_eq!(
+            log.reason(Some(&Error::Closed), None, Some("usb_write_err")),
+            "usb_write_err"
+        );
+        assert_eq!(
+            log.reason(Some(&Error::Closed), Some(true), Some("usb_read_err")),
+            "detach"
+        );
+        assert_eq!(
+            log.reason(
+                Some(&Error::Contract("model picked on the comma")),
+                None,
+                None
+            ),
+            "picked_in_park"
+        );
+        log.phase = "primary";
+        assert_eq!(log.reason(Some(&Error::Deadline), None, None), "deadline");
+        log.last_peer_status = Some(3);
+        assert_eq!(
+            log.reason(Some(&Error::Peer("failed".into())), None, None),
+            "peer_status"
+        );
+        assert_eq!(
+            log.reason(Some(&Error::Closed), Some(false), Some("usb_read_err")),
+            "owner_exit"
+        );
+    }
+
+    #[test]
     fn metrics_use_carrots_names_and_add_the_peer_report_only_when_known() {
         let mut times = FrameTimes {
             receive_ms: 12.0,
@@ -653,5 +816,20 @@ mod frame_times_tests {
             ["server_gpu_ms", "server_queue_ms", "server_total_ms"]
         );
         assert_eq!(FrameTrace::new(77).context().len(), 1);
+    }
+
+    #[test]
+    fn slow_and_failed_replies_return_expired_aux_deadline_for_backoff() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let future = Deadline::after(Duration::from_millis(25)).unwrap();
+        assert!(reply_auxiliary_deadline(b'R', &stream, future).is_some_and(|d| d.0 > 0));
+        assert_eq!(
+            reply_auxiliary_deadline(b'S', &stream, future).map(|d| d.0),
+            Some(0)
+        );
+        assert_eq!(
+            reply_auxiliary_deadline(rpc::INFER_FAILED, &stream, future).map(|d| d.0),
+            Some(0)
+        );
     }
 }

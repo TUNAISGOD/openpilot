@@ -20,11 +20,9 @@ use crate::strip::{StripShape, DEFAULT_STRIP};
 
 pub const TYPES_V4: [&str; 5] = ["dashed", "solid", "dbl_near", "dbl_far", "unknown"];
 pub const COLORS_V4: [&str; 3] = ["white", "yellow", "blue"];
-/// Total per-frame remote inference budget across both sides (two 50 ms Jetlink after_reply slots + margin).
+/// One request may wait for a safe after-reply slot and the following USB read.
 pub const FRAME_INFER_BUDGET: Duration = Duration::from_millis(150);
-const COLD_START_TIMEOUT: Duration = Duration::from_millis(400);
 const STEADY_SLACK: Duration = Duration::from_millis(25);
-const COLD_START_SLACK: Duration = Duration::from_millis(30);
 
 #[derive(Deserialize)]
 struct Input {
@@ -161,8 +159,7 @@ impl StripModel {
             .and_then(|n| n.checked_mul(self.strip.cols))
             .ok_or("StripNet warmup tensor size overflow")?;
         let zeros = vec![0.0f32; len];
-        // This loop also consumes carState. If the driver shifts out of Park
-        // during a request, don't wait out the longer real-frame cold timeout.
+        // This loop also consumes carState. Bound the wait even on a cold peer.
         self.infer(&zeros, FRAME_INFER_BUDGET, STEADY_SLACK)?;
         Ok(())
     }
@@ -180,11 +177,8 @@ impl StripModel {
         strip: &[f32],
         budget: Duration,
     ) -> crate::Result<(Vec<f32>, Vec<f32>)> {
-        if self.is_warm() {
-            self.infer(strip, budget, STEADY_SLACK)
-        } else {
-            self.infer(strip, COLD_START_TIMEOUT, COLD_START_SLACK)
-        }
+        // A cold session must not block the camera consumer for 400 ms.
+        self.infer(strip, budget.min(FRAME_INFER_BUDGET), STEADY_SLACK)
     }
 
     fn infer(

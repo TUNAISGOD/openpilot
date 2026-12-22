@@ -1,7 +1,6 @@
 """Runtime files omitted from the AGNOS 20.8 system partition."""
 import ctypes as c
 import hashlib
-import lzma
 import os
 from pathlib import Path
 import sys
@@ -22,7 +21,18 @@ def codec_ok(directory):
 def install_codec(directory, packed):
     if hashlib.sha256(packed).hexdigest() != PACKED:
         raise ValueError("invalid x264 archive")
-    raw = lzma.decompress(packed)
+    # Keep gzip package preparation usable without the optional Python module.
+    # A retained codec must match the expected raw hash as well.
+    if codec_ok(directory):
+        return
+    try:
+        import lzma
+    except ImportError as error:
+        raise ValueError("XZ decoder required to install the x264 library") from error
+    try:
+        raw = lzma.decompress(packed)
+    except lzma.LZMAError as error:
+        raise ValueError("invalid x264 XZ stream") from error
     if hashlib.sha256(raw).hexdigest() != RAW:
         raise ValueError("invalid x264 library")
     lib = directory / "lib"

@@ -7,6 +7,8 @@ pub struct Extras {
     pub double: bool,
     pub blue: bool,
     pub p_unknown: f64,
+    pub model_type_confidence: f64,
+    pub lane_change_infer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

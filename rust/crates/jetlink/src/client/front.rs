@@ -21,7 +21,8 @@ struct Model<'a> {
 
 // Both verified NX4 runtimes ship this file. LOAD is a digest/size lookup,
 // never a camera image, an upload or permission to run a scoped BSD job.
-const STRIP_SHA: &str = "4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb";
+pub(super) const STRIP_SHA: &str =
+    "4a41cd4dcb8b4778264508c6924661cd449017243a5ee456a0d0232e91d840fb";
 const STRIP_SIZE: usize = 146_119;
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(12);
 

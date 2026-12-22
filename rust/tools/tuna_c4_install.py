@@ -14,10 +14,11 @@ import tarfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agnos_runtime import CODEC, codec_ok, install_codec  # noqa: E402
-from tuna_c4_package import (  # noqa: E402
+from agnos_runtime import CODEC, codec_ok, install_codec
+from tuna_c4_package import (
     AGNOS_VERSION, ARCHIVE, HELPER, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
-    blob, check_manifest, describe, digest, git, unpack_package,
+    blob, check_elf, check_manifest, copy_hash, describe, digest, git,
+    incremental_parts, unpack_package, unpack_part,
 )
 
 BIN = "rust/bin"
@@ -145,7 +146,7 @@ def read_receipt(directory):
 
 
 def same_generation(directory, wanted, verify_hashes=False):
-    if directory.is_symlink() or read_receipt(directory) != wanted:
+    if directory.is_symlink() or (directory / RECEIPT).is_symlink() or read_receipt(directory) != wanted:
         return False
     for name, entry in wanted["binaries"].items():
         path = directory / name
@@ -162,7 +163,7 @@ def same_generation(directory, wanted, verify_hashes=False):
 
 def advance_clock(root, commit):
     floor = int(git(root, "show", "-s", "--format=%ct", commit).stdout)
-    if time.time() < floor:
+    if time.time() < floor:  # noqa: TID251 - compare the wall clock with Git's Unix timestamp
         subprocess.run(["sudo", "-n", "date", "-u", "-s", f"@{floor + 1}"], check=True)
 
 
@@ -204,8 +205,10 @@ def download_release(archive, size, url):
         ]
         if existing:
             cmd.extend(["-C", "-"])
-        cmd.extend(["--output", str(archive), url])
-        code = subprocess.run(cmd, timeout=680).returncode
+        # --fail reports 22 for both a missing asset and a temporary HTTP error.
+        cmd.extend(["--write-out", "%{http_code}", "--output", str(archive), url])
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=680)
+        code = result.returncode
         if code == 0:
             return
         if existing and code in (33, 36) and not restarted:
@@ -213,7 +216,7 @@ def download_release(archive, size, url):
             restarted = True
             continue
         if code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92) or not retries or time.monotonic() + 4 > deadline:
-            raise subprocess.CalledProcessError(code, cmd)
+            raise subprocess.CalledProcessError(code, cmd, output=result.stdout)
         retries -= 1
         time.sleep(4)
 
@@ -223,6 +226,105 @@ def check_os_transition(manifest, system=Path("/")):
     if (system / "AGNOS").is_file() and (system / "VERSION").read_text().strip() == AGNOS_VERSION:
         if manifest.get("agnos_version") != AGNOS_VERSION:
             raise PackageError("legacy runtime requires a separate AGNOS rollback")
+
+
+def reuse_binary(directory_fd, stage, name, expected):
+    # Copy through one no-follow descriptor so a changed live inode cannot
+    # modify pending, or vice versa. Never chmod or write a live executable.
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return False
+    path = stage / name
+    with os.fdopen(fd, "rb") as src:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PackageError(f"{name}: unsafe local binary")
+        if info.st_size != expected["size"]:
+            return False
+        with path.open("xb") as dst:
+            matches = copy_hash(src, dst, expected["size"]) == expected
+            if matches:
+                dst.flush()
+                os.fsync(dst.fileno())
+    if not matches:
+        path.unlink()
+        return False
+    check_elf(path)
+    path.chmod(0o755)
+    return True
+
+
+def report_transfer(download, commit, completed, total, path, size):
+    # The web server samples the active file between parts. Progress is
+    # informational only and must never decide whether a package is valid.
+    try:
+        progress = download / "progress.json"
+        progress.with_name("progress.json.new").unlink(missing_ok=True)
+        write_json(progress, {
+            "target": commit, "completed": completed, "total": total,
+            "file": path.name, "size": size,
+        })
+    except OSError as error:
+        print(f"TUNA C4: could not report progress: {error}", file=sys.stderr)
+
+
+def prepare_incremental(root, download, stage, commit, manifest, full_remaining):
+    live = checked_path(root, BIN)
+    if ("incremental" not in manifest or not full_remaining
+            or live.is_symlink() or not live.is_dir()):
+        return False, 0
+    completed = 0
+    active = None
+    try:
+        parts = incremental_parts(manifest)
+        stage.mkdir()
+        directory = os.open(live, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if parts.keys().isdisjoint(os.listdir(directory)):
+                return False, 0  # Empty runtime directory on a fresh installation.
+            changed = [name for name, raw in manifest["binaries"].items()
+                       if not reuse_binary(directory, stage, name, raw)]
+        finally:
+            os.close(directory)
+        total = sum(parts[name]["size"] for name in changed)
+        if total >= manifest["archive"]["size"]:
+            return False, 0
+        remaining = total - sum(partial_size(download / (parts[name]["sha256"] + ".part"), parts[name]["size"])
+                                for name in changed)
+        if remaining >= full_remaining:
+            return False, 0
+        needed = remaining + sum(manifest["binaries"][name]["size"] for name in changed)
+        if shutil.disk_usage(download).free < needed:
+            raise PackageError(f"insufficient space for incremental staging ({needed} bytes)")
+        print(f"TUNA C4: {len(changed)}/{len(parts)} binaries, {total} compressed bytes", flush=True)
+        for name in changed:
+            part = parts[name]
+            active = download / (part["sha256"] + ".part")
+            url = manifest["url"].rsplit("/", 1)[0] + "/" + part["asset"]
+            report_transfer(download, commit, completed, total, active, part["size"])
+            download_release(active, part["size"], url)
+            unpack_part(active, part, manifest["binaries"][name], stage / name)
+            completed += part["size"]
+            active = None
+        return True, completed
+    except (OSError, ValueError, TypeError, KeyError, EOFError, subprocess.SubprocessError) as error:
+        if active is not None:
+            # Keep verified parts and any short read across a network outage.
+            # curl 22 is an HTTP error, 63 exceeds the declared asset size.
+            code = error.returncode if isinstance(error, subprocess.CalledProcessError) else None
+            if isinstance(error, (OSError, subprocess.SubprocessError)) and code not in (22, 63):
+                raise
+            try:
+                info = active.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    completed += min(info.st_size, part["size"])
+            except OSError:
+                pass
+            if isinstance(error, PackageError) or code == 63 or (code == 22 and error.output == b"404"):
+                remove(active)
+        print(f"TUNA C4: incremental preparation failed, using full archive: {error}", flush=True)
+        return False, completed
 
 
 def prepare(root, store, commit, data):
@@ -248,20 +350,28 @@ def prepare(root, store, commit, data):
     archive = download / ARCHIVE
     size = manifest["archive"]["size"]
     existing = partial_size(archive, size)
-    needed = size - existing + sum(entry["size"] for entry in manifest["binaries"].values())
-    if shutil.disk_usage(store).free < needed:
-        raise PackageError(f"insufficient space for the runtime archive and executables ({needed} bytes)")
-    print(f"TUNA C4: downloading the release for {commit[:12]}", flush=True)
-    download_release(archive, size, manifest["url"])
-    print("TUNA C4: verifying the ARM64 package", flush=True)
-    stage.mkdir()
+    raw_size = sum(entry["size"] for entry in manifest["binaries"].values())
+    if shutil.disk_usage(store).free < raw_size:
+        raise PackageError(f"insufficient space for the executables ({raw_size} bytes)")
     try:
-        try:
-            unpack_package(archive, manifest, stage)
-        except (PackageError, tarfile.TarError, EOFError):
-            # Discard corrupt content, but keep the archive on local I/O errors.
-            remove(download)
-            raise
+        incremental, transferred = prepare_incremental(root, download, stage, commit, manifest, size - existing)
+        if not incremental:
+            remove(stage)
+            # Retain usable parts until the fallback itself has succeeded.
+            needed = size - existing + raw_size
+            if shutil.disk_usage(store).free < needed:
+                raise PackageError(f"insufficient space for the runtime archive and executables ({needed} bytes)")
+            print(f"TUNA C4: downloading the release for {commit[:12]}", flush=True)
+            report_transfer(download, commit, transferred, transferred + size, archive, size)
+            download_release(archive, size, manifest["url"])
+            print("TUNA C4: verifying the ARM64 package", flush=True)
+            stage.mkdir()
+            try:
+                unpack_package(archive, manifest, stage)
+            except (PackageError, tarfile.TarError, EOFError):
+                # Discard corrupt content, but keep the archive on local I/O errors.
+                remove(download)
+                raise
         write_json(stage / RECEIPT, wanted)
         sync_move(stage, pending)
     finally:
@@ -431,10 +541,14 @@ def install(root, store, transaction, commit, data):
     new = transaction / "new"
     staged = new / BIN
     staged.parent.mkdir(parents=True)
-    if live.is_dir():
-        if not live.resolve().is_relative_to(root / "rust"):
+    if live.is_symlink() or live.is_dir():
+        # Older activations link bin through .runtime-active/rust/bin.
+        resolved = live.resolve()
+        if not resolved.is_relative_to(root / "rust"):
             raise PackageError("the existing runtime points outside rust/")
-        shutil.copytree(live, staged, symlinks=True, copy_function=os.link)
+        if not resolved.is_dir() or staged.is_relative_to(resolved):
+            raise PackageError("invalid existing runtime directory")
+        shutil.copytree(resolved, staged, symlinks=True, copy_function=os.link)
     else:
         staged.mkdir()
     inputs = blob(root, commit, INPUTS)

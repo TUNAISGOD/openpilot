@@ -218,6 +218,12 @@ impl Backend for MobileBackend {
             .ok_or(Error::Closed)?
             .infer_traced(frame, warped, packed, deadline, reset, trace)
     }
+    fn wire_diagnostic(&self) -> (Option<u32>, Option<&'static str>) {
+        self.client
+            .as_ref()
+            .map(Backend::wire_diagnostic)
+            .unwrap_or_default()
+    }
     fn dead(&self) -> bool {
         self.cancel.stopped.load(Ordering::Acquire)
             || self.client.as_ref().is_some_and(Backend::dead)

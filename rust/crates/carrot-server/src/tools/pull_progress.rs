@@ -159,7 +159,7 @@ pub(super) async fn observe<T>(
     }
 }
 
-pub(super) async fn comma_size(ctx: &Context, target: &str) -> Option<u64> {
+async fn comma_size(ctx: &Context, target: &str) -> Option<u64> {
     let result = ctx
         .git(
             &["show", &format!("{target}:rust/tuna-c4-manifest.json")],
@@ -177,10 +177,166 @@ pub(super) async fn comma_size(ctx: &Context, target: &str) -> Option<u64> {
         .filter(|size| *size > 0)
 }
 
+const ARCHIVE: &str = "tuna-c4.tar.gz";
+
+#[derive(serde::Deserialize)]
+struct Transfer {
+    target: String,
+    file: String,
+    completed: u64,
+    size: u64,
+    total: u64,
+}
+
+impl Transfer {
+    fn valid(&self, target: &str) -> bool {
+        self.target == target
+            && self.size > 0
+            && self.size <= self.total.saturating_sub(self.completed)
+            && (self.file == ARCHIVE
+                || self.file.strip_suffix(".part").is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
+    }
+
+    async fn counts(&self, directory: &Path) -> (u64, u64) {
+        let bytes = sample(&directory.join(&self.file))
+            .await
+            .map_or(0, |m| m.3.min(self.size));
+        (self.completed + bytes, self.total)
+    }
+}
+
+#[derive(Default)]
+struct DownloadProgress {
+    last: Option<(u64, u64)>,
+    percent: u64,
+}
+
+impl DownloadProgress {
+    fn advance(&mut self, bytes: u64, total: u64) -> Option<u64> {
+        // A range restart can truncate a part. A full fallback extends the
+        // total by the archive size. Neither should move the bar backwards.
+        if self
+            .last
+            .is_some_and(|(prev, limit)| bytes < prev || (bytes, total) == (prev, limit))
+        {
+            return None;
+        }
+        self.last = Some((bytes, total));
+        self.percent = self.percent.max(5 + scaled(bytes, total, 85));
+        Some(self.percent)
+    }
+}
+
+// Only the installer knows which local binaries passed verification. It
+// atomically replaces the counter at part boundaries and on full fallback.
+pub(super) async fn observe_comma<T>(
+    ctx: &Context,
+    target: &str,
+    work: impl Future<Output = T>,
+) -> T {
+    let directory = ctx
+        .config
+        .paths
+        .repository
+        .join("rust/.runtime-packages/tuna-c4/download");
+    let progress = directory.join("progress.json");
+    let archive = directory.join(ARCHIVE);
+    let full = comma_size(ctx, target).await;
+    let mut prior = sample(&progress).await;
+    let mut legacy = sample(&archive).await;
+    let mut transfer: Option<Transfer> = None;
+    let mut display = DownloadProgress::default();
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        let current = sample(&progress).await;
+        if current != prior {
+            prior = current;
+            transfer = if current.is_some_and(|m| m.3 <= 512) {
+                tokio::fs::read(&progress)
+                    .await
+                    .ok()
+                    .and_then(|data| serde_json::from_slice::<Transfer>(&data).ok())
+                    .filter(|t| t.valid(target))
+            } else {
+                None
+            };
+        }
+        let (bytes, total) = if let Some(active) = &transfer {
+            active.counts(&directory).await
+        } else {
+            // Older helpers only create the archive. Ignore stale downloads.
+            let now = sample(&archive).await;
+            if now == legacy {
+                continue;
+            }
+            legacy = now;
+            let Some(metadata) = now else { continue };
+            let Some(total) = full else {
+                ctx.pull_progress(COMMA, "downloading", 5, None);
+                continue;
+            };
+            (metadata.3.min(total), total)
+        };
+        let Some(percent) = display.advance(bytes, total) else {
+            continue;
+        };
+        let phase = if bytes == total {
+            "verifying"
+        } else {
+            "downloading"
+        };
+        ctx.pull_progress(COMMA, phase, percent, display.last);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::jobs::Store;
+
+    #[test]
+    fn restarting_a_part_or_switching_to_full_keeps_progress_monotonic() {
+        let mut display = DownloadProgress::default();
+        assert_eq!(display.advance(10, 20), Some(47));
+        assert_eq!(display.advance(10, 20), None);
+        assert_eq!(display.advance(2, 20), None);
+        assert_eq!(display.advance(10, 110), Some(47));
+        assert_eq!(display.last, Some((10, 110)));
+        assert_eq!(display.advance(88, 110), Some(73));
+        assert_eq!(display.advance(110, 110), Some(90));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn counts_verified_parts_and_constrains_the_active_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transfer = Transfer {
+            target: "new".to_owned(),
+            file: format!("{}.part", "a".repeat(64)),
+            completed: 10,
+            size: 5,
+            total: 20,
+        };
+        assert!(transfer.valid("new"));
+        assert!(!transfer.valid("old"));
+        assert_eq!(transfer.counts(dir.path()).await, (10, 20));
+        std::fs::write(dir.path().join(&transfer.file), b"abc").unwrap();
+        assert_eq!(transfer.counts(dir.path()).await, (13, 20));
+        transfer.file = "../elsewhere".to_owned();
+        assert!(!transfer.valid("new"));
+        transfer.file = ARCHIVE.to_owned();
+        transfer.size = 100;
+        assert!(!transfer.valid("new"));
+        transfer.total = 110;
+        assert!(transfer.valid("new"));
+        std::fs::write(dir.path().join(ARCHIVE), b"xyz").unwrap();
+        assert_eq!(transfer.counts(dir.path()).await, (13, 110));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn observes_only_this_download_and_returns_helper_result() {

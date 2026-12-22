@@ -28,30 +28,7 @@ pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failur
     }
     let stage = context.stage_update(target.trim(), None, false, true);
     let staged = if manual && before.output.trim() != target.trim() {
-        let total = pull_progress::comma_size(context, target.trim()).await;
-        let path = context
-            .config
-            .paths
-            .repository
-            .join("rust/.runtime-packages/tuna-c4/download/tuna-c4.tar.gz");
-        pull_progress::observe(&path, stage, |bytes| {
-            if let Some(total) = total {
-                let phase = if bytes >= total {
-                    "verifying"
-                } else {
-                    "downloading"
-                };
-                context.pull_progress(
-                    COMMA,
-                    phase,
-                    5 + pull_progress::scaled(bytes, total, 85),
-                    Some((bytes, total)),
-                );
-            } else {
-                context.pull_progress(COMMA, "downloading", 5, None);
-            }
-        })
-        .await?
+        pull_progress::observe_comma(context, target.trim(), stage).await?
     } else {
         stage.await?
     };
