@@ -5,11 +5,16 @@ const MIN_SLACK: Duration = Duration::from_millis(5);
 const BULK_SLACK: Duration = Duration::from_millis(12);
 const BULK_HISTORY_NS: u64 = 1_000_000_000;
 const LOST_ACK_NS: u64 = 2_000_000_000;
+// Healthy R2 pre-GPU queue_us p99 is ~3.1 ms; >=6 ms flags a rare host spike
+// (3 / 23,604 frames on 2026-12-23) and pauses new aux work for 200 ms.
+const CONTENTION_QUEUE_US: u32 = 6_000;
+const CONTENTION_BACKOFF_NS: u64 = 200_000_000;
 
 #[derive(Default)]
 pub(super) struct Schedule {
     pub(super) deferred: Option<Message>,
     pub(super) last_send_us: Option<u64>,
+    last_send_at_ns: Option<u64>,
     pub(super) primary_send: Option<(usize, Duration)>,
     in_flight: Option<(u64, u64)>,
     suspended: bool,
@@ -47,7 +52,7 @@ impl Schedule {
             return false;
         };
         if until.0 <= now {
-            self.retry_after = now.saturating_add(100_000_000);
+            self.retry_after = self.retry_after.max(now.saturating_add(100_000_000));
             return false;
         }
         now >= self.retry_after
@@ -55,11 +60,29 @@ impl Schedule {
 
     pub(super) fn sent(&mut self, now: u64, until: Deadline, size: usize, duration: Duration) {
         self.last_send_us = Some(duration.as_micros() as u64);
+        self.last_send_at_ns = Some(now);
         if size > 16 * 1024 {
             self.last_bulk = Some((now, size, duration));
         }
         if now >= until.0 {
             self.retry_after = now.saturating_add(500_000_000);
+        }
+    }
+
+    pub(super) fn last_send_age_ms(&self, now: u64) -> Option<u64> {
+        self.last_send_at_ns
+            .map(|at| now.saturating_sub(at) / 1_000_000)
+    }
+
+    /// Pause auxiliary sends briefly after a severe host queue spike without
+    /// shortening an already-active longer backoff (e.g. a missed deadline).
+    pub(super) fn note_peer_timing(&mut self, now: u64, peer_us: Option<[u32; 3]>) {
+        if let Some([_, queue_us, _]) = peer_us {
+            if queue_us >= CONTENTION_QUEUE_US {
+                self.retry_after = self
+                    .retry_after
+                    .max(now.saturating_add(CONTENTION_BACKOFF_NS));
+            }
         }
     }
 
@@ -315,5 +338,59 @@ mod tests {
         let deadline = Deadline::after(Duration::from_millis(25)).unwrap();
         assert!(plan.write_fits(deadline, 128 * 1024, false));
         assert!(!plan.write_fits(deadline, 1024 * 1024, false));
+    }
+
+    #[test]
+    fn last_send_age_ms_tracks_freshness_without_clock_underflow() {
+        let mut s = Schedule::default();
+        assert_eq!(s.last_send_age_ms(1_000_000), None);
+        s.sent(
+            1_000_000_000,
+            Deadline(1_020_000_000),
+            1024,
+            Duration::from_micros(950),
+        );
+        assert_eq!(s.last_send_us, Some(950));
+        assert_eq!(s.last_send_age_ms(1_000_000_000), Some(0));
+        assert_eq!(s.last_send_age_ms(1_042_500_000), Some(42));
+        assert_eq!(s.last_send_age_ms(999_000_000), Some(0));
+    }
+
+    #[test]
+    fn high_peer_queue_backs_off_aux_without_shortening_longer_pause() {
+        let mut s = Schedule::default();
+        let now = 5_000_000_000;
+        let slot = |at| Some(Deadline(at + 12_000_000));
+        s.note_peer_timing(now, Some([28_000, 5_999, 35_000]));
+        assert!(s.admit(slot(now), now));
+        s.note_peer_timing(now, Some([34_516, 12_651, 48_817]));
+        assert!(!s.admit(slot(now + 199_999_999), now + 199_999_999));
+        assert!(s.admit(
+            slot(now + CONTENTION_BACKOFF_NS),
+            now + CONTENTION_BACKOFF_NS
+        ));
+        // An existing 500 ms backoff from a late send must never be shortened.
+        s.sent(now, Deadline(now - 1), 196_748, Duration::from_millis(9));
+        s.note_peer_timing(now, Some([34_516, 12_651, 48_817]));
+        assert!(!s.admit(slot(now + 499_999_999), now + 499_999_999));
+        assert!(s.admit(slot(now + 500_000_000), now + 500_000_000));
+    }
+
+    #[test]
+    fn expired_slot_extends_but_never_shortens_a_queue_pause() {
+        let mut s = Schedule::default();
+        let now = 5_000_000_000;
+        let slot = |at| Some(Deadline(at + 12_000_000));
+        s.note_peer_timing(now, Some([34_516, 12_651, 50_200]));
+        assert!(!s.admit(Some(Deadline(0)), now + 1_000_000));
+        assert!(!s.admit(slot(now + 199_999_999), now + 199_999_999));
+        assert!(s.admit(
+            slot(now + CONTENTION_BACKOFF_NS),
+            now + CONTENTION_BACKOFF_NS
+        ));
+        // A later expired slot still adds its own 100 ms from that point.
+        assert!(!s.admit(Some(Deadline(0)), now + 150_000_000));
+        assert!(!s.admit(slot(now + 249_999_999), now + 249_999_999));
+        assert!(s.admit(slot(now + 250_000_000), now + 250_000_000));
     }
 }

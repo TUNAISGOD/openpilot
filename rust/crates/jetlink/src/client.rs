@@ -727,6 +727,7 @@ impl<T: Transport> Client<T> {
             .send(&bytes, Deadline::after(Duration::from_millis(250))?);
         let elapsed = started.elapsed();
         trace.aux_last_tx_us = Some(elapsed.as_micros() as u64);
+        trace.aux_last_tx_age_ms = Some(0);
         trace.stage("aux_usb_send_end");
         result.inspect_err(|_| self.usb_error = Some("usb_write_err"))?;
         self.aux_schedule
@@ -2157,6 +2158,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<Vec<f32>, Error> {
         trace.aux_in_flight = self.aux_schedule.in_flight();
         trace.aux_last_tx_us = self.aux_schedule.last_send_us;
+        trace.aux_last_tx_age_ms = self.aux_schedule.last_send_age_ms(crate::now_ns());
         trace.stage("usb_prepare");
         if !self.ready || self.dead {
             return Err(Error::Closed);
@@ -2303,16 +2305,14 @@ impl<T: Transport> Client<T> {
             wire::word(&response.payload, 4),
         );
         trace.peer_reply(answered, status);
-        // The signed host collapses all policy exceptions (including its
-        // deadline) to the same reset, zero timings and header-only failure.
+        // The r2 host collapses policy exceptions (including its deadline) to
+        // a reset and header-only INFER_FAILED reply, carrying either [0; 3]
+        // (older hosts) or measured (gpu_us, queue_us, total_us) timings.
         // Only this exact matched reply leaves a synchronized, reusable r2 link.
-        if r2
-            && answered == frame
-            && status == 3
-            && response.payload.len() == 20
-            && trace.peer_us == Some([0; 3])
-        {
+        if r2 && answered == frame && status == 3 && response.payload.len() == 20 {
             deadline.remaining()?;
+            self.aux_schedule
+                .note_peer_timing(crate::now_ns(), trace.peer_us);
             self.r2_infer_failures = self.r2_infer_failures.saturating_add(1);
             trace.infer_failures = Some(self.r2_infer_failures);
             if let Ok(mut status) = self.status.try_lock() {
@@ -2341,6 +2341,11 @@ impl<T: Transport> Client<T> {
             return Err(Error::Peer(format!(
                 "inference response frame {answered}, expected {frame}"
             )));
+        }
+        if r2 {
+            // The 6 ms queue limit was measured on the r2 host only.
+            self.aux_schedule
+                .note_peer_timing(crate::now_ns(), trace.peer_us);
         }
         if response.payload.len() < end {
             return Err(Error::Peer(format!(
@@ -3304,6 +3309,28 @@ mod tests {
         assert!(trace.aux_deferred);
         assert_eq!(client.transport.sent.len(), 1);
         assert_eq!(client.sequence, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn host_queue_spike_does_not_pause_aux_outside_r2() -> Result<(), Error> {
+        let (mut client, inputs, outputs) = t6w5_ccnc_client();
+        assert_ne!(client.session_contract().grid8, Some(Grid8::NooV8R2));
+        let mut message = reply(1, 12860, 0, &vec![0.; outputs]);
+        message.payload[12..16].copy_from_slice(&12_651u32.to_le_bytes());
+        client.transport.replies.push_back(message);
+        let mut trace = FrameTrace::new(12860);
+        client.infer_traced(
+            12860,
+            &vec![0; contract::WARPED_BYTES],
+            &vec![0.; inputs],
+            Deadline::after(Duration::from_millis(145))?,
+            true,
+            &mut trace,
+        )?;
+        assert_eq!(trace.peer_us.map(|us| us[1]), Some(12_651));
+        let slot = Deadline::after(Duration::from_millis(12))?;
+        assert!(client.aux_schedule.admit(Some(slot), crate::now_ns()));
         Ok(())
     }
 

@@ -146,9 +146,9 @@ const STANDBY_WAIT_NS: u64 = 50_000_000;
 /// A shadow frame slower than this does not qualify the peer for joining.
 pub const PROBE_BUDGET: Duration = Duration::from_millis(100);
 /// A warm join (JetlinkJoinDriving) needs this many shadow frames in a row
-/// answered within a frame period (5 s): a later answer skips the next frame
+/// answered within a frame period (2 s): a later answer skips the next frame
 /// and the peer's history runs unevenly.
-pub const WARM_JOIN_FRAMES: u32 = 100;
+pub const WARM_JOIN_FRAMES: u32 = 40;
 pub const WARM_FRAME: Duration = Duration::from_millis(50);
 
 /// The peer's frame times over the last two seconds, judged against the

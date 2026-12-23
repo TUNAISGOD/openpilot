@@ -69,6 +69,8 @@ pub struct FrameTrace {
     count: usize,
     pub(crate) aux_in_flight: Option<u64>,
     pub(crate) aux_last_tx_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) aux_last_tx_age_ms: Option<u64>,
     pub(crate) aux_messages: u32,
     pub(crate) aux_bytes: usize,
     aux_first_receive_us: Option<u64>,
@@ -106,6 +108,7 @@ impl FrameTrace {
             count: 0,
             aux_in_flight: None,
             aux_last_tx_us: None,
+            aux_last_tx_age_ms: None,
             aux_messages: 0,
             aux_bytes: 0,
             aux_first_receive_us: None,

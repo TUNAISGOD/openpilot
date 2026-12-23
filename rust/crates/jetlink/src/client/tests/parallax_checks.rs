@@ -609,13 +609,14 @@ fn r2_only_recovers_matched_infer_failures_and_bounds_the_streak() {
             }
             assert_eq!(trace.peer_status, Some(status));
             assert_eq!(trace.peer_frame_id, Some(frame + answer));
-            if frame == 4 || answer != 0 || status != 3 || extra || timing != 0 {
+            if frame == 4 || answer != 0 || status != 3 || extra {
                 assert!(matches!(result, Err(Error::Peer(_))));
                 assert!(client.dead());
                 break;
             }
             assert!(matches!(result, Err(Error::R2InferFailed)));
             assert!(!client.dead());
+            assert_eq!(trace.peer_us, Some([u32::from(timing), 0, 0]));
             assert!(client
                 .grid8
                 .as_ref()
@@ -623,6 +624,75 @@ fn r2_only_recovers_matched_infer_failures_and_bounds_the_streak() {
                 .needs_camera_reset(frame + 1, &packed));
         }
     }
+    // A matched INFER_FAILED carrying real host timings (e.g. a 50 ms deadline
+    // with high queue_us) must stay on the soft recovery path AND back off aux.
+    let dir = tempfile::tempdir().unwrap();
+    px::save_grid8(dir.path(), profile.id(), true).unwrap();
+    let mut client = usb(
+        dir.path(),
+        nx4_peer(profile.id()),
+        serde_json::to_value(profile.spec().unwrap()).unwrap(),
+        grid::REPLY,
+        true,
+    );
+    client.connect().unwrap();
+    client.session_start().unwrap();
+    let mut packed = client.session_contract().resting_packed().unwrap();
+    warmup_motion(&mut packed, 0);
+    let seq = client.sequence + 1;
+    let mut msg = reply(seq, 0, 3, &[]);
+    msg.payload[8..12].copy_from_slice(&34_516u32.to_le_bytes());
+    msg.payload[12..16].copy_from_slice(&12_651u32.to_le_bytes());
+    msg.payload[16..20].copy_from_slice(&50_200u32.to_le_bytes());
+    client.transport.replies.push_back(msg);
+    let mut trace = FrameTrace::new(0);
+    let before = crate::now_ns();
+    let result = client.infer_traced(
+        0,
+        &image,
+        &packed,
+        Deadline::after(Duration::from_millis(145)).unwrap(),
+        true,
+        &mut trace,
+    );
+    assert!(matches!(result, Err(Error::R2InferFailed)));
+    assert!(!client.dead());
+    assert_eq!(trace.peer_us, Some([34_516, 12_651, 50_200]));
+    assert!(!client.aux_schedule.admit(
+        Deadline::after(Duration::from_millis(12)).ok(),
+        crate::now_ns()
+    ));
+    // The owner follows a failed reply with an expired slot. Its 100 ms pause
+    // must leave the full 200 ms queue pause in place.
+    client.set_aux(Arc::new(crate::aux::Hub::default()));
+    client.aux_live = true;
+    client.after_primary(Some(Deadline(0)), &mut trace).unwrap();
+    let after = crate::now_ns();
+    let slot = |at| Some(Deadline(at + 12_000_000));
+    let still_paused = before + 199_999_999;
+    assert!(!client.aux_schedule.admit(slot(still_paused), still_paused));
+    let resumed = after + 200_000_000;
+    assert!(client.aux_schedule.admit(slot(resumed), resumed));
+    // A successful r2 reply with the same queue spike pauses aux too.
+    client.aux_schedule = Default::default();
+    warmup_motion(&mut packed, 1);
+    let seq = client.sequence + 1;
+    let mut msg = reply(seq, 1, 0, &[0.; grid::REPLY]);
+    msg.payload[12..16].copy_from_slice(&12_651u32.to_le_bytes());
+    client.transport.replies.push_back(msg);
+    let before = crate::now_ns();
+    client
+        .infer_traced(
+            1,
+            &image,
+            &packed,
+            Deadline::after(Duration::from_millis(145)).unwrap(),
+            false,
+            &mut FrameTrace::new(1),
+        )
+        .unwrap();
+    let still_paused = before + 199_999_999;
+    assert!(!client.aux_schedule.admit(slot(still_paused), still_paused));
 }
 
 #[test]
