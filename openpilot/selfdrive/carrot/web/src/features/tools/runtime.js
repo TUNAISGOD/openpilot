@@ -1195,7 +1195,7 @@ function initToolsPage() {
             await appAlert(result.jetson_update, { title: "Jetson" });
             return;
           }
-          if (!didGitPullUpdate(result)) return;
+          if (result?.comma_offline || !didGitPullUpdate(result)) return;
           if (await appConfirm(UI_STRINGS[LANG].confirm_reboot || "Reboot now?", {
             title: UI_STRINGS[LANG].reboot || "Reboot",
           })) {

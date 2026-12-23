@@ -282,7 +282,7 @@ A saved internal T6w5 selection falls back to CD210 on the next drive.
 
 **LS2 Nav v2 A0** accepts a map and navigation commands. Select its prepared engine while parked and check the running model on the connection card.
 
-**Parallax V4.2.12** and **Springbock NOO v8 r2 (PX V4.2.12)** are experimental Jetson Orin USB models. Both require the [NX4 CCNC selector and runtime for V4.2.12](../../TUNA-RUST/Jetson.md). Standalone versions 3.10.4, 4.0.7, 4.2.0, 4.2.1, 4.2.9 and 4.2.11 are unavailable in this picker, as are NOO v8 and r2 with earlier weights. Earlier choices do not carry over, so select the model again while parked after updating. Parallax accepts no navigation input. An external navigation route can affect NOO v8 r2 steering even in mode 0.
+**Parallax V4.2.14** and **Springbock NOO v8 r2 (PX V4.2.14)** are experimental Jetson Orin USB models. Both require the [NX4 CCNC selector and runtime for V4.2.14](../../TUNA-RUST/Jetson.md). Standalone versions 3.10.4, 4.0.7, 4.2.0, 4.2.1, 4.2.9, 4.2.11 and 4.2.12 are unavailable in this picker, as are NOO v8 and r2 with earlier weights. Earlier choices do not carry over, so select the model again while parked after updating. Parallax accepts no navigation input. An external navigation route can affect NOO v8 r2 steering even in mode 0.
 
 Stop in Park, disengage assistance and select a model under **Tools → Change model → Jetson model**. Keep both devices powered and connected over USB until the running model matches your choice and CCNC is ready. Use **Restore previous Jetson choice** in Park to return to the saved choice on the base V8 server. In-vehicle latency and driving behavior remain unverified.
 

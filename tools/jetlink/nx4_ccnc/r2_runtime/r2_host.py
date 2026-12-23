@@ -1,6 +1,7 @@
 """R2-only host adapter. The caller verifies the plan and the standalone PX420 host."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,13 @@ from graphs import R2
 import replay
 from r2_reply import Projection, PREFIX, REPLY, strict_policy
 
+log = logging.getLogger('jetlink.server')
+ERROR_LOG_INTERVAL_NS = 1_000_000_000
+
+
+def _u32(value):
+  return max(0, min(0xFFFF_FFFF, int(value)))
+
 
 class Policy:
   """One request owner, one PX worker and the existing USB read-ahead thread.
@@ -24,6 +32,7 @@ class Policy:
     self.engine = engine
     self.projection = projection
     self.clear_async = clear_async
+    self.last_queued_ns = 0
     self.reset()
     self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='r2-px')
 
@@ -37,6 +46,7 @@ class Policy:
 
   def step(self, body):
     pending = None
+    self.last_queued_ns = 0
     try:
       q = replay.decode(body, map_buffer=self.engine.host_input('nav_map'))
       if not q.eof:
@@ -60,6 +70,7 @@ class Policy:
         if name != 'nav_map':
           np.copyto(self.engine.host_input(name), array, casting='safe')
       queued = time.monotonic_ns()
+      self.last_queued_ns = queued
       outputs = self.engine.run()
       self.engine.device_state.validate()
       raw = outputs['outputs']
@@ -103,9 +114,27 @@ def warm(engine, spec, camera):
 
 def session_type(parent, protocol):
   class R2Session(parent):
+    def _log_infer_error(self, now, frame, seq, exc, gpu, queue, total):
+      last = getattr(self, '_r2_err_log_ns', None)
+      if last is None or now - last >= ERROR_LOG_INTERVAL_NS:
+        suppressed = getattr(self, '_r2_err_suppressed', 0)
+        self._r2_err_log_ns = now
+        self._r2_err_suppressed = 0
+        kind = 'timeout' if isinstance(exc, TimeoutError) else 'failed'
+        detail = ' '.join(str(exc).split())[:120]
+        suffix = f' suppressed={suppressed}' if suppressed else ''
+        log.warning(
+            'r2 infer %s frame=%d seq=%d exc=%s gpu_us=%d queue_us=%d total_us=%d msg=%s%s',
+            kind, frame, seq, type(exc).__name__, gpu, queue, total, detail, suffix,
+        )
+      else:
+        self._r2_err_suppressed = getattr(self, '_r2_err_suppressed', 0) + 1
+
     def _infer(self, loaded, msg):
       start = time.monotonic_ns()
       frame = 0
+      queued = 0
+      now = None
       policy = loaded.policy
       try:
         frame, flags = protocol.unpack_infer_req(msg.payload)
@@ -115,17 +144,25 @@ def session_type(parent, protocol):
         row, queued = policy.step(msg.payload)
         self._policy = policy
         gpu = loaded.engine.last_gpu_us if queued else 0
-        total = (time.monotonic_ns() - start) // 1000
+        now = time.monotonic_ns()
+        total = (now - start) // 1000
         if total >= 50_000:
           raise TimeoutError('r2 deadline')
         header = protocol.pack_infer_resp(frame, protocol.Status.OK, gpu, (queued - start) // 1000 if queued else 0, total)
         parts = [header, row]
         if flags & replay.WANT_STATE:
           parts.append(json.dumps(self.telemetry.read()).encode())
-      except Exception:
+      except Exception as exc:
+        if now is None:
+          now = time.monotonic_ns()
+        measured_queued = queued or getattr(policy, 'last_queued_ns', 0)
+        gpu = _u32(getattr(loaded.engine, 'last_gpu_us', 0) or 0) if measured_queued else 0
+        queue = _u32((measured_queued - start) // 1000) if measured_queued else 0
+        total = _u32((now - start) // 1000)
+        self._log_infer_error(now, _u32(frame), msg.seq, exc, gpu, queue, total)
         policy.reset()
         self._policy = None
-        self._send(protocol.Msg.INFER_RESP, msg.seq, (protocol.pack_infer_resp(frame, protocol.Status.INFER_FAILED, 0, 0, 0),))
+        self._send(protocol.Msg.INFER_RESP, msg.seq, (protocol.pack_infer_resp(frame, protocol.Status.INFER_FAILED, gpu, queue, total),))
         return
       self._send(protocol.Msg.INFER_RESP, msg.seq, parts)
       self.frames += 1

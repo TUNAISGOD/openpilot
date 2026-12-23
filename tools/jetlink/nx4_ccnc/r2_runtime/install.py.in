@@ -1,4 +1,4 @@
-"""Signed, parked PX421, first r2, PX429 or PX4211 → PX4212 + r2 transaction. The receiver owns the lock, lease and recovery."""
+"""Signed, parked PX421, first r2, PX429, PX4211 or PX4212 → PX4214 + r2 transaction. The receiver owns the lock, lease and recovery."""
 import hashlib
 import json
 import os
@@ -11,7 +11,7 @@ import tempfile
 from types import SimpleNamespace
 
 # The PC builder inserts the two part records, the pinned spec, module bytes
-# and the PX4212 changes here. The receiver verifies this entire installer
+# and the PX4214 changes here. The receiver verifies this entire installer
 # before run_path.
 # INSERT_RELEASE
 
@@ -29,10 +29,12 @@ OLD = link.TOOLS / 'nx4_grid8_v421_bsd'
 FIRST_R2 = link.TOOLS / 'nx4_grid8_r2_v1'
 PX429 = link.TOOLS / 'nx4_grid8_px429_v1'
 PX4211 = link.TOOLS / 'nx4_grid8_px4211_v1'
+PX4212 = link.TOOLS / 'nx4_grid8_px4212_v1'
 SELECTORS = {OLD: '85b8406933e90c3ea9612aa038f12ead5bc78529978221989b4b3ae56454e4d9',
              FIRST_R2: '11fde45715aad70a7fa187c10cbdf21059b73fcbe9b8fc3afa4f357c9af9f8c6',
              PX429: '5955c95fc375e1ab62bb34173da45cf2e69eafbe35791e5957818ea8433425dc',
-             PX4211: '77d9692c64686c95d152ff41805794aa9f2702fdda358fc74dbcb9f9527816e8'}
+             PX4211: '77d9692c64686c95d152ff41805794aa9f2702fdda358fc74dbcb9f9527816e8',
+             PX4212: '2a89b87a69a50f25d13ce951ed89e870b97033ec0c179b4ffd980bee45e893dd'}
 # The receiver extracts this installer under its root-only TemporaryDirectory
 # on CARROT_DATA. It removes that directory after commit or recovery.
 RETIRED = HERE / 'retired'
@@ -42,14 +44,13 @@ def superseded():
   # The only stores this release replaces, with their complete contents.
   # The PX421 host, camera plan, CCNC cache and LS2 are never listed here.
   split = link.PX421_STORE / link.NOO
-  first, px429, px4211 = (link.DATA / name for name in ('nx4-grid8-r2', 'nx4-grid8-px429', 'nx4-grid8-px4211'))
+  first, *newer = (link.DATA / name for name in ('nx4-grid8-r2', 'nx4-grid8-px429', 'nx4-grid8-px4211', 'nx4-grid8-px4212'))
   require(split == link.DATA / 'nx4-grid8-px421/springbock_noo_v8' and
-          link.STORE not in (first, px429, px4211, link.PX421_STORE), 'unknown retirement path')
+          link.STORE not in (first, *newer, link.PX421_STORE), 'unknown retirement path')
   link.trusted(link.PX421_STORE)
   return {split: {'nx4-manifest.json', 'runtime'},
           first: {'px420-source.json', 'runtime', 'cache', 'modules', 'prepared.json'},
-          px429: {'px421-source.json', 'runtime', 'cache', 'modules', 'prepared.json'},
-          px4211: {'px421-source.json', 'runtime', 'cache', 'modules', 'prepared.json'}}
+          **{path: {'px421-source.json', 'runtime', 'cache', 'modules', 'prepared.json'} for path in newer}}
 
 
 def check_superseded():
@@ -85,7 +86,7 @@ def hook(target, addon):
 
 
 def previous_hook(target):
-  return hook(target, PX4211)
+  return hook(target, PX4212)
 
 
 def verify_addon_source(folder):
@@ -112,7 +113,7 @@ def entrypoint():
   approved = {hook(target, addon): addon for addon in SELECTORS}
   current = SERVER.read_bytes()
   require(len({target, *approved}) == len(SELECTORS) + 1 and current in (target, *approved),
-          'requires an intact PX421, r2, PX429 or PX4211 installation')
+          'requires an intact PX421, r2, PX429, PX4211 or PX4212 installation')
   verify_previous_addon(original)
   if approved.get(current, OLD) != OLD:
     verify_addon_source(approved[current])
@@ -158,10 +159,14 @@ def copy_runtime(source, root, weights):
     require(hashlib.sha256(data).hexdigest() == expected, 'PX421 host changed: ' + name)
     data = replaced.get(name, data)
     for old, new in EDITS.get(name, ()):
-      require(data.count(old.encode()) == 1, 'PX4212 edit: ' + name)
+      require(data.count(old.encode()) == 1, 'PX4214 edit: ' + name)
       data = data.replace(old.encode(), new.encode())
-    require(hashlib.sha256(data).hexdigest() == final[name], 'PX4212 host: ' + name)
+    require(hashlib.sha256(data).hexdigest() == final[name], 'PX4214 host: ' + name)
     write(dest, data)
+  require(sorted(ADDED) == link.ADDED, 'PX4214 new modules')
+  for name, data in ADDED.items():
+    require(hashlib.sha256(data).hexdigest() == final[name], 'PX4214 host: ' + name)
+    write(runtime / name, data)
   # Flush intermediate directories as well as the individual file writes.
   for folder, _, _ in os.walk(runtime, topdown=False):
     base.sync(folder)
@@ -169,8 +174,8 @@ def copy_runtime(source, root, weights):
 
 
 def prepare(bundles, model, stamp):
-  require(model is None and not os.path.lexists(link.STORE), 'PX4212 prebuilt only')
-  require(shutil.disk_usage(link.DATA).free >= (2 << 30) + link.R2_BYTES + (32 << 20), 'insufficient space for separate PX4212 store')
+  require(model is None and not os.path.lexists(link.STORE), 'PX4214 prebuilt only')
+  require(shutil.disk_usage(link.DATA).free >= (2 << 30) + link.R2_BYTES + (32 << 20), 'insufficient space for separate PX4214 store')
   account = pwd.getpwnam('jetlink')
   require(account.pw_uid != 0, 'service account required')
   stopped(stamp)
@@ -198,7 +203,7 @@ def prepare(bundles, model, stamp):
                    extra_groups=os.getgrouplist('jetlink', account.pw_gid), check=True)
     stopped(stamp)
     link.check_gate()
-    require(not os.path.lexists(link.STORE), 'PX4212 store appeared')
+    require(not os.path.lexists(link.STORE), 'PX4214 store appeared')
     base.sync(root / 'cache/engines')
     base.sync(root / 'modules')
     base.sync(root / 'cache')
@@ -229,7 +234,7 @@ def install(action, stamp):
     for path, data in {**files, base.BACKUP: original}.items():
       if os.path.lexists(path):
         link.trusted(path)
-        require(path.read_bytes() == data, 'unrelated PX4212 edit')
+        require(path.read_bytes() == data, 'unrelated PX4214 edit')
       else:
         write(path, data, 0o600 if path == base.BACKUP else 0o644)
     verify_addon(files)
@@ -238,7 +243,7 @@ def install(action, stamp):
     stopped(stamp)
     link.check_gate()
     verify_addon(files)
-    require(SERVER.read_bytes() == target, 'PX4212 activation changed')
+    require(SERVER.read_bytes() == target, 'PX4214 activation changed')
     link.trusted(HERE)
     require(not os.path.lexists(RETIRED), 'unsafe retirement')
     # Never let the receiver's eventual recursive cleanup cross a nested

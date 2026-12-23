@@ -96,7 +96,10 @@ pub(super) fn interrupt(job: &mut Value) -> Result<(), Error> {
         return Ok(());
     }
     let comma = job.get(COMMA).get("phase");
-    if !comma.text_eq("staged") && !comma.text_eq("current") {
+    if !["staged", "current", super::offline_pull::SKIPPED]
+        .iter()
+        .any(|s| comma.text_eq(s))
+    {
         stop(job, COMMA, "failed")?;
     }
     let jetson = job.get(JETSON).get("phase");
@@ -607,6 +610,18 @@ mod tests {
         interrupt(&mut job).unwrap();
         assert!(job.get(COMMA).get("phase").text_eq("failed"));
         assert!(job.get(COMMA).get("percent").number_eq(99));
+        // An offline Pull never tried the comma, so it did not fail either.
+        update(
+            &mut job,
+            COMMA,
+            crate::tools::offline_pull::SKIPPED,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(job.get(COMMA).get("percent").number_eq(0));
+        interrupt(&mut job).unwrap();
+        assert!(job.get(COMMA).get("phase").text_eq("skipped"));
         assert!(job.get(JETSON).get("phase").text_eq("deferred"));
         start(&mut job, true).unwrap();
         update(&mut job, COMMA, "staged", 100, None).unwrap();

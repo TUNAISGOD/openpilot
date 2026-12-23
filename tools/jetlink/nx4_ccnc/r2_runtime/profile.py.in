@@ -1,21 +1,22 @@
 # Included in the signed selector before its entry point. No runtime dependency
 # on the updater, its private directory, the ONNX, or the bench directory.
 # PX421_STORE keeps the shared camera plan, the CCNC cache and the 4.2.1 host
-# for rollback. STORE holds one PX4212 host for both policies and the r2 plan.
+# for rollback. STORE holds one PX4214 host for both policies and the r2 plan.
 PX421_STORE = STORE
 READY_421 = READY
 READY_429 = 'tuna_nx4_grid8_v429_bsd'
 READY_4211 = 'tuna_nx4_grid8_v4211_bsd'
-READY = 'tuna_nx4_grid8_v4212_bsd'
-ADDON = TOOLS / 'nx4_grid8_px4212_v1'
-STORE = DATA / 'nx4-grid8-px4212'
+READY_4212 = 'tuna_nx4_grid8_v4212_bsd'
+READY = 'tuna_nx4_grid8_v4214_bsd'
+ADDON = TOOLS / 'nx4_grid8_px4214_v1'
+STORE = DATA / 'nx4-grid8-px4214'
 R2 = 'springbock_noo_v8_r2'
 # The installed v2 receiver calls live() for every WIRE entry, even on
 # ALREADY. Split NOO is only a migration source in this selector.
 del WIRE[NOO]
-WIRE[PX] = 'carrot_parallax_v4212_bsd'
-WIRE[R2] = 'carrot_springbock_noo_v8_r2_px4212_bsd'
-PROBES.update({PX: 'NX4_GRID8_PX4212_CCNC_OK', R2: 'NX4_GRID8_PX4212_R2_CCNC_OK', 'base': 'NX4_GRID8_PX4212_LS2_OK'})
+WIRE[PX] = 'carrot_parallax_v4214_bsd'
+WIRE[R2] = 'carrot_springbock_noo_v8_r2_px4214_bsd'
+PROBES.update({PX: 'NX4_GRID8_PX4214_CCNC_OK', R2: 'NX4_GRID8_PX4214_R2_CCNC_OK', 'base': 'NX4_GRID8_PX4214_LS2_OK'})
 R2_MODEL = '0e42a00ec008efcce119cbafecf3f4924102316671b2625ca919a4bf8f5ba030'
 R2_SIZE = 840876760
 R2_SPEC = '971d000842c000f152a1cf8d592e11c16b27ad74f2dfc66f4fda53e4b6aa1b23'
@@ -44,7 +45,8 @@ def source_files(manifest):
 
 def runtime_files(manifest):
   files = source_files(manifest)
-  require(OVERLAY.keys() <= files.keys(), 'PX4212 files')
+  # Only the new modules may be missing from the pinned 4.2.1 index.
+  require(OVERLAY.keys() - files.keys() == set(ADDED), 'PX4214 files')
   return {**files, **OVERLAY}
 
 
@@ -55,7 +57,7 @@ def host_marks(root, full):
   for name in ('turn.plan', 'curb.plan'):
     require(not os.path.lexists(runtime / LIB / name), 'unexpected split engine')
   if full:
-    require(inventory(runtime) == files, 'PX4212 runtime changed')
+    require(inventory(runtime) == files, 'PX4214 runtime changed')
     for path in runtime.rglob('*'):
       trusted(path)
   # The same inode/size/ctime check as PX421, extended to every copied file.
@@ -68,7 +70,7 @@ def host_marks(root, full):
 
 
 def check_previous(full):
-  # The verified 4.2.1 installation. Its plan is also the PX4212 camera plan.
+  # The verified 4.2.1 installation. Its plan is also the PX4214 camera plan.
   check_cache(PX421_STORE, PX, full=full)
   if full:
     check_runtime(PX421_STORE, PX)
@@ -78,7 +80,7 @@ def validate_host(root, full):
   for path in (root, root / 'prepared.json'):
     trusted(path)
   proof = json.loads((root / 'prepared.json').read_bytes())
-  require(proof['runtime'] == host_marks(root, full), 'PX4212 runtime changed')
+  require(proof['runtime'] == host_marks(root, full), 'PX4214 runtime changed')
 
 
 def validate_r2(root, full):

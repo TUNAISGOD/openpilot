@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use std::{
     net::Ipv4Addr,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -89,18 +89,35 @@ struct Release {
     files: [Asset; 3],
 }
 
+#[cfg(not(test))]
+fn root() -> PathBuf {
+    ROOT.into()
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn root() -> PathBuf {
+    TEST_ROOT
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| ROOT.into())
+}
+
 pub(super) fn paired() -> bool {
-    Path::new(ROOT).join("enabled").is_file()
+    root().join("enabled").is_file()
 }
 
 /// First serial and exact part sizes of an r2 release.
 fn r2_parts(version: &str) -> Option<(i32, [u64; 2])> {
     match version {
         "42102" => Some((3, [395_003_414; 2])),
-        // The second part ends with the 3,276,662-byte PX weights.
+        // The second part ends with the PX weights: 3,276,662 bytes, or
+        // 4,656,038 bytes from V4.2.14 on.
         "42902" => Some((4, [395_003_414, 398_280_076])),
         "421102" => Some((5, [395_003_414, 398_280_076])),
         "421202" => Some((6, [395_003_414, 398_280_076])),
+        "421402" => Some((7, [395_003_414, 399_659_452])),
         _ => None,
     }
 }
@@ -296,6 +313,43 @@ async fn download_status(
     }
 }
 
+/// One file may take this long in one Pull. A later Pull goes on from there.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(3600);
+/// Fewer new bytes than this count as an attempt without progress.
+const PROGRESS: u64 = 1 << 20;
+const STALLS: u32 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Resume,
+    Restart,
+    Stop,
+}
+
+/// What follows a failed curl run that left `now` bytes of `before`. A slow or
+/// dropped link goes on from the partial file while data still arrives.
+fn after_failure(code: Option<i32>, before: u64, now: u64, stalls: &mut u32) -> Next {
+    match code {
+        // Retry from zero only when the server refuses to resume the transfer.
+        Some(33 | 36) if before > 0 => Next::Restart,
+        // Resolve, connect, partial file, timeout, TLS, empty reply, send,
+        // receive, HTTP/2 stream.
+        Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => {
+            if now >= before.saturating_add(PROGRESS) {
+                *stalls = 0;
+            } else {
+                *stalls += 1;
+            }
+            if *stalls < STALLS {
+                Next::Resume
+            } else {
+                Next::Stop
+            }
+        }
+        _ => Next::Stop,
+    }
+}
+
 /// Downloads stay below [`DOWNLOADED`]. From there on Park is mandatory.
 fn download_percent(bytes: u64, total: u64) -> u64 {
     5 + scaled(bytes, total, DOWNLOADED - 6)
@@ -308,7 +362,7 @@ async fn asset(
     prepared: u64,
     total: u64,
 ) -> Check<tokio::fs::File> {
-    let dir = Path::new(ROOT).join("cache");
+    let dir = root().join("cache");
     let path = dir.join(&a.sha256);
     let start = download_percent(prepared, total);
     let end = download_percent(prepared + a.size, total);
@@ -338,7 +392,11 @@ async fn asset(
         "https://github.com/TUNAISGOD/openpilot/releases/download/nx4-jetson-{serial}/{}",
         a.name
     );
-    loop {
+    let started = Instant::now();
+    let mut stalls = 0;
+    let mut restarted = false;
+    // A failed run can still have received the last byte.
+    while existing < a.size {
         let resume = existing > 0;
         let progress = |bytes| {
             let percent = start + scaled(bytes, a.size, (end - start) * 9 / 10);
@@ -372,13 +430,30 @@ async fn asset(
             break;
         }
         let code = status.code();
-        // Retry from zero only when the server refuses to resume the transfer.
-        if resume && matches!(code, Some(33 | 36)) {
-            tokio::fs::remove_file(&tmp).await.map_err(|_| PACKAGE)?;
-            existing = 0;
-            continue;
-        }
+        let before = existing;
+        existing = partial_size(&tmp, a.size).await?;
         let detail = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        match after_failure(code, before, existing, &mut stalls) {
+            Next::Restart if !restarted => {
+                restarted = true;
+                if existing > 0 {
+                    tokio::fs::remove_file(&tmp).await.map_err(|_| PACKAGE)?;
+                }
+                existing = 0;
+                continue;
+            }
+            Next::Resume if started.elapsed() < DOWNLOAD_LIMIT => {
+                let _ = ctx.append(&format!(
+                    "Jetson · {} 연결 끊김(curl 종료 {detail}), {:.1}/{:.1} MB부터 이어받는 중\n",
+                    a.name,
+                    existing as f64 / 1e6,
+                    a.size as f64 / 1e6
+                ));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            _ => {}
+        }
         let _ = ctx.append(&format!(
             "Jetson · {} 다운로드 실패(curl 종료 {detail}), 다음 재시도 시 이어받기\n",
             a.name
@@ -422,8 +497,59 @@ async fn prune_cache(dir: &Path, keep: &[Asset]) {
     }
 }
 
+/// An installed release needs its files no longer. Any other file stays: a PC
+/// may already have stored the next release.
+async fn forget(dir: &Path, installed: &[Asset]) {
+    for a in installed {
+        for name in [a.sha256.clone(), format!("{}.part", a.sha256)] {
+            let _ = tokio::fs::remove_file(dir.join(name)).await;
+        }
+    }
+}
+
+/// How many files of the release in `target` are stored and verified, and
+/// whether anything of it is stored at all. Never uses the network. `None`:
+/// `target` has no usable release list.
+pub(super) async fn stored(ctx: &Context, target: &str) -> Option<(usize, bool)> {
+    let (_, release, _) = manifest(ctx, target).await.ok()?;
+    let dir = root().join("cache");
+    if !tokio::fs::symlink_metadata(&dir)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Some((0, false));
+    }
+    let (mut ready, mut any) = (0, false);
+    for a in &release.files {
+        if *ctx.runner.stopped.borrow() {
+            return None;
+        }
+        // asset() also takes a complete file that was not renamed yet.
+        for name in [a.sha256.clone(), format!("{}.part", a.sha256)] {
+            let path = dir.join(name);
+            any |= path.exists();
+            if verified(&path, a).await.is_ok() {
+                ready += 1;
+                break;
+            }
+        }
+    }
+    Some((ready, any))
+}
+
+/// Sizes of the opened files of the release in `target`.
+#[cfg(test)]
+pub(super) async fn prepared(ctx: &Context, target: &str) -> Check<Vec<u64>> {
+    let (_, release, _) = manifest(ctx, target).await?;
+    let mut sizes = Vec::new();
+    for file in prepare_all(ctx, &release).await? {
+        sizes.push(file.metadata().await.map_err(|_| PACKAGE)?.len());
+    }
+    Ok(sizes)
+}
+
 async fn prepare_all(ctx: &Context, r: &Release) -> Check<Vec<tokio::fs::File>> {
-    let dir = Path::new(ROOT).join("cache");
+    let dir = root().join("cache");
     tokio::fs::create_dir_all(&dir).await.map_err(|_| PACKAGE)?;
     if !tokio::fs::symlink_metadata(&dir)
         .await
@@ -705,12 +831,8 @@ fn installation_allowed(started_parked: bool, parked_now: bool) -> bool {
     started_parked && parked_now
 }
 
-async fn run_checked(
-    ctx: &Context,
-    target: &str,
-    started_parked: bool,
-    updated: &mut bool,
-) -> Check<Outcome> {
+/// The release list of the commit, as signed, and its signature.
+async fn manifest(ctx: &Context, target: &str) -> Check<(String, Release, String)> {
     if target.len() != 40
         || !target
             .bytes()
@@ -748,6 +870,16 @@ async fn run_checked(
             return Err(INVALID);
         }
     }
+    Ok((raw, release, sig))
+}
+
+async fn run_checked(
+    ctx: &Context,
+    target: &str,
+    started_parked: bool,
+    updated: &mut bool,
+) -> Check<Outcome> {
+    let (raw, release, sig) = manifest(ctx, target).await?;
     let live = Live {
         ctx,
         raw: &raw,
@@ -756,7 +888,7 @@ async fn run_checked(
     };
     let result = flow(&live, started_parked, updated).await;
     if result.is_ok() {
-        prune_cache(&Path::new(ROOT).join("cache"), &[]).await;
+        forget(&root().join("cache"), &release.files).await;
     }
     result
 }
@@ -1574,9 +1706,53 @@ mod tests {
         let mut data = Vec::new();
         file.read_to_end(&mut data).await.unwrap();
         assert_eq!(data, bytes);
+        // Installed: its files go, the next release stored by a PC stays.
+        let next = [&stale, &dir.path().join("e".repeat(64))];
+        for path in next {
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(&tmp, bytes).unwrap();
+        forget(dir.path(), std::slice::from_ref(&asset)).await;
+        assert!(!path.exists() && !tmp.exists());
+        assert!(next.iter().all(|path| path.exists()));
         prune_cache(dir.path(), &[]).await;
-        assert!(!path.exists());
+        assert!(!next.iter().any(|path| path.exists()));
         assert_eq!(std::fs::read(&other).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_slow_or_dropped_download_goes_on_while_data_arrives() {
+        const MB: u64 = 1_000_000;
+        // 395 MB at 100 kB/s: ten minutes end each run, none of them stalls.
+        let (mut size, mut runs, mut stalls) = (0, 0, 0);
+        while size < 395 * MB {
+            let now = size + 60 * MB;
+            assert_eq!(
+                after_failure(Some(28), size, now, &mut stalls),
+                Next::Resume
+            );
+            (size, runs) = (now, runs + 1);
+        }
+        assert_eq!((runs, stalls), (7, 0));
+        // Drops without data end the Pull, and new data starts the count again.
+        for code in [6, 7, 18, 28, 35, 52, 55, 56, 92] {
+            let mut stalls = 0;
+            let mut next = |now| after_failure(Some(code), 5 * MB, now, &mut stalls);
+            assert_eq!(next(5 * MB), Next::Resume);
+            assert_eq!(next(5 * MB + 9), Next::Resume);
+            assert_eq!(next(7 * MB), Next::Resume);
+            assert_eq!(next(5 * MB), Next::Resume);
+            assert_eq!(next(5 * MB), Next::Resume);
+            assert_eq!(next(5 * MB), Next::Stop);
+        }
+        // A refused resume, then an answer that waiting does not change.
+        for code in [33, 36] {
+            assert_eq!(after_failure(Some(code), MB, MB, &mut 0), Next::Restart);
+            assert_eq!(after_failure(Some(code), 0, 0, &mut 0), Next::Stop);
+        }
+        for code in [None, Some(22), Some(23), Some(60), Some(63)] {
+            assert_eq!(after_failure(code, 0, 9 * MB, &mut 0), Next::Stop);
+        }
     }
 
     #[test]
@@ -1674,22 +1850,27 @@ mod tests {
     }
 
     #[test]
-    fn px429_to_px4212_releases_require_exact_parts_and_their_serial() {
-        for (version, serial) in [("px42902", 4), ("px421102", 5), ("px421202", 6)] {
-            check_weighted_release(version, serial);
+    fn px429_to_px4214_releases_require_exact_parts_and_their_serial() {
+        for (version, serial, second) in [
+            ("px42902", 4, 398_280_076),
+            ("px421102", 5, 398_280_076),
+            ("px421202", 6, 398_280_076),
+            ("px421402", 7, 399_659_452),
+        ] {
+            check_weighted_release(version, serial, second);
         }
-        // The staged list is the signed serial 6 release.
+        // The staged list is the signed serial 7 release.
         let raw = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
         let release = parse(raw).unwrap();
-        assert_eq!(release.serial, 6);
-        assert_eq!(release.files[2].name, "nx4-noo-px421202.tar.gz");
+        assert_eq!(release.serial, 7);
+        assert_eq!(release.files[2].name, "nx4-noo-px421402.tar.gz");
         assert!(signed_r2(&release));
     }
 
-    fn check_weighted_release(version: &str, serial: i32) {
+    fn check_weighted_release(version: &str, serial: i32, second: i64) {
         let mut data: serde_json::Value = serde_json::from_str(V1).unwrap();
         data["serial"] = serial.into();
-        for (i, size) in [(1, 395_003_414), (2, 398_280_076)] {
+        for (i, size) in [(1, 395_003_414), (2, second)] {
             let part = &mut data["files"][i];
             part["name"] = part["name"]
                 .as_str()
@@ -1701,9 +1882,11 @@ mod tests {
         assert!(signed_r2(&parse(&data.to_string()).unwrap()));
         for (path, bad) in [
             ("/serial", i64::from(serial) - 1),
-            ("/files/1/size", 398_280_076),
+            ("/files/1/size", second),
             ("/files/2/size", 395_003_414),
-            ("/files/2/size", 398_280_077),
+            // The weights size of the other generation.
+            ("/files/2/size", 398_280_076 + 399_659_452 - second),
+            ("/files/2/size", second + 1),
         ] {
             let mut data = data.clone();
             *data.pointer_mut(path).unwrap() = bad.into();

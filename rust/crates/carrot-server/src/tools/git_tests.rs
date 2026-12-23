@@ -2,7 +2,10 @@
 //! download, and AGNOS 20.8's post-checkout hook without git-lfs.
 use super::{
     config::{Config, Paths},
-    context::Reply,
+    context::{Context, Reply},
+    jetson_pull,
+    jobs::Store,
+    runner::Runner,
     service::Service,
 };
 use crate::Value;
@@ -11,6 +14,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::Arc,
 };
 
 const OTHERS: [&str; 3] = ["feature", "heavy", "group/one"];
@@ -95,11 +99,11 @@ fn executable(path: &Path, text: &str) {
 }
 
 impl Fixture {
-    async fn tool(&self, body: serde_json::Value) -> Reply {
+    fn config(&self) -> Config {
         let path = |name: &str| self.root.path().join(name);
         let launcher = std::env::current_exe().unwrap();
         let launcher = launcher.parent().unwrap().parent().unwrap();
-        let service = Service::new(Config {
+        Config {
             paths: Paths {
                 repository: self.device.clone(),
                 lock: path("lock"),
@@ -114,7 +118,10 @@ impl Fixture {
             params: None,
             git_status: None,
             auto_update: None,
-        });
+        }
+    }
+    async fn tool(&self, body: serde_json::Value) -> Reply {
+        let service = Service::new(self.config());
         // Another test that starts a process at this moment holds a copy of
         // the lock's descriptor until its exec.
         for _ in 0..100 {
@@ -555,4 +562,273 @@ async fn a_fresh_shallow_lock_still_stops_the_branch_list() {
     assert_eq!(reply.status, 409);
     assert!(reply.value.get("error_code").text_eq("GIT_BUSY"));
     assert!(lock.exists());
+}
+
+/// The Carrot Web button for a paired Jetson, with a small signed release.
+struct Jetson {
+    f: Fixture,
+    files: Vec<PathBuf>,
+}
+const SPEC: &str = "tools/jetlink/nx4_ccnc/jetson-release.json";
+const OFFLINE: &str = "오프라인(GitHub 연결 불가)";
+const NOT_READY: &str = "3개만 검증되었습니다";
+/// Nothing listens on this port.
+const REFUSED: &str = "https://127.0.0.1:1/openpilot.git";
+
+impl Jetson {
+    /// The device's HEAD has the release and all of its files are stored.
+    async fn new() -> Self {
+        let f = fixture(true);
+        let root = f.root.path().join("jetson-pull");
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("enabled"), "").unwrap();
+        let mut files = Vec::new();
+        let mut list = Vec::new();
+        for name in [
+            "grid8-timing.tar",
+            "nx4-parallax-px999999.tar.gz",
+            "nx4-noo-px999999.tar.gz",
+        ] {
+            use sha2::Digest;
+            let sha256 = hex::encode(sha2::Sha256::digest(name));
+            let path = root.join("cache").join(&sha256);
+            fs::write(&path, name).unwrap();
+            list.push(serde_json::json!({"name": name, "size": name.len(), "sha256": sha256}));
+            files.push(path);
+        }
+        let list = serde_json::json!({"target": "nx4-jetson-grid8-v2", "serial": 7, "files": list});
+        let spec = f.seed.join(SPEC);
+        git(&f.seed, &["switch", "-q", "TUNA-RUST"]);
+        fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        fs::write(&spec, list.to_string()).unwrap();
+        fs::write(spec.with_extension("json.sig"), "a".repeat(128)).unwrap();
+        commit(&f.seed, "jetson");
+        ok(&f.pull().await);
+        jetson_pull::TEST_ROOT.set(Some(root));
+        Self { f, files }
+    }
+    fn remote(&self, url: &str) {
+        git(&self.f.device, &["remote", "set-url", "origin", url]);
+    }
+    /// The finished job of a manual Pull. HEAD and its remote ref never move.
+    async fn pull(&self) -> Value {
+        let refs = ["rev-parse", "HEAD", "refs/remotes/origin/TUNA-RUST"];
+        let before = git(&self.f.device, &refs);
+        for _ in 0..100 {
+            let body = r#"{"action": "git_pull", "jetson_update": true}"#;
+            let service = Service::new(self.f.config());
+            let started = service.start(Value::parse(body).unwrap()).unwrap();
+            let id = started.value.get("job_id").string().unwrap();
+            let job = loop {
+                let job = service.jobs.get(&id).unwrap().unwrap();
+                if job.get("done").truth() {
+                    break job;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            let error = job.get("error").string().unwrap_or_default();
+            // See Fixture::tool.
+            if !error.starts_with("Build or another Git operation") {
+                assert_eq!(git(&self.f.device, &refs), before);
+                return job;
+            }
+        }
+        panic!("the repository lock stays held");
+    }
+    /// The Pull failed with this Git error and never reached the Jetson step.
+    #[track_caller]
+    fn refused(job: &Value, error: &str) -> String {
+        let log = job.get("log").string().unwrap();
+        assert!(job.get("status").text_eq("failed"), "{log}");
+        let result = job.get("result");
+        assert!(!result.get("ok").truth());
+        for key in ["comma_offline", "staged", "jetson_update"] {
+            assert!(!result.has(key), "{key}");
+        }
+        let shown = job.get("error").string().unwrap_or_default();
+        assert!(shown.contains(error), "{shown}");
+        assert!(!log.contains(OFFLINE), "{log}");
+        assert!(job.get("comma_update").get("phase").text_eq("failed"));
+        assert!(job.get("jetson_progress").get("phase").text_eq("deferred"));
+        log
+    }
+}
+
+/// Answers every request with this HTTP status.
+fn http(status: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/openpilot.git", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_offline_pull_skips_git_and_goes_on_with_the_stored_jetson_release() {
+    let j = Jetson::new().await;
+    for url in [
+        REFUSED.to_owned(),
+        "https://offline.invalid/openpilot.git".to_owned(),
+        http("503 Service Unavailable"),
+    ] {
+        j.remote(&url);
+        let job = j.pull().await;
+        let log = job.get("log").string().unwrap();
+        assert!(job.get("status").text_eq("done"), "{log}");
+        assert!(log.contains(OFFLINE), "{log}");
+        assert!(log.contains("전에 준비한 업데이트"), "{log}");
+        let result = job.get("result");
+        assert!(result.get("comma_offline").truth());
+        for key in ["staged", "reboot_required"] {
+            assert!(matches!(result.get(key), Value::Bool(false)), "{key}");
+        }
+        for key in ["staged_commit", "update_summary"] {
+            assert!(!result.has(key), "{key}");
+        }
+        assert!(result.get("summary_key").text_eq("git_result_pull_offline"));
+        assert!(job.get("comma_update").get("phase").text_eq("skipped"));
+        // No parked car and no JetlinkMode 0 here: its own gates still refuse.
+        assert!(result.get("jetson_pending").truth());
+        assert!(log.contains("Jetson 보류 사유: JetlinkMode!=0"), "{log}");
+        assert!(job.get("jetson_progress").get("phase").text_eq("deferred"));
+        assert!(j.files.iter().all(|path| path.exists()));
+    }
+    // The version that runs is HEAD: nothing waits for a reboot.
+    let marker = j.f.device.join("rust/.device-built");
+    fs::write(&marker, format!("{}\n", j.f.head())).unwrap();
+    let log = j.pull().await.get("log").string().unwrap();
+    assert!(log.contains(OFFLINE) && !log.contains("전에 준비한 업데이트"));
+    // Only the button does this.
+    assert!(!j.f.pull().await.value.get("ok").truth());
+}
+
+#[tokio::test]
+async fn the_jetson_step_takes_the_stored_files_without_a_download() {
+    let j = Jetson::new().await;
+    // The last byte arrived, the rename did not happen.
+    let part = j.files[1].with_extension("part");
+    fs::rename(&j.files[1], &part).unwrap();
+    let config = Arc::new(j.f.config());
+    let jobs = Store::new(config.paths.history.clone());
+    let id = jobs
+        .create(Value::text("git_pull"), Value::object([]), None)
+        .unwrap();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let context = Context {
+        jobs: Arc::clone(&jobs),
+        id: Some(id.clone()),
+        runner: Runner {
+            repository: config.paths.repository.clone(),
+            launcher: config.paths.launcher.clone(),
+            lock: None,
+            stopped,
+        },
+        config,
+    };
+    let head = j.f.head();
+    assert_eq!(jetson_pull::stored(&context, &head).await, Some((3, true)));
+    let sizes = jetson_pull::prepared(&context, &head).await.unwrap();
+    assert_eq!(sizes, [16, 28, 23]);
+    assert!(j.files[1].exists() && !part.exists());
+    let log = jobs.get(&id).unwrap().unwrap().get("log").string().unwrap();
+    assert!(!log.contains("curl"), "{log}");
+}
+
+#[tokio::test]
+async fn an_incomplete_or_unusable_store_keeps_the_git_error() {
+    let j = Jetson::new().await;
+    j.remote(REFUSED);
+    let bytes = fs::read(&j.files[2]).unwrap();
+    let error = "unable to access";
+    // Missing, unfinished, another file of the same size, a link.
+    fs::remove_file(&j.files[2]).unwrap();
+    assert!(Jetson::refused(&j.pull().await, error).contains("2/3개"));
+    let part = j.files[2].with_extension("part");
+    fs::write(&part, &bytes[..5]).unwrap();
+    assert!(Jetson::refused(&j.pull().await, error).contains(NOT_READY));
+    assert_eq!(fs::read(&part).unwrap(), bytes[..5], "kept for a resume");
+    fs::write(&j.files[2], vec![b'x'; bytes.len()]).unwrap();
+    assert!(Jetson::refused(&j.pull().await, error).contains(NOT_READY));
+    let other = j.f.root.path().join("other");
+    fs::write(&other, &bytes).unwrap();
+    fs::remove_file(&j.files[2]).unwrap();
+    std::os::unix::fs::symlink(&other, &j.files[2]).unwrap();
+    assert!(Jetson::refused(&j.pull().await, error).contains(NOT_READY));
+    // Nothing stored says nothing about the store.
+    let cache = j.files[0].parent().unwrap();
+    fs::remove_dir_all(cache).unwrap();
+    assert!(!Jetson::refused(&j.pull().await, error).contains(NOT_READY));
+
+    // Complete files, but HEAD's list or its signature is unusable.
+    for (name, text) in [(SPEC, "{}"), (&format!("{SPEC}.sig"), "unsigned")] {
+        let j = Jetson::new().await;
+        fs::write(j.f.seed.join(name), text).unwrap();
+        j.f.advance("TUNA-RUST", "unusable");
+        ok(&j.f.pull().await);
+        j.remote(REFUSED);
+        assert!(!Jetson::refused(&j.pull().await, error).contains(NOT_READY));
+    }
+    // Not paired.
+    let j = Jetson::new().await;
+    j.remote(REFUSED);
+    fs::remove_file(j.f.root.path().join("jetson-pull/enabled")).unwrap();
+    let job = j.pull().await;
+    assert!(!job.get("result").get("ok").truth());
+    assert!(!job.get("log").string().unwrap().contains(OFFLINE));
+}
+
+#[tokio::test]
+async fn a_git_error_is_not_bypassed_by_a_complete_store() {
+    let j = Jetson::new().await;
+    // The server answers, or the remote itself is wrong.
+    for (url, error) in [
+        (http("403 Forbidden"), "403"),
+        (http("404 Not Found"), "not found"),
+        ("file:///nonexistent.git".to_owned(), "nonexistent.git"),
+    ] {
+        j.remote(&url);
+        Jetson::refused(&j.pull().await, error);
+    }
+    // Another Git operation holds the repository.
+    let lock = j.f.device.join(".git/shallow.lock");
+    j.remote(REFUSED);
+    fs::write(&lock, "").unwrap();
+    let job = j.pull().await;
+    Jetson::refused(&job, "");
+    assert!(job.get("error_code").text_eq("GIT_BUSY"));
+    fs::remove_file(&lock).unwrap();
+
+    // A commit that no server has: refused online, and offline as well.
+    let url = format!("file://{}", j.f.seed.display());
+    commit(&j.f.device, "local");
+    j.remote(&url);
+    Jetson::refused(&j.pull().await, "Cannot fast-forward");
+    j.remote(REFUSED);
+    let log = Jetson::refused(&j.pull().await, "unable to access");
+    assert!(
+        log.contains("마지막으로 확인한 원격 브랜치에 없습니다"),
+        "{log}"
+    );
+    // Behind the last known branch is a normal device.
+    git(
+        &j.f.device,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "reset",
+            "-q",
+            "--hard",
+            "HEAD~1",
+        ],
+    );
+    assert!(j.pull().await.get("result").get("comma_offline").truth());
 }

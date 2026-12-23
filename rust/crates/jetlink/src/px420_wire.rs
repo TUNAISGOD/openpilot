@@ -1,5 +1,5 @@
 //! Jetlink v2 Grid8 codec. The r2 graph is distinct from the two split policies.
-//! Standalone PX V4.2.12 (e24ba687d) and the original split NOO v8 (97bd415b4).
+//! Standalone PX V4.2.14 (32af7d9ef) and the original split NOO v8 (97bd415b4).
 //! Run independently with rustc --edition=2021 --test px420_wire.rs.
 
 pub const MODEL_SHA: &str = "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9";
@@ -18,14 +18,16 @@ pub(crate) const PX407_SOURCE: &str = "4118bbfde0cc1e13729d9d25672e9e75acd39d21"
 pub(crate) const NOO407_SOURCE: &str = "70aafcf42002c02c6d75364876b08ebaa63cc92a";
 pub(crate) const PX420_SOURCE: &str = "6d4f9e6f251c6a53c878c83699210269f408e822";
 pub(crate) const R2_PX420_SOURCE: &str = "8259e3e08d88c8cd92d128e48feec5351acb3869";
-/// Saved choices for the previous weights. They never select a V4.2.12 policy.
-pub(crate) const SUPERSEDED: [&str; 6] = [
+/// Saved choices for the previous weights. They never select a V4.2.14 policy.
+pub(crate) const SUPERSEDED: [&str; 8] = [
     "carrot_parallax_v421_bsd",
     "carrot_springbock_noo_v8_r2_px420_bsd",
     "carrot_parallax_v429_bsd",
     "carrot_springbock_noo_v8_r2_px429_bsd",
     "carrot_parallax_v4211_bsd",
     "carrot_springbock_noo_v8_r2_px4211_bsd",
+    "carrot_parallax_v4212_bsd",
+    "carrot_springbock_noo_v8_r2_px4212_bsd",
 ];
 pub const BASE: usize = 12;
 pub const MOTION: usize = 10 + 1 + 6400 + 16 * 128 + 16;
@@ -81,8 +83,8 @@ impl Profile {
 
     pub const fn source(self) -> &'static str {
         match self {
-            // Both share the pinned 4.2.1 host. Only its PX weights and records
-            // are V4.2.12, which the versioned capability identifies.
+            // Both share the pinned 4.2.1 host. Its PX weights, records and unused
+            // map input are V4.2.14, which the versioned capability identifies.
             Self::Px421 | Self::NooV8R2 => "a13462183fecceab35199ae8169fa4d896ede6a1",
             Self::NooV8 => "8259e3e08d88c8cd92d128e48feec5351acb3869",
         }
@@ -90,9 +92,9 @@ impl Profile {
 
     pub const fn capability(self) -> &'static str {
         match self {
-            Self::Px421 => "carrot_parallax_v4212_bsd",
+            Self::Px421 => "carrot_parallax_v4214_bsd",
             Self::NooV8 => "carrot_springbock_noo_v8_px420_bsd",
-            Self::NooV8R2 => "carrot_springbock_noo_v8_r2_px4212_bsd",
+            Self::NooV8R2 => "carrot_springbock_noo_v8_r2_px4214_bsd",
         }
     }
 
@@ -549,10 +551,14 @@ mod tests {
                 ("carrot_parallax_v429_bsd", SPEC_SHA),
                 ("carrot_parallax_v4210_bsd", SPEC_SHA),
                 ("carrot_parallax_v4211_bsd", SPEC_SHA),
+                ("carrot_parallax_v4212_bsd", SPEC_SHA),
+                ("carrot_parallax_v4213_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px421_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px429_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px4211_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px4212_bsd", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px4213_bsd", SPEC_SHA),
+                ("carrot_springbock_noo_v8_px4214_bsd", SPEC_SHA),
                 ("carrot_springbock_noo_v8_px407_3", SPEC_SHA),
                 (a.capability(), "wrong"),
             ] {
@@ -613,11 +619,11 @@ mod tests {
     fn bsd_signal_word_survives_px421_and_original_noo_map_transitions() {
         assert_eq!(Px421.id(), "parallax421");
         assert_eq!(NooV8.id(), "springbock_noo_v8");
-        assert_eq!(Px421.capability(), "carrot_parallax_v4212_bsd");
+        assert_eq!(Px421.capability(), "carrot_parallax_v4214_bsd");
         assert_eq!(NooV8.capability(), "carrot_springbock_noo_v8_px420_bsd");
         assert_eq!(
             NooV8R2.capability(),
-            "carrot_springbock_noo_v8_r2_px4212_bsd"
+            "carrot_springbock_noo_v8_r2_px4214_bsd"
         );
         for old in SUPERSEDED {
             assert!(Profile::ALL.iter().all(|p| p.capability() != old));

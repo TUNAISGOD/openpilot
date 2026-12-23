@@ -609,7 +609,7 @@ mod tests {
             assert_eq!(release["model"]["sha256"], PARALLAX_SHA);
             assert_eq!(release["bundle"]["sha256"], sha);
         }
-        // V4.2.12 replaces weights on the 4.2.1 host for both current policies.
+        // V4.2.14 replaces weights on the 4.2.1 host for both current policies.
         assert_eq!(Grid8::NooV8R2.source(), Grid8::Px421.source());
     }
 

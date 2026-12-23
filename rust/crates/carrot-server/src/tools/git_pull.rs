@@ -1,5 +1,6 @@
 use super::{
     context::{Context, Reply},
+    offline_pull,
     pull_progress::{self, COMMA, JETSON},
     runner::{Completed, Failure},
 };
@@ -24,6 +25,15 @@ pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failur
     }
     let (prepared, target) = context.prepare_pull().await?;
     if prepared.code != 0 {
+        if manual && super::jetson_pull::paired() && offline_pull::unreachable(&prepared.output) {
+            if let Some(head) = offline_pull::ready(context).await? {
+                let root = &context.config.paths.repository;
+                let waiting = !comma_current(root, &head, &head).await;
+                let mut reply = offline_pull::begin(context, waiting)?;
+                update_jetson(context, &mut reply, &head, started_parked).await?;
+                return Ok(reply);
+            }
+        }
         return context.result(prepared, None);
     }
     let before = context.git(&["rev-parse", "HEAD"], 15, false).await?;
@@ -94,27 +104,37 @@ pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failur
     if ok && manual && !super::jetson_pull::paired() {
         context.pull_progress(JETSON, "unpaired", 0, None);
     } else if ok && manual {
-        context.pull_progress(JETSON, "checking", 1, None);
-        let result = super::jetson_pull::run(context, target.trim(), started_parked).await;
-        let status = match result {
-            Ok((phase, message)) => {
-                context.pull_progress(JETSON, phase, 100, None);
-                message
-            }
-            Err((phase, message)) => {
-                context.pull_progress(JETSON, phase, 0, None);
-                message
-            }
-        };
-        context.append(&format!("\nJetson: {status}\n"))?;
-        set(&mut reply.value, "jetson_update", Value::text(status))?;
-        set(
-            &mut reply.value,
-            "jetson_pending",
-            Value::Bool(result.is_err()),
-        )?;
+        update_jetson(context, &mut reply, target.trim(), started_parked).await?;
     }
     Ok(reply)
+}
+
+async fn update_jetson(
+    context: &Context,
+    reply: &mut Reply,
+    target: &str,
+    started_parked: bool,
+) -> Result<(), Failure> {
+    context.pull_progress(JETSON, "checking", 1, None);
+    let result = super::jetson_pull::run(context, target, started_parked).await;
+    let status = match result {
+        Ok((phase, message)) => {
+            context.pull_progress(JETSON, phase, 100, None);
+            message
+        }
+        Err((phase, message)) => {
+            context.pull_progress(JETSON, phase, 0, None);
+            message
+        }
+    };
+    context.append(&format!("\nJetson: {status}\n"))?;
+    set(&mut reply.value, "jetson_update", Value::text(status))?;
+    set(
+        &mut reply.value,
+        "jetson_pending",
+        Value::Bool(result.is_err()),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

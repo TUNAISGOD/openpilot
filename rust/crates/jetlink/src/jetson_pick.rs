@@ -65,11 +65,11 @@ pub const PARALLAX_ID: &str = "parallax-personal-v3104";
 pub const PARALLAX_NAME: &str = "Parallax Personal 3.10.4";
 pub const PARALLAX_SHA: &str = crate::px420_wire::MODEL_SHA;
 pub const PARALLAX421_ID: &str = crate::px420_wire::Profile::Px421.id();
-/// The id is a stable selection key. The current weights are V4.2.12.
-pub const PARALLAX421_NAME: &str = "Parallax V4.2.12";
+/// The id is a stable selection key. The current weights are V4.2.14.
+pub const PARALLAX421_NAME: &str = "Parallax V4.2.14";
 pub const NOO_V8_ID: &str = crate::px420_wire::Profile::NooV8.id();
 pub const R2_ID: &str = crate::px420_wire::Profile::NooV8R2.id();
-pub const R2_NAME: &str = "Springbock NOO v8 r2 (PX V4.2.12)";
+pub const R2_NAME: &str = "Springbock NOO v8 r2 (PX V4.2.14)";
 pub const R2_SHA: &str = crate::px420_wire::R2_MODEL_SHA;
 pub(crate) const R2_SPEC: &[u8] = include_bytes!("../data/springbock_r2.json");
 pub const NOO_V8_NAME: &str = "Springbock NOO v8";

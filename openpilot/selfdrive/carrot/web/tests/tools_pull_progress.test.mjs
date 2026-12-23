@@ -46,6 +46,29 @@ test("no reboot advice for current versions, no success for interrupted reconnec
   assert.equal(interrupted.canRetry, false);
 });
 
+test("an offline Pull shows the comma as not checked, never as current, updated or failed", () => {
+  const skipped = { phase: "skipped", percent: 0 };
+  for (const [lang, status] of [["ko", /오프라인/], ["en", /not checked/], ["zh", /离线/]]) {
+    const view = pullView({ done: true, result: { ok: true, comma_offline: true }, comma_update: skipped,
+      jetson_progress: { phase: "done" } }, lang);
+    const [comma, jetson] = view.devices;
+    assert.match(comma.status, status);
+    assert.deepEqual([comma.phase, comma.state, comma.percent], ["skipped", "idle", null]);
+    assert.equal(jetson.percent, 100);
+    assert.equal(view.canRetry, false);
+    assert.match(view.note, /COMMA4/);
+    assert.doesNotMatch(view.note, /재부팅|reboot|重启/i);
+  }
+  // The Jetson step keeps its own warnings, reasons and retry.
+  const running = phase => pullView({ comma_update: skipped, jetson_progress: { phase, percent: 40, start_mode: "driving" } });
+  assert.match(running("verifying").note, /주행 중에는/);
+  assert.match(pullView({ comma_update: skipped, jetson_progress: { phase: "transferring", percent: 70 } }).note, /P단과 전원/);
+  const held = pullView({ done: true, comma_update: skipped, result: { ok: true, comma_offline: true, jetson_pending: true },
+    jetson_progress: { phase: "deferred", percent: 55, start_mode: "driving", reason: "운행 중 시작" } });
+  assert.equal(held.devices[1].state, "ready");
+  assert.equal(held.canRetry, true);
+});
+
 test("resume/retry button appears only for deferred or failed states and downloading text relaxes Park notice", () => {
   assert.match(pullMarkup(), /class="pull-retry"/);
   assert.equal(

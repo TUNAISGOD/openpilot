@@ -61,6 +61,25 @@ test("failed native staging never displays the legacy branch-changed success", (
   assert.equal(view.friendlyEmptyOutput(value), "Update was not staged.");
   assert.ok(!view.makeJobEntry(value, 0).text.includes("Branch changed"));
 });
+test("an offline Pull is summarized as such and never asks for a reboot", async () => {
+  for (const [language, expected] of [["en", /^Offline/], ["ko", /^오프라인/], ["zh", /^离线/]]) {
+    const view = notifications(language);
+    const value = job("git_pull", { staged: false, reboot_required: false, comma_offline: true, summary_key: "git_result_pull_offline" });
+    assert.match(view.localizedResultSummary(value), expected);
+    assert.match(view.makeJobEntry(value, 0).summary, expected);
+  }
+  const source = readFileSync(new URL("../src/features/tools/runtime.js", import.meta.url), "utf8");
+  const start = source.indexOf("let gitPullInFlight");
+  const handler = source.slice(start, source.indexOf('bindOnce("btnGitSync"', start));
+  let click;
+  vm.runInNewContext(handler, {
+    reopenRunningPull: () => false, setPullRetryHandler() {}, bindOnce: (_, fn) => { click = fn; },
+    runTool: async name => { assert.equal(name, "git_pull"); return { ok: true, comma_offline: true, jetson_pending: false }; },
+    refreshToolsMetaInfo() {}, refreshGitPullStatus() {}, didGitPullUpdate: () => true,
+    appConfirm() { throw new Error("no reboot prompt"); }, showError: (_, error) => { throw error; },
+  });
+  await click();
+});
 test("legacy results without native staging flags retain their original message", () => {
   const view = notifications();
   const value = { action: "git_checkout", status: "done", result: { ok: true, summary_key: "git_result_checkout_done", summary_vars: { branch: "legacy" } } };

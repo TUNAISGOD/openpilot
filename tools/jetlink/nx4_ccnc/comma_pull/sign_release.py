@@ -13,11 +13,13 @@ def manifest(folder, serial, version):
   # The fixed-size v2 envelope uses these suffixes for two opaque, ordered
   # halves of the pinned r2 plan. The second also ends with the PX weights
   # listed here. Other suffixes still hold archives.
-  previous, weights = {'42102': (2, None),
-                       '42902': (3, 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8'),
-                       '421102': (4, '131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5'),
-                       '421202': (5, '87cc950f9617258caadd604877825bb8a884b82c183e5b4cdcc4d4ec0a6cfca5')}.get(version, (1, None))
-  tail_size = 3276662 if weights else 0
+  previous, tail_size, weights = {
+    '42102': (2, 0, None),
+    '42902': (3, 3276662, 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8'),
+    '421102': (4, 3276662, '131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5'),
+    '421202': (5, 3276662, '87cc950f9617258caadd604877825bb8a884b82c183e5b4cdcc4d4ec0a6cfca5'),
+    '421402': (6, 4656038, '9d7d0728e778b81c0b0a1ace2e61c86081c672a3d770d14cda9a0bacfca98fe6'),
+  }.get(version, (1, 0, None))
   whole = hashlib.sha256() if previous > 1 else None
   files = []
   for name, limit in [('grid8-timing.tar', 2), (f'nx4-parallax-px{version}.tar.gz', 512), (f'nx4-noo-px{version}.tar.gz', 512)]:

@@ -17,6 +17,7 @@ const labels = {
   deferred: ["설치 보류", "Installation deferred", "安装已推迟"],
   failed: ["업데이트 실패", "Update failed", "更新失败"],
   unpaired: ["연동되지 않음", "Not paired", "未配对"],
+  skipped: ["오프라인 · 업데이트 확인 안 함", "Offline · not checked for updates", "离线 · 未检查更新"],
   unknown: ["상태 확인 필요", "Status unavailable", "状态未知"],
   safety: ["P단과 전원을 유지해 주세요.", "Keep the vehicle in Park and power on.", "请保持 P 挡和供电。"],
   downloadingSafety: ["주행 중에는 다운로드와 파일 검증만 진행합니다. 설치하려면 P단에 정차하세요.", "Only files are downloaded and verified while driving. Park before installing.", "下载期间仅保存文件，安装需在 P 挡进行。"],
@@ -25,6 +26,7 @@ const labels = {
   resume: ["업데이트 현황 보기", "View update progress", "查看更新进度"],
   offline: ["연결이 끊겼습니다. 도구에서 업데이트 상태를 다시 확인하세요.", "Connection lost. Check the update in Tools.", "连接中断，请在工具中检查更新状态。"],
   details: ["도구의 상세 로그에서 원인을 확인하세요.", "See the Tools log for details.", "请查看工具日志。"],
+  skippedNote: ["인터넷에 연결되지 않아 저장된 젯슨 파일만 확인했습니다. COMMA4 업데이트는 인터넷 연결 후 다시 확인하세요.", "No internet, so only the stored Jetson files were used. Check for COMMA4 updates again when online.", "因未连接互联网，仅使用了已保存的 Jetson 文件。联网后请重新检查 COMMA4 更新。"],
   parked: ["주차 상태에서 재부팅하면 COMMA4에 적용됩니다.", "Reboot while parked to apply the COMMA4 update.", "停车后重启以应用更新。"],
 
   modeParked: ["P단 정차 시작", "Started in Park", "P 挡停车时开始"],
@@ -112,7 +114,9 @@ const reasons = new Map([
 ]);
 const completed = new Set(["current", "staged", "done"]);
 const issues = new Set(["deferred", "failed", "unknown"]);
-const stages = new Set(["checking", "waiting", "downloading", "verifying", "transferring", "installing", "reconnecting", "unpaired", ...completed, ...issues]);
+// Not part of this Pull: no percentage, neither a success nor a failure.
+const absent = new Set(["unpaired", "skipped"]);
+const stages = new Set(["checking", "waiting", "downloading", "verifying", "transferring", "installing", "reconnecting", "unpaired", "skipped", ...completed, ...issues]);
 
 // The companion card. Null when the main card already says everything.
 function sideCard(t, { jetson, mode, unknownStart, blocked, notice, raw, reason, size, finished, held, disconnected }) {
@@ -144,10 +148,10 @@ export function pullView(job, lang = "ko") {
   const finished = Boolean(job.done || job.disconnected);
   function device(key, data, fallback) {
     let phase = stages.has(data?.phase) ? data.phase : fallback;
-    if (finished && !completed.has(phase) && phase !== "unpaired" && !issues.has(phase)) phase = "unknown";
+    if (finished && !completed.has(phase) && !absent.has(phase) && !issues.has(phase)) phase = "unknown";
     const state = completed.has(phase) ? "complete" : issues.has(phase) ? "error" :
-      ["waiting", "unpaired"].includes(phase) ? "idle" : "active";
-    const percent = phase === "unpaired" ? null : state === "complete" ? 100 :
+      phase === "waiting" || absent.has(phase) ? "idle" : "active";
+    const percent = absent.has(phase) ? null : state === "complete" ? 100 :
       Number.isFinite(data?.percent) ? Math.min(99, Math.max(0, Math.floor(data.percent))) :
       issues.has(phase) ? null : 0;
     const { bytes, total } = data || {};
@@ -178,7 +182,7 @@ export function pullView(job, lang = "ko") {
   // Jetson verification also runs after USB transfer, when Park is mandatory.
   const onlyDownloading =
     (["downloading", "verifying"].includes(comma.phase) && ["waiting", "unpaired"].includes(jetson.phase)) ||
-    (["staged", "current"].includes(comma.phase) &&
+    (["staged", "current", "skipped"].includes(comma.phase) &&
       (jetson.phase === "downloading" || (jetson.phase === "verifying" && jetson.percent < 55)));
   const kept = notice !== "park_lost" && jetson.phase !== "unpaired";
   const inPark = mode === "parked" && kept;
@@ -189,7 +193,7 @@ export function pullView(job, lang = "ko") {
   const heldNote = held === "mode" ? "noteMode" : held === "usb" ? "noteUsb" : held === "receiver" ? "noteReceiver" :
     notice === "park_lost" ? (mode === "offroad" ? "noteOffroadLost" : "noteParkLost") : mode === "driving" ? "noteDriving" : null;
   const note = job.disconnected ? t("offline") : !finished ? t(running) : held && heldNote ? t(heldNote) : issue ?
-    (result.jetson_pending && result.jetson_update || t("details")) : comma.phase === "staged" ? t("parked") : "";
+    (result.jetson_pending && result.jetson_update || t("details")) : comma.phase === "staged" ? t("parked") : comma.phase === "skipped" ? t("skippedNote") : "";
   const heldTitle = { mode: "titleMode", usb: "titleUsb", receiver: "titleReceiver", park: "titlePark" }[held];
   const size = Number.isFinite(total) && total > 0 ? `${(total / 1e6).toFixed(1)} MB` : "";
   return { devices: [comma, jetson],

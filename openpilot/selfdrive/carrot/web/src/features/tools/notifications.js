@@ -414,6 +414,7 @@ import { getToolCommandPreview, renderToolsMeta } from "./runtime.js";
   function nativeUpdateSummary(job) {
     const result = job?.result && typeof job.result === "object" ? job.result : {};
     if (typeof result.staged !== "boolean") return "";
+    if (result.comma_offline) return uiText("git_result_pull_offline", "Offline. Only the stored Jetson package was used.");
     if (!result.staged) return uiText("git_result_native_not_staged", "Update was not staged.");
     if (result.ok === false || job?.status === "failed" || job?.status === "running") return "";
     if (result.rebooting) return uiText("git_result_native_staged_rebooting", "Verified package repair staged. Reboot requested.");
