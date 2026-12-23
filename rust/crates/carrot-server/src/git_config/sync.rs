@@ -38,13 +38,13 @@ pub(super) fn tracked(repository: &Repository<'_>, remote: &str) -> Result<Strin
         else {
             continue;
         };
-        shallow::fetch_branch(repository, remote, branch, expected, None)?;
         // A depth-1 tip alone looks unrelated to the local branch. The sync is
         // done either way; a pull links them or says why it cannot.
         match shallow::link_history(repository, remote, &source, expected, commit) {
             Ok(()) | Err(Failure::Caught(_)) => {}
             Err(error) => return Err(error),
         }
+        shallow::fetch_branch(repository, remote, branch, expected, None)?;
         messages.push(format!("{remote}/{branch} -> {expected}"));
     }
     // Drops the refs of deleted branches without a download.

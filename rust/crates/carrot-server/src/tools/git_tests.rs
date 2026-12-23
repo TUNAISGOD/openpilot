@@ -115,10 +115,18 @@ impl Fixture {
             git_status: None,
             auto_update: None,
         });
-        service
-            .sync(Value::parse(&body.to_string()).unwrap())
-            .await
-            .unwrap()
+        // Another test that starts a process at this moment holds a copy of
+        // the lock's descriptor until its exec.
+        for _ in 0..100 {
+            let body = Value::parse(&body.to_string()).unwrap();
+            let reply = service.sync(body).await.unwrap();
+            let error = reply.value.get("error").string().unwrap_or_default();
+            if !error.starts_with("Build or another Git operation") {
+                return reply;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the repository lock stays held");
     }
     fn tip(&self, branch: &str) -> String {
         git(&self.seed, &["rev-parse", &format!("refs/heads/{branch}")])
@@ -148,7 +156,8 @@ fn names(reply: &Reply) -> Vec<String> {
     names.iter().map(|name| name.string().unwrap()).collect()
 }
 fn ok(reply: &Reply) {
-    assert!(reply.value.get("ok").truth(), "{}", out(reply));
+    let error = reply.value.get("error").string().unwrap_or_default();
+    assert!(reply.value.get("ok").truth(), "{error} {}", out(reply));
 }
 
 #[tokio::test]
@@ -314,6 +323,222 @@ async fn sync_and_a_new_remote_fetch_no_foreign_branch() {
         f.not_downloaded(&OTHERS);
         if !shallow {
             assert!(!git(device, &["for-each-ref"]).contains("origin/deleted"));
+        }
+    }
+}
+
+impl Fixture {
+    /// The boundary commits in .git/shallow, sorted.
+    fn boundaries(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.device.join(".git/shallow")).unwrap_or_default();
+        let mut commits: Vec<_> = text.lines().map(str::to_owned).collect();
+        commits.sort();
+        commits
+    }
+    /// What the updates of old releases left on a device: 49 more branches at
+    /// depth 1, each a boundary whose parent is on the server only.
+    fn old_boundaries(&self) -> Vec<String> {
+        let old: Vec<_> = (0..49).map(|index| format!("old-{index}")).collect();
+        let mut specs = Vec::new();
+        for branch in &old {
+            git(&self.seed, &["switch", "-q", "-c", branch, "TUNA-RUST"]);
+            commit(&self.seed, &format!("{branch}-1"));
+            commit(&self.seed, &format!("{branch}-2"));
+            specs.push(format!("refs/heads/{branch}:refs/remotes/origin/{branch}"));
+        }
+        let mut fetch = vec!["fetch", "-q", "--no-tags", "--depth=1", "origin"];
+        fetch.extend(specs.iter().map(String::as_str));
+        git(&self.device, &fetch);
+        old.iter().map(|branch| self.tip(branch)).collect()
+    }
+    /// The old boundaries are listed as before and nothing past them came.
+    fn untouched(&self, old: &[String]) {
+        let boundaries = self.boundaries();
+        for commit in old {
+            assert!(boundaries.contains(commit), "{commit} moved");
+            let parent = git(&self.seed, &["rev-parse", &format!("{commit}~1")]);
+            assert!(!has(&self.device, &parent), "{commit} was deepened");
+        }
+        git(&self.device, &["fsck", "--connectivity-only"]);
+    }
+    fn advance_by(&self, commits: usize, name: &str) -> String {
+        for index in 0..commits {
+            self.advance("TUNA-RUST", &format!("{name}-{index}"));
+        }
+        self.tip("TUNA-RUST")
+    }
+    async fn pull(&self) -> Reply {
+        self.tool(serde_json::json!({"action": "git_pull"})).await
+    }
+    fn head(&self) -> String {
+        git(&self.device, &["rev-parse", "HEAD"])
+    }
+    fn history(&self) -> String {
+        git(&self.device, &["rev-list", "--count", "HEAD"])
+    }
+}
+
+/// `--deepen` moved all of these boundaries for every update.
+#[tokio::test]
+async fn a_pull_moves_no_other_shallow_boundary() {
+    for action in ["git_pull", "git_sync"] {
+        let f = fixture(true);
+        let old = f.old_boundaries();
+        let before = f.boundaries();
+        assert_eq!(before.len(), 50);
+        // Release after release: the list does not grow and HEAD's history does.
+        for release in 1..=3 {
+            let tip = f.advance_by(2, &format!("release-{release}"));
+            ok(&f.tool(serde_json::json!({ "action": action })).await);
+            ok(&f.pull().await);
+            assert_eq!(f.head(), tip);
+            assert_eq!(f.boundaries(), before, "{action} {release}");
+            assert_eq!(f.history(), (1 + 2 * release).to_string());
+        }
+        f.untouched(&old);
+    }
+}
+
+#[tokio::test]
+async fn a_pull_links_several_releases_at_once() {
+    for commits in [1, 4, 5, 12, 40] {
+        let f = fixture(true);
+        let old = f.old_boundaries();
+        let head = f.head();
+        let tip = f.advance_by(commits, "release");
+        ok(&f.pull().await);
+        assert_eq!(f.head(), tip, "{commits}");
+        git(&f.device, &["merge-base", "--is-ancestor", &head, &tip]);
+        f.untouched(&old);
+        assert!(f.boundaries().len() <= 50, "{commits}");
+    }
+}
+
+/// The old updater left the update's source commit listed as a boundary with
+/// its parent, HEAD, already here. A boundary with a missing parent is real.
+#[tokio::test]
+async fn a_pull_repairs_a_boundary_whose_parent_is_here() {
+    for depth in ["--depth=2", "--depth=1"] {
+        let f = fixture(true);
+        let old = f.old_boundaries();
+        let (head, before) = (f.head(), f.boundaries());
+        let tip = f.advance_by(2, "release");
+        let source = git(&f.seed, &["rev-parse", "TUNA-RUST~1"]);
+        let fetch = ["fetch", "-q", "--no-tags", depth, "origin", "TUNA-RUST"];
+        git(&f.device, &fetch);
+        let boundary = if depth == "--depth=2" { &source } else { &tip };
+        assert!(f.boundaries().contains(boundary));
+        assert_eq!(has(&f.device, &source), depth == "--depth=2");
+        let linked = ["merge-base", "--is-ancestor", &head, &tip];
+        assert!(!command(&f.device, &linked).status.success());
+
+        // Without the server nothing is guessed: the list stays.
+        let listed = f.boundaries();
+        let url = git(&f.device, &["remote", "get-url", "origin"]);
+        let gone = "file:///nonexistent.git";
+        git(&f.device, &["remote", "set-url", "origin", gone]);
+        assert!(!f.pull().await.value.get("ok").truth());
+        assert_eq!(f.boundaries(), listed);
+
+        git(&f.device, &["remote", "set-url", "origin", &url]);
+        ok(&f.pull().await);
+        assert_eq!(f.head(), tip);
+        assert_eq!(f.boundaries(), before);
+        f.untouched(&old);
+    }
+}
+
+/// A depth counted from the update alone would cut the log at the old HEAD.
+#[tokio::test]
+async fn a_pull_keeps_the_history_behind_head() {
+    // A clone with all of its own history that is shallow for another branch.
+    let f = fixture(false);
+    git(&f.device, &["fetch", "-q", "--depth=1", "origin", "heavy"]);
+    assert!(f.shallow());
+    let (before, count) = (f.boundaries(), f.history());
+    f.advance_by(2, "release");
+    ok(&f.pull().await);
+    assert_eq!(f.boundaries(), before);
+    assert_eq!(
+        f.history(),
+        (count.parse::<usize>().unwrap() + 2).to_string()
+    );
+
+    // Behind a merge the two sides are cut at different depths.
+    let f = fixture(true);
+    git(&f.seed, &["switch", "-q", "-c", "side", "TUNA-RUST"]);
+    let old = commit(&f.seed, "side-1");
+    for index in 2..=8 {
+        commit(&f.seed, &format!("side-{index}"));
+    }
+    f.advance_by(3, "main");
+    let merge = ["merge", "-q", "--no-ff", "-m", "merge", "side"];
+    git(&f.seed, &merge);
+    f.advance_by(2, "release-1");
+    git(
+        &f.device,
+        &["fetch", "-q", "--depth=5", "origin", "TUNA-RUST"],
+    );
+    ok(&f.pull().await);
+    let count = f.history();
+    f.advance_by(2, "release-2");
+    ok(&f.pull().await);
+    assert_eq!(f.head(), f.tip("TUNA-RUST"));
+    assert!(!has(&f.device, &old), "the side branch was downloaded");
+    // HEAD's own commits up to the merge are still in the log.
+    assert!(f.history().parse::<usize>().unwrap() >= 5, "{count}");
+    git(&f.device, &["fsck", "--connectivity-only"]);
+}
+
+#[tokio::test]
+async fn a_pull_that_is_no_fast_forward_is_refused_and_stays_bounded() {
+    for case in ["ahead", "diverged", "forced", "unrelated"] {
+        let f = fixture(true);
+        let old = f.old_boundaries();
+        match case {
+            "ahead" => drop(commit(&f.device, "local")),
+            "diverged" => {
+                commit(&f.device, "local");
+                f.advance_by(2, "release");
+            }
+            "forced" => {
+                f.advance_by(2, "release");
+                ok(&f.pull().await);
+                git(&f.seed, &["reset", "-q", "--hard", "HEAD~1"]);
+                f.advance_by(3, "forced");
+            }
+            _ => {
+                git(&f.seed, &["switch", "-q", "--orphan", "new"]);
+                for index in 0..150 {
+                    let message = format!("new-{index}");
+                    let args = ["commit", "-q", "--allow-empty", "-m", &message];
+                    git(&f.seed, &args);
+                }
+                git(&f.seed, &["branch", "-f", "TUNA-RUST", "new"]);
+            }
+        }
+        let head = f.head();
+        let tracked = git(&f.device, &["rev-parse", "origin/TUNA-RUST"]);
+        let mut state = None;
+        for attempt in 0..2 {
+            let reply = f.pull().await;
+            assert!(!reply.value.get("ok").truth(), "{case}");
+            let output = out(&reply);
+            assert!(output.contains("Cannot fast-forward"), "{case}: {output}");
+            assert_eq!(f.head(), head, "{case}");
+            let now = git(&f.device, &["rev-parse", "origin/TUNA-RUST"]);
+            assert_eq!(now, tracked, "{case}");
+            f.untouched(&old);
+            // A retry downloads nothing more.
+            let objects = git(&f.device, &["count-objects", "-v"]);
+            let current = Some((f.boundaries(), objects));
+            assert!(attempt == 0 || state == current, "{case}");
+            state = current;
+        }
+        if case == "unrelated" {
+            let tip = f.tip("TUNA-RUST");
+            let fetched = git(&f.device, &["rev-list", "--count", &tip]);
+            assert_eq!(fetched, "65", "one kept commit and 64 to look for it");
         }
     }
 }

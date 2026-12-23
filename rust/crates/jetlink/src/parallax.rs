@@ -250,13 +250,18 @@ impl LocalBoot {
 // Maintenance restarts the host on V8. Give the already approved, live choice
 // its normal two attempts to return, even if it used them on this boot. Never
 // replace a preference, clear a rejection or grant approval to another choice.
+// A base model running as a fallback for another saved one is not ready.
 pub(crate) fn return_ready(cache: &Path, id: &str, arm: bool) -> Result<(), Error> {
-    use crate::jetson_pick::{base_choice, LS2_ID};
+    use crate::jetson_pick::{base_choice, base_sha};
+    let base = base_choice(cache)?;
     let (choice, request) = read_choice(cache)?;
     let mut state = LocalBoot::read(cache)?;
     let target = choice.as_ref().and_then(Choice::target);
-    let expected = target.map_or(LS2_ID, Grid8::id);
-    if base_choice(cache)? != LS2_ID
+    let expected = match target {
+        Some(policy) => policy.id(),
+        None => base.as_str(),
+    };
+    if base_sha(&base).is_none()
         || expected != id
         || choice
             .as_ref()
@@ -642,6 +647,58 @@ mod tests {
             store_json(cache, LocalBoot::FILE, &state).unwrap();
             assert_eq!(profile(cache).current_id, None);
             assert!(return_ready(cache, jetson_pick::LS2_ID, true).is_err());
+        }
+    }
+
+    #[test]
+    fn maintenance_returns_only_the_saved_live_model_whatever_the_base_is() {
+        let bases = [
+            ("ls2-nav-v2-a0:springbok-1-0:n16", jetson_pick::LS2_ID),
+            ("springbok-1-0:n16-kr-t6w5:n16", jetson_pick::SPRINGBOK_ID),
+            ("n16-kr-t6w5:default", jetson_pick::T6W5_ID),
+            ("n16", "n16"),
+            ("n16-kr-v8", "n16-kr-v8"),
+            ("default", "default"),
+        ];
+        for (saved, base) in bases {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path();
+            fs::write(cache.join("orin-model"), saved).unwrap();
+            for (_, id) in bases {
+                assert_eq!(return_ready(cache, id, true).is_ok(), id == base);
+            }
+            for policy in Grid8::ALL {
+                save_grid8(cache, policy.id(), true).unwrap();
+                // Saved but not live yet: neither model is a baseline.
+                assert!(return_ready(cache, policy.id(), true).is_err());
+                assert!(return_ready(cache, base, true).is_err());
+                let request = local_request(cache).unwrap();
+                for _ in 0..2 {
+                    assert!(LocalBoot::claim(cache, request, false).unwrap());
+                }
+                LocalBoot::set_active(cache, Some(policy)).unwrap();
+                return_ready(cache, policy.id(), false).unwrap();
+                assert!(!LocalBoot::claim(cache, request, false).unwrap());
+                return_ready(cache, policy.id(), true).unwrap();
+                assert!(LocalBoot::claim(cache, request, false).unwrap());
+                for other in Grid8::ALL {
+                    let ok = return_ready(cache, other.id(), true).is_ok();
+                    assert_eq!(ok, other == policy);
+                }
+                assert!(return_ready(cache, base, true).is_err());
+                // A rejected switch is never cleared by an update.
+                LocalBoot::reject(cache, request).unwrap();
+                assert!(return_ready(cache, policy.id(), true).is_err());
+                assert!(LocalBoot::failed(cache, request).unwrap());
+                LocalBoot::set_active(cache, None).unwrap();
+            }
+            assert_eq!(fs::read_to_string(cache.join("orin-model")).unwrap(), saved);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        fs::write(cache.join("orin-model"), "future-model:n16").unwrap();
+        for id in ["future-model:n16", "n16", jetson_pick::LS2_ID] {
+            assert!(return_ready(cache, id, true).is_err());
         }
     }
 

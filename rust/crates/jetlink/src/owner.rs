@@ -528,18 +528,17 @@ fn serve(
         None
     };
     let maintenance = if backend.jetson_peer()
-        && (backend.session_contract().spec.sha256 == crate::jetson_pick::LS2_SHA
-            || matches!(
-                backend.session_contract().grid8,
-                Some(Profile::Px421 | Profile::NooV8)
-            )) {
+        && maintenance::updatable(
+            backend.session_contract().grid8,
+            &backend.session_contract().spec.sha256,
+        ) {
         maintenance::listener(path)
     } else {
         None
     };
     while !stop.load(Ordering::Acquire) {
         if let Some(request) = maintenance::requested(&maintenance, generation) {
-            return maintenance::hold(request, ready, stop, r2::parked);
+            return maintenance::hold(request, ready, stop, r2::update_allowed);
         }
         scheduling.update(onroad);
         let (mut stream, _) = match listener.accept() {
@@ -584,7 +583,7 @@ fn serve(
                 while !stop.load(Ordering::Acquire) {
                     if let Some(request) = maintenance::requested(&maintenance, generation) {
                         let _ = stream.shutdown(Shutdown::Both);
-                        return maintenance::hold(request, ready, stop, r2::parked);
+                        return maintenance::hold(request, ready, stop, r2::update_allowed);
                     }
                     scheduling.update(onroad);
                     let loop_started = Instant::now();

@@ -26,27 +26,35 @@ const SPEC: &str = "tools/jetlink/nx4_ccnc/jetson-release.json";
 const V1: &str =
     include_str!("../../../../../tools/jetlink/nx4_ccnc/pull_update/initial-release.json");
 const PARK: &str =
-    "젯슨 보류 · P단 정차, 주행 보조 해제 및 JetlinkMode 0를 확인한 뒤 Git Pull을 다시 실행하세요.";
+    "젯슨 보류 · P단 정차와 주행 보조 해제(또는 시동 꺼짐·차량 분리) 및 JetlinkMode 0를 확인한 뒤 Git Pull을 다시 실행하세요.";
 const PARK_DOWNLOADED: &str =
-    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차와 주행 보조 해제 후 이어하기 / 재시도를 누르세요.";
+    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차와 주행 보조 해제 후 또는 시동이 꺼진 상태에서 이어하기 / 재시도를 누르세요.";
 const USB_DOWNLOADED: &str =
-    "젯슨 파일 다운로드·검증 완료 · USB 대기. LS2 / CCNC USB 연결이 준비되면 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
+    "젯슨 파일 다운로드·검증 완료 · USB 대기. 젯슨 / CCNC USB 연결이 준비되면 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
 const MODE_DOWNLOADED: &str =
-    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차 상태에서 JetlinkMode를 0으로 바꾼 뒤 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
+    "젯슨 파일 다운로드·검증 완료 · 설치 보류. P단 정차 또는 시동 꺼짐 상태에서 JetlinkMode를 0으로 바꾼 뒤 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
 const NEEDS_DOWNLOAD: &str = "NEEDS_DOWNLOAD";
 // Display only: notice kinds and reasons, translated by pull_progress.js.
 const USB_PENDING: &str = "usb_pending";
 const PARK_LOST: &str = "park_lost";
-const USB_REASON: &str = "LS2 / CCNC USB 대기 중";
-const LS2_REASON: &str = "LS2 전환 필요";
+const USB_REASON: &str = "젯슨 / CCNC USB 대기 중";
+const RECEIVER_REASON: &str = "젯슨 수신기 업데이트 필요";
 const DRIVING_REASON: &str = "운행 중 시작";
 const PARK_BLIP: &str = "정차 조건 일시 해제";
 // Files are on the comma and verified. The USB transfer starts from here.
 const DOWNLOADED: u64 = 55;
 const BASE: &str =
     "젯슨 보류 · 검증된 기존 모델과 CCNC가 USB에서 준비된 뒤 Git Pull을 다시 실행하세요.";
-const NEED_LS2: &str =
-    "젯슨 설치 보류 · P단 정차 중 LS2 Nav v2 A0로 변경하고 CCNC 연결 후 다시 시도하세요.";
+// Only a receiver from before the no-switch update answers `ERROR ls2`.
+const OLD_RECEIVER: &str =
+    "젯슨 설치 보류 · 젯슨 수신기가 이전 버전이라 현재 모델에서는 설치할 수 없습니다. 관리자가 젯슨 수신기를 한 번 업데이트하거나, P단 정차 중 LS2 Nav v2 A0로 변경하고 CCNC 연결 후 이어하기 / 재시도를 누르세요. 파일은 다시 받지 않습니다.";
+const NO_ENGINE: &str =
+    "젯슨 설치 보류 · 젯슨의 기본 모델 기록이 없거나 손상되었습니다. P단 정차 중 LS2 Nav v2 A0로 한 번 연결한 뒤 다시 시도하세요.";
+const RESTORED: &str = "젯슨 업데이트 완료 · 기존 모델 및 CCNC의 새 USB 연결을 확인했습니다.";
+const NOO_RETIRED: &str =
+    "젯슨 업데이트 완료 · 기본 모델과 CCNC 연결을 확인했습니다. r2는 주차 중 모델 선택에서 직접 선택하세요.";
+const ON_BASE: &str =
+    "젯슨 업데이트 완료 · 사용하던 모델이 새 버전으로 바뀌어 저장된 기본 모델로 연결했습니다. 콤마4를 재부팅한 뒤 주차 중 모델 선택에서 다시 선택하세요.";
 const FAIL: &str = "젯슨 업데이트 미확인 · 재부팅 전 젯슨 연결과 서비스 상태를 확인하세요.";
 const INVALID: &str = "젯슨 보류 · 배포 목록 또는 서명 형식 오류";
 const PACKAGE: &str = "젯슨 보류 · 설치 파일 다운로드 또는 SHA-256 검증 실패";
@@ -60,9 +68,8 @@ fn failure(message: &'static str, updated: bool) -> Outcome {
         return ("unknown", FAIL);
     }
     match message {
-        PARK | PARK_DOWNLOADED | MODE_DOWNLOADED | USB_DOWNLOADED | BASE | NEED_LS2 => {
-            ("deferred", message)
-        }
+        PARK | PARK_DOWNLOADED | MODE_DOWNLOADED | USB_DOWNLOADED | BASE | OLD_RECEIVER
+        | NO_ENGINE => ("deferred", message),
         _ => ("failed", message),
     }
 }
@@ -162,7 +169,8 @@ fn reason(message: &str) -> &'static str {
     match message {
         "ERROR space" => "젯슨 저장 공간 부족 · 전송 후 2 GiB 이상이 필요합니다.",
         "ERROR usb" => BASE,
-        "ERROR ls2" => BASE,
+        "ERROR ls2" => OLD_RECEIVER,
+        "ERROR engine" => NO_ENGINE,
         "ERROR park" => PARK,
         "ERROR release-key" | "ERROR signature" | "ERROR serial" | "ERROR manifest" => {
             "젯슨이 서명 또는 배포 버전을 승인하지 않았습니다. 이전 버전으로 덮어쓰지 않습니다."
@@ -171,13 +179,10 @@ fn reason(message: &str) -> &'static str {
         _ => FAIL,
     }
 }
-fn usb(link: &serde_json::Value, signed_r2: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
-    let baseline = r2::verified(link, false).ok_or(BASE)?;
-    // Only r2 releases handle a live PX baseline (including retired split NOO).
-    // Earlier upgrades still require an active LS2 session.
-    if !signed_r2 && baseline.id != jetson_pick::LS2_ID {
-        return Err(BASE);
-    }
+/// The active model is never switched for an update. The receiver stops and
+/// restarts the same V8 host under every model.
+fn usb(link: &serde_json::Value) -> Check<(r2::Baseline, Ipv4Addr)> {
+    let baseline = r2::update_baseline(link).ok_or(BASE)?;
     Ok((baseline, usb_ip(link)?))
 }
 
@@ -191,29 +196,39 @@ fn usb_ip(link: &serde_json::Value) -> Check<Ipv4Addr> {
         .ok_or(BASE)
 }
 
-fn peer(signed_r2: bool, probe: bool) -> Check<(r2::Baseline, Ipv4Addr)> {
-    if !r2::parked() {
+fn peer() -> Check<(r2::Baseline, Ipv4Addr)> {
+    if !r2::update_allowed() {
         return Err(PARK);
     }
-    let link = crate::egpu_library::fresh_jetlink_status();
-    if signed_r2 && probe && link["orin_nx4_mode"] == jetson_pick::R2_ID {
-        return Ok((r2::live_r2_probe(&link).ok_or(BASE)?, usb_ip(&link)?));
-    }
-    let session = usb(&link, signed_r2)?;
-    if r2::live() != Some(session.0) {
+    let session = usb(&crate::egpu_library::fresh_jetlink_status())?;
+    if r2::live_update() != Some(session.0) {
         return Err(BASE);
     }
     Ok(session)
 }
 
-fn after_install(original: r2::Baseline, signed_r2: bool) -> r2::Baseline {
-    if signed_r2 && original.id == jetson_pick::NOO_V8_ID {
-        r2::Baseline {
-            id: jetson_pick::LS2_ID,
-            ..original
-        }
+/// A standard engine is loaded with the host. A Grid8 policy starts on V8,
+/// switches back over another USB session and repeats its parked warmup.
+fn reconnect_seconds(original: r2::Baseline) -> u32 {
+    if original.id == jetson_pick::LS2_ID {
+        90
     } else {
-        original
+        180
+    }
+}
+
+fn reconnected(
+    original: r2::Baseline,
+    r2_ready: bool,
+    restored: bool,
+    on_base: bool,
+) -> Option<&'static str> {
+    match (restored, on_base) {
+        (true, _) => Some(RESTORED),
+        // The r2 release retires split NOO. Offer r2, but never select it.
+        (false, true) if r2_ready && original.id == jetson_pick::NOO_V8_ID => Some(NOO_RETIRED),
+        (false, true) => Some(ON_BASE),
+        (false, false) => None,
     }
 }
 
@@ -444,6 +459,27 @@ async fn line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Check<String>
     Err(FAIL)
 }
 
+/// The USB owner answers `H` only for this exact live, parked session. It then
+/// sends no more frames and never resumes the session.
+async fn hold(socket: &Path, generation: [u8; 16]) -> Check<tokio::net::UnixStream> {
+    let mut lease = tokio::net::UnixStream::connect(socket)
+        .await
+        .map_err(|_| BASE)?;
+    lease.write_all(&generation).await.map_err(|_| FAIL)?;
+    match timeout(Duration::from_secs(2), lease.read_u8()).await {
+        Ok(Ok(b'H')) => Ok(lease),
+        _ => Err(FAIL),
+    }
+}
+
+/// The owner closes the lease when Park is lost or its own limit expires.
+fn still_held(lease: &tokio::net::UnixStream) -> Check<()> {
+    match lease.try_read(&mut [0]) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        _ => Err(FAIL),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Pull(&'a Context),
@@ -461,8 +497,7 @@ async fn install(
 ) -> Check<Outcome> {
     let _lock = r2::operation_lock().map_err(|_| FAIL)?;
     let signed_r2 = signed_r2(r);
-    let probe = matches!(source, Source::Pull(_)) && prepared_files.is_none();
-    let (original, ip) = peer(signed_r2, probe)?;
+    let (original, ip) = peer()?;
     if let Source::Parked(_, expected) = source {
         if !signed_r2 || original.id != expected {
             return Err(BASE);
@@ -474,7 +509,7 @@ async fn install(
         }
     };
     let unchanged = || {
-        if peer(signed_r2, probe)? != (original, ip) {
+        if peer()? != (original, ip) {
             return Err(BASE);
         }
         Ok(())
@@ -534,16 +569,12 @@ async fn install(
         if first != "READY" {
             return Err(reason(&first));
         }
-        // Public r2 may confirm ALREADY, never transfer bytes or enter HOLD.
-        if attempt == 0 || original.id == jetson_pick::R2_ID {
+        if attempt == 0 {
             drop(tx);
             timeout(Duration::from_secs(10), child.wait())
                 .await
                 .map_err(|_| FAIL)?
                 .map_err(|_| FAIL)?;
-            if original.id == jetson_pick::R2_ID {
-                return Err(NEED_LS2);
-            }
             match source {
                 Source::Pull(_) => return Err(NEEDS_DOWNLOAD),
                 Source::Parked(folder, _) => {
@@ -555,7 +586,7 @@ async fn install(
             continue;
         }
         if let Source::Pull(ctx) = source {
-            ctx.append("Jetson · USB 전송 및 설치 중, P단과 전원을 유지하세요.\n")
+            ctx.append("Jetson · USB 전송 및 설치 중, P단(또는 시동 꺼짐)과 전원을 유지하세요.\n")
                 .map_err(|_| FAIL)?;
         }
         let mut sent = 0;
@@ -597,31 +628,14 @@ async fn install(
                 "PARKED?" => {
                     let first_check = held.is_none();
                     if let Some(lease) = &held {
-                        if !matches!(lease.try_read(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
-                        {
-                            return Err(FAIL);
-                        }
+                        still_held(lease)?;
                     } else {
                         unchanged()?;
-                        let generation = original.generation;
-                        let mut lease = tokio::net::UnixStream::connect(
-                            openpilot_jetlink::owner::maintenance::SOCKET,
-                        )
-                        .await
-                        .map_err(|_| BASE)?;
-                        lease.write_all(&generation).await.map_err(|_| FAIL)?;
-                        if timeout(Duration::from_secs(2), lease.read_u8())
-                            .await
-                            .map_err(|_| FAIL)?
-                            .map_err(|_| FAIL)?
-                            != b'H'
-                        {
-                            return Err(FAIL);
-                        }
-                        held = Some(lease);
+                        let socket = Path::new(openpilot_jetlink::owner::maintenance::SOCKET);
+                        held = Some(hold(socket, original.generation).await?);
                         *entered_hold = true;
                     }
-                    if !r2::parked() {
+                    if !r2::update_allowed() {
                         return Err(PARK);
                     }
                     tx.write_all(b"PARKED\n").await.map_err(|_| FAIL)?;
@@ -647,25 +661,24 @@ async fn install(
                     drop(held);
                     // The pre-stop snapshot is accepted for three seconds.
                     tokio::time::sleep(Duration::from_secs(3)).await;
-                    for _ in 0..90 {
+                    for _ in 0..reconnect_seconds(original) {
                         let state = crate::egpu_library::fresh_jetlink_status();
-                        if after_install(original, signed_r2).restored(&state)
-                            && usb(&state, signed_r2).is_ok()
-                            && r2::live() == r2::verified(&state, false)
-                            && (!signed_r2
-                                || jetson_pick::grid8_blocked_reason(
-                                    &state,
-                                    r2::parked(),
-                                    jetson_pick::R2_ID,
-                                )
-                                .is_none())
-                        {
-                            let message = if original.id == jetson_pick::NOO_V8_ID {
-                                "젯슨 업데이트 완료 · LS2와 CCNC 연결을 확인했습니다. r2는 주차 중 모델 선택에서 직접 선택하세요."
-                            } else {
-                                "젯슨 업데이트 완료 · 기존 모델 및 CCNC의 새 USB 연결을 확인했습니다."
-                            };
-                            return Ok(("done", message));
+                        let r2_ready = jetson_pick::grid8_blocked_reason(
+                            &state,
+                            r2::update_allowed(),
+                            jetson_pick::R2_ID,
+                        )
+                        .is_none();
+                        // A release this version knows must also offer r2.
+                        if usb(&state).is_ok() && (r2_ready || !signed_r2) {
+                            let restored = original.restored(&state)
+                                && r2::live_update() == r2::update_baseline(&state);
+                            let on_base = original.fell_back(&state);
+                            if let Some(message) =
+                                reconnected(original, r2_ready, restored, on_base)
+                            {
+                                return Ok(("done", message));
+                            }
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -779,7 +792,7 @@ impl Steps for Live<'_> {
     type Files = Vec<tokio::fs::File>;
 
     fn park(&self) -> (bool, &'static str) {
-        r2::park_status()
+        r2::update_status()
     }
 
     fn stopped(&self) -> bool {
@@ -925,18 +938,14 @@ async fn flow<S: Steps>(steps: &S, started_parked: bool, updated: &mut bool) -> 
                 ));
             }
             // The Jetson is still booting or in its USB handshake. Only this case
-            // downloads ahead: NEED_LS2 needs a model change by the driver, and
-            // INVALID or a receiver refusal would not improve by waiting.
+            // downloads ahead: INVALID or a receiver refusal would not improve
+            // by waiting.
             Err(BASE) if !steps.stopped() => {
                 if steps.park().1 == r2::MODE_BLOCKED {
                     return refused();
                 }
                 usb_pending = true;
                 steps.log("Jetson · USB 연결 준비 대기 — 파일 다운로드·검증을 먼저 진행합니다.\n");
-            }
-            Err(NEED_LS2) => {
-                steps.note(None, Some(LS2_REASON));
-                return Err(NEED_LS2);
             }
             result => return result,
         }
@@ -959,7 +968,7 @@ async fn flow<S: Steps>(steps: &S, started_parked: bool, updated: &mut bool) -> 
         return Err(downloaded_message(park.1));
     }
     // If the first probe got no answer, ask before sending: a current Jetson
-    // needs nothing, and an active r2 needs LS2 first.
+    // needs nothing.
     let result = if outdated {
         Err(NEEDS_DOWNLOAD)
     } else {
@@ -998,8 +1007,10 @@ async fn flow<S: Steps>(steps: &S, started_parked: bool, updated: &mut bool) -> 
             steps.downloaded();
             return Err(USB_DOWNLOADED);
         }
-        Err(NEED_LS2) if !*updated && !entered_hold => {
-            steps.note(None, Some(LS2_REASON));
+        // Refused before HOLD, so the service never stopped. Files are kept.
+        Err(OLD_RECEIVER) if !*updated && !entered_hold => {
+            steps.log("Jetson 보류 사유: 젯슨 수신기가 이전 버전(ERROR ls2)\n");
+            steps.note(None, Some(RECEIVER_REASON));
             steps.downloaded();
         }
         _ => {}
@@ -1023,7 +1034,7 @@ async fn supervise(
     );
     tokio::pin!(work);
     loop {
-        if stopped() || !r2::parked() {
+        if stopped() || !r2::update_allowed() {
             return Err(PARK);
         }
         tokio::select! {
@@ -1035,6 +1046,7 @@ async fn supervise(
 
 // Explicit local example only. No Git target, web endpoint, fallback download
 // or receipt override. The paired receiver verifies the signature before READY.
+// It starts only strictly in Park, then follows the same rule as a Git Pull.
 pub async fn install_parked_r2(folder: &Path, expected: &str) -> Check<Outcome> {
     if !paired() || !r2::parked() {
         return Err(PARK);
@@ -1104,6 +1116,8 @@ mod tests {
     type Park = (bool, &'static str);
     const OK: Park = (true, "OK");
     const DRIVE: Park = (false, "P단 아님");
+    const OFFROAD: Park = (true, openpilot_jetlink::park::OFFROAD);
+    const NO_STATE: Park = (false, "carState 없음/무효");
 
     /// Scripted steps over a real job record. `park` is what flow() sees next,
     /// and the last value stays.
@@ -1272,7 +1286,7 @@ mod tests {
             55,
             "parked",
             Some("usb_pending"),
-            Some("LS2 / CCNC USB 대기 중"),
+            Some("젯슨 / CCNC USB 대기 중"),
         );
     }
 
@@ -1281,11 +1295,37 @@ mod tests {
         let s = Script::new(&[Err(BASE), Ok(CURRENT)]);
         assert_eq!(s.run(OK).await, CURRENT);
         s.shows("current", 100, "parked", None, None);
-        // An active r2 is never a transfer baseline, even with verified files.
-        let s = Script::new(&[Err(BASE), Err(NEED_LS2)]);
-        assert_eq!(s.run(OK).await, ("deferred", NEED_LS2));
-        assert!(!s.calls.borrow().contains(&"install"));
-        s.shows("deferred", 55, "parked", None, Some(LS2_REASON));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_old_receiver_defers_with_its_own_remedy_and_keeps_the_files() {
+        // The old receiver refuses after the USB transfer and before HOLD.
+        let old = reason("ERROR ls2");
+        assert_eq!(old, OLD_RECEIVER);
+        assert!(old.contains("수신기") && old.contains("LS2 Nav v2 A0"));
+        let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+        s.install = (Err(old), OK, false, false);
+        assert_eq!(s.run(OK).await, ("deferred", OLD_RECEIVER));
+        assert_eq!(
+            *s.calls.borrow(),
+            ["probe", "download", "no notice", "install"]
+        );
+        s.shows("deferred", 55, "parked", None, Some(RECEIVER_REASON));
+        // Never shown as a plain wait once HOLD or UPDATED was reached.
+        for (hold, done, outcome) in [
+            (true, false, ("deferred", OLD_RECEIVER)),
+            (true, true, ("unknown", FAIL)),
+        ] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.install = (Err(old), OK, hold, done);
+            assert_eq!(s.run(OK).await, outcome);
+            s.shows(outcome.0, 70, "parked", None, None);
+        }
+        // The new receiver reports only an unusable record of the base engine.
+        let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+        s.install = (Err(reason("ERROR engine")), OK, false, false);
+        assert_eq!(s.run(OK).await, ("deferred", NO_ENGINE));
+        s.shows("deferred", 70, "parked", None, None);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1395,7 +1435,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_start_without_vehicle_state_only_downloads_and_is_not_called_driving() {
-        const NO_STATE: Park = (false, "carState 없음/무효");
         for (moved, reason) in [(OK, DRIVING_REASON), (NO_STATE, NO_STATE.1)] {
             let mut s = Script::new(&[]);
             s.park = vec![NO_STATE].into();
@@ -1407,9 +1446,66 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn an_offroad_start_installs_and_is_called_neither_parked_nor_driving() {
+        let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+        s.park = vec![OFFROAD].into();
+        s.install.1 = OFFROAD;
+        assert_eq!(s.run(OFFROAD).await, DONE);
+        assert_eq!(
+            *s.calls.borrow(),
+            ["probe", "download", "no notice", "install"]
+        );
+        s.shows("done", 100, "offroad", None, None);
+        // The ignition went off or on in P meanwhile. Both are safe.
+        for (started, moved, mode) in [(OK, OFFROAD, "parked"), (OFFROAD, OK, "offroad")] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.park = vec![started].into();
+            s.moved = Some(moved);
+            assert_eq!(s.run(started).await, DONE);
+            s.shows("done", 100, mode, None, None);
+        }
+        // Without the Jetson the files wait, as in Park.
+        let s = Script::new(&[Err(BASE), Err(BASE)]);
+        *s.park.borrow_mut() = vec![OFFROAD];
+        assert_eq!(s.run(OFFROAD).await, ("deferred", USB_DOWNLOADED));
+        s.shows(
+            "deferred",
+            55,
+            "offroad",
+            Some(USB_PENDING),
+            Some(USB_REASON),
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ignition_or_mode_change_stops_an_offroad_install() {
+        for lost in [NO_STATE, DRIVE] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.park = vec![OFFROAD].into();
+            s.moved = Some(lost);
+            assert_eq!(s.run(OFFROAD).await, ("deferred", PARK_DOWNLOADED));
+            assert!(!s.calls.borrow().contains(&"install"));
+            s.shows("deferred", 55, "offroad", Some(PARK_LOST), Some(lost.1));
+        }
+        for (hold, percent, message) in [(false, 55, PARK_DOWNLOADED), (true, 70, PARK)] {
+            let mut s = Script::new(&[Err(NEEDS_DOWNLOAD)]);
+            s.park = vec![OFFROAD].into();
+            s.install = (Err(PARK), NO_STATE, hold, false);
+            assert_eq!(s.run(OFFROAD).await, ("deferred", message));
+            let reason = Some(NO_STATE.1);
+            s.shows("deferred", percent, "offroad", Some(PARK_LOST), reason);
+        }
+        const MODE: Park = (false, r2::MODE_BLOCKED);
+        let mut s = Script::new(&[]);
+        s.park = vec![MODE].into();
+        assert_eq!(s.run(MODE).await, ("deferred", PARK));
+        assert!(s.calls.borrow().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn only_a_missing_usb_baseline_downloads_ahead() {
         for (error, phase) in [
-            (NEED_LS2, "deferred"),
+            (OLD_RECEIVER, "deferred"),
             (INVALID, "failed"),
             (FAIL, "failed"),
             (reason("ERROR signature"), "failed"),
@@ -1492,6 +1588,8 @@ mod tests {
             BASE,
             reason("ERROR park"),
             reason("ERROR usb"),
+            reason("ERROR ls2"),
+            reason("ERROR engine"),
         ] {
             assert_eq!(failure(issue, false), ("deferred", issue));
         }
@@ -1508,7 +1606,15 @@ mod tests {
 
     #[test]
     fn losing_park_after_updated_is_unconfirmed_instead_of_deferred() {
-        for issue in [PARK, PARK_DOWNLOADED, USB_DOWNLOADED, BASE, FAIL] {
+        for issue in [
+            PARK,
+            PARK_DOWNLOADED,
+            USB_DOWNLOADED,
+            BASE,
+            FAIL,
+            OLD_RECEIVER,
+            NO_ENGINE,
+        ] {
             assert_eq!(failure(issue, true), ("unknown", FAIL));
         }
     }
@@ -1606,66 +1712,144 @@ mod tests {
         assert!(!signed_r2(&parse(V1.trim()).unwrap()));
     }
 
+    fn link(id: &str, sha: &str, generation: &str) -> serde_json::Value {
+        let grid8 = [
+            jetson_pick::PARALLAX421_ID,
+            jetson_pick::NOO_V8_ID,
+            jetson_pick::R2_ID,
+        ]
+        .contains(&id);
+        json!({"state":"ready","transport":"usb","peer":{"protocol":2,"carrot_host":"jetson"},
+          "generation":generation,"orin_hello_error":false,"orin_nx4_local":true,
+          "orin_nx4_mode":if grid8 {id} else {"base"},
+          "grid8_profile":if grid8 {json!(id)} else {serde_json::Value::Null},"sha256":sha,
+          "telemetry":{"carrot_health":{"severity":"ok","addresses":[{"address":"10.1.2.3"},{"address":"192.168.60.34"}]}}})
+    }
+
+    const FIRST: &str = "0123456789abcdef0123456789abcdef";
+    const SECOND: &str = "1123456789abcdef0123456789abcdef";
+    const MODELS: [(&str, &str); 8] = [
+        (jetson_pick::LS2_ID, jetson_pick::LS2_SHA),
+        (jetson_pick::SPRINGBOK_ID, jetson_pick::SPRINGBOK_SHA),
+        (jetson_pick::T6W5_ID, jetson_pick::T6W5_SHA),
+        ("n16", jetson_pick::N16_SHA),
+        ("n16-kr-v8", jetson_pick::KR_V8_SHA),
+        (jetson_pick::PARALLAX421_ID, jetson_pick::PARALLAX_SHA),
+        (jetson_pick::NOO_V8_ID, jetson_pick::PARALLAX_SHA),
+        (jetson_pick::R2_ID, jetson_pick::R2_SHA),
+    ];
+
     #[test]
-    fn r2_is_not_a_transfer_baseline_even_for_a_signed_release() {
-        let link = json!({"state":"ready","transport":"usb","peer":{"protocol":2,"carrot_host":"jetson"},
-          "generation":"0123456789abcdef0123456789abcdef","orin_hello_error":false,
-          "orin_nx4_local":true,"orin_nx4_mode":jetson_pick::R2_ID,"sha256":jetson_pick::R2_SHA,
-          "grid8_profile":jetson_pick::R2_ID,
-          "telemetry":{"carrot_health":{"severity":"ok","addresses":[{"address":"192.168.60.34"}]}}});
-        assert_eq!(usb_ip(&link).unwrap().octets(), [192, 168, 60, 34]);
-        assert_eq!(usb(&link, true), Err(BASE));
-        assert_eq!(usb(&link, false), Err(BASE));
-        assert_eq!(failure(NEED_LS2, false), ("deferred", NEED_LS2));
+    fn every_active_model_is_an_update_baseline_without_a_switch() {
+        for (id, sha) in MODELS {
+            let good = link(id, sha, FIRST);
+            let (original, ip) = usb(&good).unwrap();
+            assert_eq!((original.id, ip.octets()), (id, [192, 168, 60, 34]));
+            for k in [
+                "state",
+                "transport",
+                "peer",
+                "generation",
+                "orin_hello_error",
+                "orin_nx4_local",
+                "orin_nx4_mode",
+                "sha256",
+                "telemetry",
+            ] {
+                let mut bad = good.clone();
+                bad[k] = serde_json::Value::Null;
+                assert_eq!(usb(&bad), Err(BASE), "{id} {k}");
+            }
+            for (k, bad) in [
+                ("sha256", json!("0".repeat(64))),
+                ("generation", json!("0".repeat(32))),
+                ("isolated_r2_check", json!(true)),
+                ("severity", json!("error")),
+                ("grid8_profile", json!("other")),
+            ] {
+                let mut other = good.clone();
+                other[k] = bad;
+                assert_eq!(usb(&other), Err(BASE), "{id} {k}");
+            }
+            for address in [
+                "192.168.60.1",
+                "192.168.60.255",
+                "-oProxyCommand",
+                "10.0.0.1",
+            ] {
+                let mut bad = good.clone();
+                bad["telemetry"]["carrot_health"]["addresses"][1]["address"] = json!(address);
+                assert!(usb(&bad).is_err());
+            }
+        }
     }
 
     #[test]
-    fn requires_ccnc_ls2_and_usb_endpoint() {
-        let good = json!({"state":"ready","transport":"usb","peer":{"protocol":2,"carrot_host":"jetson"},
-          "generation":"0123456789abcdef0123456789abcdef","orin_hello_error":false,
-          "orin_nx4_local":true,"orin_nx4_mode":"base","sha256":jetson_pick::LS2_SHA,
-          "telemetry":{"carrot_health":{"severity":"ok","addresses":[{"address":"10.1.2.3"},{"address":"192.168.60.34"}]}}});
-        assert_eq!(usb(&good, false).unwrap().1.octets(), [192, 168, 60, 34]);
-        for k in [
-            "state",
-            "transport",
-            "orin_nx4_local",
-            "orin_nx4_mode",
-            "sha256",
-            "telemetry",
-        ] {
-            let mut bad = good.clone();
-            bad[k] = serde_json::Value::Null;
-            assert!(usb(&bad, false).is_err());
-        }
-        for id in [jetson_pick::NOO_V8_ID, jetson_pick::PARALLAX421_ID] {
-            let mut grid = good.clone();
-            grid["orin_nx4_mode"] = id.into();
-            grid["grid8_profile"] = id.into();
-            grid["sha256"] = jetson_pick::PARALLAX_SHA.into();
-            assert_eq!(usb(&grid, true).unwrap().0.id, id);
-            assert!(usb(&grid, false).is_err());
-            let original = usb(&grid, true).unwrap().0;
-            let next = after_install(original, true);
-            assert!(!next.restored(&good));
-            let mut fresh = good.clone();
-            fresh["generation"] = "1123456789abcdef0123456789abcdef".into();
-            assert_eq!(next.restored(&fresh), id == jetson_pick::NOO_V8_ID);
-            assert_eq!(after_install(original, false), original);
-            grid["sha256"] = "0".repeat(64).into();
-            assert!(usb(&grid, true).is_err());
-        }
-        for address in [
-            "192.168.60.1",
-            "192.168.60.255",
-            "-oProxyCommand",
-            "10.0.0.1",
-        ] {
-            let mut bad = good.clone();
-            bad["telemetry"]["carrot_health"]["addresses"][1]["address"] = json!(address);
-            assert!(usb(&bad, false).is_err());
+    fn reconnection_needs_a_new_session_of_the_same_model() {
+        for (id, sha) in MODELS {
+            let original = usb(&link(id, sha, FIRST)).unwrap().0;
+            for (other, sha) in MODELS {
+                assert!(!original.restored(&link(other, sha, FIRST)));
+                let next = original.restored(&link(other, sha, SECOND));
+                assert_eq!(next, other == id, "{id} {other}");
+            }
+            let seconds = if id == jetson_pick::LS2_ID { 90 } else { 180 };
+            assert_eq!(reconnect_seconds(original), seconds);
         }
     }
+
+    #[test]
+    fn a_base_connection_after_the_update_is_reported_as_such() {
+        for (id, sha) in MODELS {
+            let original = usb(&link(id, sha, FIRST)).unwrap().0;
+            for ready in [false, true] {
+                assert_eq!(reconnected(original, ready, false, false), None);
+                assert_eq!(reconnected(original, ready, true, false), Some(RESTORED));
+                let expected = if ready && id == jetson_pick::NOO_V8_ID {
+                    NOO_RETIRED
+                } else {
+                    ON_BASE
+                };
+                assert_eq!(reconnected(original, ready, false, true), Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_or_released_hold_aborts_before_or_during_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hold.sock");
+        assert_eq!(hold(&path, [7; 16]).await.err(), Some(BASE));
+        let owner = tokio::net::UnixListener::bind(&path).unwrap();
+        // A changed session or lost Park closes the request without `H`.
+        for reply in [&b""[..], b"A", b"H"] {
+            let answer = async {
+                let (mut stream, _) = owner.accept().await.unwrap();
+                let mut request = [0; 16];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, [7; 16]);
+                stream.write_all(reply).await.unwrap();
+                (reply == b"H").then_some(stream)
+            };
+            let (lease, kept) = tokio::join!(hold(&path, [7; 16]), answer);
+            if reply != b"H" {
+                assert_eq!(lease.err(), Some(FAIL));
+                continue;
+            }
+            let lease = lease.unwrap();
+            assert_eq!(still_held(&lease), Ok(()));
+            drop(kept);
+            lease.readable().await.unwrap();
+            assert_eq!(still_held(&lease), Err(FAIL));
+        }
+    }
+
+    // No vehicle state exists here. The saved files alone never allow USB.
+    #[test]
+    fn without_a_fresh_parked_state_there_is_no_peer() {
+        assert_eq!(peer(), Err(PARK));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn checks_bytes_length_digest_and_response_framing() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/jetson_pull.rs");

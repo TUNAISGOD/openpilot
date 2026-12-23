@@ -1,3 +1,5 @@
+#[path = "../../../carrot-server/src/repo_update/packs.rs"]
+mod packs;
 pub(super) mod startup;
 use super::{git_config, process};
 use crate::{config::Config, Error};
@@ -72,7 +74,7 @@ fn git_running() -> bool {
     }
     false
 }
-fn recover(config: &Config, lock: &File, name: &str) -> Result<bool, Failure> {
+fn git_path(config: &Config, lock: &File, name: &str) -> Result<PathBuf, Failure> {
     let request = process::request(
         config,
         &[
@@ -94,9 +96,18 @@ fn recover(config: &Config, lock: &File, name: &str) -> Result<bool, Failure> {
         })
         .into());
     }
-    let path = config
+    Ok(config
         .repository
-        .join(output.stdout.trim_matches(git_config::text::whitespace));
+        .join(output.stdout.trim_matches(git_config::text::whitespace)))
+}
+fn now() -> f64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(time) => time.as_secs_f64(),
+        Err(time) => -time.duration().as_secs_f64(),
+    }
+}
+fn recover(config: &Config, lock: &File, name: &str) -> Result<bool, Failure> {
+    let path = git_path(config, lock, name)?;
     let inspect = || match fs::symlink_metadata(&path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -110,13 +121,9 @@ fn recover(config: &Config, lock: &File, name: &str) -> Result<bool, Failure> {
             "Git {name} is not a regular file; manual inspection required."
         )));
     }
-    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(time) => time.as_secs_f64(),
-        Err(time) => -time.duration().as_secs_f64(),
-    };
     let mtime = before.mtime().to_f64().unwrap_or(f64::INFINITY)
         + before.mtime_nsec().to_f64().unwrap_or(0.) / 1_000_000_000.;
-    if now - mtime < 60. || git_running() {
+    if now() - mtime < 60. || git_running() {
         return Err(Failure::Busy(format!(
             "Git {name} is in use; waiting before retrying."
         )));
@@ -156,6 +163,10 @@ fn acquire(config: &Config) -> Result<File, Failure> {
         if recover(config, &lock, name)? {
             println!("[repo_update] removed abandoned {name} after checking Git processes");
         }
+    }
+    // Only disk space: a failure here must not stop the Git operation.
+    if let Ok(path) = git_path(config, &lock, "objects/pack") {
+        packs::remove_abandoned(&path, now(), std::thread::sleep, || !git_running());
     }
     Ok(lock)
 }
@@ -512,6 +523,22 @@ mod tests {
                 git(&device, &["rev-parse", "HEAD"]),
                 git(&seed, &["rev-parse", "feature"])
             );
+            assert!(missing("heavy"));
+
+            // A release of two commits moves no shallow boundary.
+            let boundaries = || fs::read_to_string(device.join(".git/shallow")).ok();
+            let before = boundaries();
+            let listed = before.as_deref().map_or(0, |text| text.lines().count());
+            assert_eq!(listed, if shallow { 2 } else { 0 });
+            git(&seed, &["switch", "-q", "feature"]).unwrap();
+            commit(&seed, "source");
+            commit(&seed, "install");
+            assert_eq!(pull(&config, &lock).unwrap(), 0);
+            assert_eq!(
+                git(&device, &["rev-parse", "HEAD"]),
+                git(&seed, &["rev-parse", "feature"])
+            );
+            assert_eq!(boundaries(), before);
             assert!(missing("heavy"));
 
             // No server at all is an error, not an empty list.

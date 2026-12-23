@@ -1,6 +1,6 @@
 //! Criteria shared by the parked installer, the USB owner and the private replay.
 use crate::{
-    jetson_pick::{LS2_ID, LS2_SHA},
+    jetson_pick::{base_choice, base_id, base_sha, LS2_ID},
     now_ns, parallax,
     px420_wire::Profile::{self, NooV8, NooV8R2, Px421},
     rpc, status,
@@ -41,15 +41,37 @@ fn mode_zero(mode: io::Result<String>) -> bool {
     mode.is_ok_and(|mode| matches!(mode.as_str(), "0" | "0\n"))
 }
 
-pub fn park_status() -> (bool, &'static str) {
-    if !mode_zero(fs::read_to_string("/data/params/d/JetlinkMode")) {
-        return (false, MODE_BLOCKED);
+fn mode() -> io::Result<String> {
+    fs::read_to_string("/data/params/d/JetlinkMode")
+}
+
+fn with_mode_zero(
+    mode: io::Result<String>,
+    park: impl FnOnce() -> (bool, &'static str),
+) -> (bool, &'static str) {
+    if mode_zero(mode) {
+        park()
+    } else {
+        (false, MODE_BLOCKED)
     }
-    super::maintenance_park_status()
+}
+
+/// Strictly in Park, for the private replay and its lease.
+pub fn park_status() -> (bool, &'static str) {
+    with_mode_zero(mode(), super::maintenance_park_status)
 }
 
 pub fn parked() -> bool {
     park_status().0
+}
+
+/// For a Jetson update and its HOLD: in Park, or offroad.
+pub fn update_status() -> (bool, &'static str) {
+    with_mode_zero(mode(), super::update_park_status)
+}
+
+pub fn update_allowed() -> bool {
+    update_status().0
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -60,8 +82,19 @@ pub struct Baseline {
 
 // PX421 and NOO v8 share the same SHA. Both negotiated identities must agree.
 pub fn verified(link: &Value, private: bool) -> Option<Baseline> {
-    // An active public r2 is never a maintenance, lease or restore baseline.
-    identify(link, private).filter(|b| private || b.id != NooV8R2.id())
+    // The private replay and its lease only return to the paired LS2 setup.
+    // An active public r2 is never their baseline.
+    identify(link, private).filter(|b| match Profile::from_id(b.id) {
+        Some(NooV8R2) => private,
+        Some(_) => true,
+        None => b.id == LS2_ID,
+    })
+}
+
+/// The model a parked Git Pull holds and expects back. Any model this client
+/// can identify qualifies, so the driver never has to switch first.
+pub fn update_baseline(link: &Value) -> Option<Baseline> {
+    identify(link, false)
 }
 
 fn identify(link: &Value, private: bool) -> Option<Baseline> {
@@ -78,7 +111,7 @@ fn identify(link: &Value, private: bool) -> Option<Baseline> {
         return None;
     }
     let id = match link["orin_nx4_mode"].as_str()? {
-        "base" if link["grid8_profile"].is_null() && link["sha256"] == LS2_SHA => LS2_ID,
+        "base" if link["grid8_profile"].is_null() => base_id(link["sha256"].as_str()?)?,
         mode => {
             let profile = Profile::from_id(mode)?;
             if !matches!(profile, Px421 | NooV8 | NooV8R2)
@@ -98,39 +131,77 @@ fn identify(link: &Value, private: bool) -> Option<Baseline> {
 impl Baseline {
     fn validated(self, model: &Value) -> bool {
         let profile = Profile::from_id(self.id);
-        model["generation"] == rpc::encode_generation(self.generation)
+        let sha = profile.map(Profile::model).or_else(|| base_sha(self.id));
+        sha.is_some()
+            && model["sha256"].as_str() == sha
+            && model["generation"] == rpc::encode_generation(self.generation)
             && model["validated"] == true
             && model["ready"] == true
-            && model["sha256"] == profile.map_or(LS2_SHA, Profile::model)
             && model["grid8_profile"] == serde_json::json!(profile.map(Profile::id))
     }
 
+    /// modeld confirms the running model, but it exists only onroad. Offroad
+    /// its report is absent, and the owner's ready link, which follows real
+    /// warmup frames of this model, has to do. A fresh report still counts.
+    fn served(self, model: &Value, park: (bool, &'static str)) -> bool {
+        let absent = model.as_object().is_some_and(serde_json::Map::is_empty);
+        park.0 && (self.validated(model) || (park.1 == super::OFFROAD && absent))
+    }
+
     pub fn restored(self, link: &Value) -> bool {
-        verified(link, false).is_some_and(|b| b.id == self.id && b.generation != self.generation)
+        update_baseline(link).is_some_and(|b| b.id == self.id && b.generation != self.generation)
+    }
+
+    /// A new release can stop offering the updated Grid8 policy to this
+    /// client. The host then stays on the saved base model. A policy that is
+    /// still offered will be switched back to, so that is not a fallback yet.
+    fn replaced_by(self, link: &Value) -> Option<Baseline> {
+        let id = Profile::from_id(self.id)?.id();
+        let offered = link["orin_grid8_ready"].as_array()?;
+        update_baseline(link).filter(|b| {
+            Profile::from_id(b.id).is_none()
+                && b.generation != self.generation
+                && offered.iter().all(|v| v != id)
+        })
+    }
+
+    /// The saved base model answers frames in place of this Grid8 baseline.
+    /// The saved Grid8 choice may remain, so it is not compared here.
+    pub fn fell_back(self, link: &Value) -> bool {
+        self.replaced_by(link).is_some_and(|b| {
+            b.served(&model_status(), update_status())
+                && base_choice(Path::new(NORMAL)).is_ok_and(|v| v == b.id)
+        })
     }
 }
 
+fn model_status() -> Value {
+    status::read_fresh(Path::new(status::MODEL_STATUS), now_ns() as f64 / 1e9)
+}
+
+fn link_status() -> Value {
+    status::read_fresh(Path::new(status::LINK_STATUS), now_ns() as f64 / 1e9)
+}
+
+/// The private replay's baseline. It also requires LS2 as the saved base.
 pub fn live() -> Option<Baseline> {
-    let now = now_ns() as f64 / 1e9;
-    let link = status::read_fresh(Path::new(status::LINK_STATUS), now);
-    confirmed(verified(&link, false)?, now)
+    confirmed(verified(&link_status(), false)?, park_status())
+        .filter(|_| base_choice(Path::new(NORMAL)).is_ok_and(|v| v == LS2_ID))
 }
 
-/// For the signed SSH version query only. Never arms a return or takes a lease.
-pub fn live_r2_probe(link: &Value) -> Option<Baseline> {
-    let b = identify(link, false).filter(|b| b.id == NooV8R2.id())?;
-    confirmed(b, now_ns() as f64 / 1e9)
+/// The Git Pull's baseline, for its transfer, HOLD and reconnection checks.
+pub fn live_update() -> Option<Baseline> {
+    confirmed(update_baseline(&link_status())?, update_status())
 }
 
-fn confirmed(b: Baseline, now: f64) -> Option<Baseline> {
-    (parked()
-        && b.validated(&status::read_fresh(Path::new(status::MODEL_STATUS), now))
+fn confirmed(b: Baseline, park: (bool, &'static str)) -> Option<Baseline> {
+    (b.served(&model_status(), park)
         && parallax::return_ready(Path::new(NORMAL), b.id, false).is_ok())
     .then_some(b)
 }
 
 pub fn arm_return(baseline: Baseline) -> Result<(), crate::Error> {
-    if live() != Some(baseline) {
+    if live_update() != Some(baseline) {
         return Err(crate::Error::Contract("parked baseline changed"));
     }
     parallax::return_ready(Path::new(NORMAL), baseline.id, true)
@@ -146,7 +217,7 @@ pub fn private_cache(id: &str) -> bool {
                     && m.permissions().mode() & 0o077 == 0
                     && m.uid() == rustix::process::geteuid().as_raw()
             })
-    }) && crate::jetson_pick::base_choice(cache).is_ok_and(|v| v == LS2_ID)
+    }) && base_choice(cache).is_ok_and(|v| v == LS2_ID)
         && parallax::boot_profile(cache).requested_id == Profile::from_id(id).map(Profile::id)
         && matches!(
             id,
@@ -318,7 +389,7 @@ mod tests {
         next["orin_nx4_mode"] = NooV8R2.id().into();
         next["sha256"] = NooV8R2.model().into();
         assert!(verified(&next, false).is_none());
-        let probe = identify(&next, false).unwrap();
+        let probe = update_baseline(&next).unwrap();
         assert_eq!(probe.id, NooV8R2.id());
         model["grid8_profile"] = NooV8R2.id().into();
         model["sha256"] = NooV8R2.model().into();
@@ -333,6 +404,108 @@ mod tests {
         assert_eq!(verified(&next, true).unwrap().id, NooV8R2.id());
     }
 
+    fn base(sha: &str, generation: [u8; 16]) -> Value {
+        let mut link = noo();
+        link["orin_nx4_mode"] = "base".into();
+        link["grid8_profile"] = Value::Null;
+        link["sha256"] = sha.into();
+        link["generation"] = rpc::encode_generation(generation).into();
+        link
+    }
+
+    fn grid8(profile: Profile, generation: [u8; 16]) -> Value {
+        let mut link = base(profile.model(), generation);
+        link["orin_nx4_mode"] = profile.id().into();
+        link["grid8_profile"] = profile.id().into();
+        link
+    }
+
+    #[test]
+    fn every_model_is_an_update_baseline_but_only_the_paired_set_is_private() {
+        let ids = [
+            LS2_ID,
+            "springbok-1-0",
+            "n16-kr-t6w5",
+            "n16",
+            "n16-kr-v8",
+            "default",
+        ];
+        for id in ids {
+            let sha = base_sha(id).unwrap();
+            let original = update_baseline(&base(sha, [1; 16])).unwrap();
+            assert_eq!(original.id, id);
+            assert_eq!(verified(&base(sha, [1; 16]), false).is_some(), id == LS2_ID);
+            let mut model = json!({"generation":rpc::encode_generation([1; 16]), "validated":true,
+                "ready":true, "sha256":sha, "grid8_profile":null});
+            assert!(original.validated(&model));
+            for (key, bad) in [
+                ("validated", json!(false)),
+                ("ready", json!(false)),
+                ("sha256", Value::Null),
+                ("sha256", NooV8R2.model().into()),
+                ("grid8_profile", NooV8R2.id().into()),
+            ] {
+                let mut other = model.clone();
+                other[key] = bad;
+                assert!(!original.validated(&other), "{id} {key}");
+            }
+            model["generation"] = rpc::encode_generation([2; 16]).into();
+            assert!(!original.validated(&model));
+            // Same model, new connection. Any other base model is not it.
+            assert!(!original.restored(&base(sha, [1; 16])));
+            for other in ids {
+                let next = base(base_sha(other).unwrap(), [2; 16]);
+                assert_eq!(original.restored(&next), other == id);
+                assert!(original.replaced_by(&next).is_none());
+            }
+        }
+        for profile in Profile::ALL {
+            let original = update_baseline(&grid8(profile, [1; 16])).unwrap();
+            assert_eq!(original.id, profile.id());
+            assert!(original.restored(&grid8(profile, [2; 16])));
+            assert!(!original.restored(&grid8(profile, [1; 16])));
+            assert_eq!(
+                verified(&grid8(profile, [1; 16]), false).is_some(),
+                profile != NooV8R2
+            );
+        }
+        for bad in [json!("0".repeat(64)), Value::Null, json!(1)] {
+            let mut link = base("", [1; 16]);
+            link["sha256"] = bad;
+            assert!(update_baseline(&link).is_none());
+        }
+        let mut private = base(base_sha(LS2_ID).unwrap(), [1; 16]);
+        private["isolated_r2_check"] = true.into();
+        assert!(update_baseline(&private).is_none());
+    }
+
+    #[test]
+    fn a_base_model_replaces_grid8_only_when_the_new_release_no_longer_offers_it() {
+        for profile in Profile::ALL {
+            let original = update_baseline(&grid8(profile, [1; 16])).unwrap();
+            for id in [LS2_ID, "springbok-1-0", "default"] {
+                let mut next = base(base_sha(id).unwrap(), [2; 16]);
+                // No inventory was reported at all: nothing is concluded.
+                assert!(original.replaced_by(&next).is_none());
+                next["orin_grid8_ready"] = json!([profile.id()]);
+                assert!(original.replaced_by(&next).is_none());
+                next["orin_grid8_ready"] = json!([]);
+                assert_eq!(original.replaced_by(&next).unwrap().id, id);
+                assert!(!original.restored(&next));
+                next["generation"] = rpc::encode_generation([1; 16]).into();
+                assert!(original.replaced_by(&next).is_none());
+                next["generation"] = rpc::encode_generation([2; 16]).into();
+                next["orin_hello_error"] = true.into();
+                assert!(original.replaced_by(&next).is_none());
+            }
+            for other in Profile::ALL {
+                let mut next = grid8(other, [2; 16]);
+                next["orin_grid8_ready"] = json!([]);
+                assert!(original.replaced_by(&next).is_none());
+            }
+        }
+    }
+
     #[test]
     fn missing_and_nonzero_modes_are_rejected() {
         assert!(mode_zero(Ok("0".into())));
@@ -340,6 +513,177 @@ mod tests {
         assert!(!mode_zero(Err(io::ErrorKind::NotFound.into())));
         for mode in ["", "1", "2", "0x0", "off"] {
             assert!(!mode_zero(Ok(mode.into())));
+        }
+    }
+
+    type Car = (Instant, bool, bool, f32);
+
+    /// Both rules over real parameter files and the watcher's last messages:
+    /// (strict Park, Jetson update).
+    fn rules(
+        params: [Option<&str>; 3],
+        car: Option<Car>,
+        selfdrive: Option<(Instant, bool)>,
+    ) -> [(bool, &'static str); 2] {
+        use super::super::{offroad_in, Maintenance, Seen};
+        let dir = tempfile::tempdir().unwrap();
+        for (name, value) in ["IsOffroad", "IsOnroad", "JetlinkMode"]
+            .into_iter()
+            .zip(params)
+        {
+            if let Some(value) = value {
+                fs::write(dir.path().join(name), value).unwrap();
+            }
+        }
+        let now = Instant::now();
+        let seen = Seen { car, selfdrive };
+        let state = Maintenance {
+            strict: seen,
+            heard: seen,
+            watched: Some(now),
+        };
+        let mode = || fs::read_to_string(dir.path().join("JetlinkMode"));
+        [
+            with_mode_zero(mode(), || {
+                let reason = state.strict.reason(now);
+                (reason == "OK", reason)
+            }),
+            with_mode_zero(mode(), || state.update_status(now, offroad_in(dir.path()))),
+        ]
+    }
+
+    const NO_CAR: &str = "carState 없음/무효";
+    const OFF: [Option<&str>; 3] = [Some("1"), Some("0"), Some("0")];
+    const ON: [Option<&str>; 3] = [Some("0"), Some("1"), Some("0")];
+
+    #[test]
+    fn offroad_without_vehicle_state_allows_only_the_update() {
+        let [strict, update] = rules(OFF, None, None);
+        assert_eq!(strict, (false, NO_CAR));
+        assert_eq!(update, (true, super::super::OFFROAD));
+        // The bench has no IsOnroad file before the first ignition.
+        assert!(rules([Some("1"), None, Some("0")], None, None)[1].0);
+        // The last messages of a finished drive are no longer evidence.
+        let old = Instant::now() - Duration::from_secs(1);
+        let drive = rules(OFF, Some((old, false, false, 20.0)), Some((old, true)));
+        assert!(!drive[0].0 && drive[1].0);
+    }
+
+    #[test]
+    fn a_nonzero_or_missing_mode_blocks_offroad_and_parked() {
+        let now = Instant::now();
+        for mode in [Some("1"), Some("2"), Some(""), None] {
+            for [offroad, onroad, _] in [OFF, ON] {
+                for car in [None, Some((now, true, true, 0.0))] {
+                    let selfdrive = car.map(|_| (now, false));
+                    assert_eq!(
+                        rules([offroad, onroad, mode], car, selfdrive),
+                        [(false, MODE_BLOCKED); 2]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_movement_or_assistance_blocks_even_offroad() {
+        let now = Instant::now();
+        let still = Some((now, true, true, 0.0));
+        for (car, engaged, reason) in [
+            (Some((now, false, true, 0.0)), None, "P단 아님"),
+            (Some((now, true, false, 0.0)), None, "standstill=false"),
+            (Some((now, true, true, 0.01)), None, "|vEgo|>=0.01"),
+            (Some((now, true, true, -3.0)), None, "|vEgo|>=0.01"),
+            (Some((now, true, true, f32::NAN)), None, "|vEgo|>=0.01"),
+            (Some((now, false, false, 15.0)), Some(true), "P단 아님"),
+            (still, Some(true), "주행 보조 활성"),
+            (None, Some(true), "주행 보조 활성"),
+        ] {
+            let update = rules(OFF, car, engaged.map(|on| (now, on)))[1];
+            assert_eq!(update, (false, reason));
+        }
+    }
+
+    #[test]
+    fn onroad_or_unknown_ignition_without_vehicle_state_fails_closed() {
+        for (offroad, onroad) in [
+            (Some("0"), Some("1")),
+            (Some("0"), Some("0")),
+            (Some("0"), None),
+            // Written one after the other when the ignition turns on.
+            (Some("1"), Some("1")),
+            (None, None),
+            (None, Some("0")),
+            (Some(""), Some("0")),
+            (Some("true"), Some("0")),
+        ] {
+            let both = rules([offroad, onroad, Some("0")], None, None);
+            assert_eq!(both, [(false, NO_CAR); 2], "{offroad:?} {onroad:?}");
+        }
+    }
+
+    #[test]
+    fn onroad_with_late_vehicle_state_fails_closed() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(500);
+        let car = |at| Some((at, true, true, 0.0));
+        for params in [
+            ON,
+            [Some("0"), None, Some("0")],
+            [Some("1"), Some("1"), Some("0")],
+        ] {
+            let late = rules(params, car(old), Some((now, false)));
+            assert_eq!(late, [(false, "carState 지연(>=500ms)"); 2]);
+            let late = rules(params, car(now), Some((old, false)));
+            assert_eq!(late, [(false, "selfdriveState 지연(>=500ms)"); 2]);
+            let missing = rules(params, car(now), None);
+            assert_eq!(missing, [(false, "selfdriveState 없음/무효"); 2]);
+        }
+    }
+
+    #[test]
+    fn onroad_in_park_stays_allowed_by_both_rules() {
+        let now = Instant::now();
+        let parked = rules(ON, Some((now, true, true, 0.0)), Some((now, false)));
+        assert_eq!(parked, [(true, "OK"); 2]);
+        for bad in [(false, true, 0.0), (true, false, 0.0), (true, true, 0.5)] {
+            let car = Some((now, bad.0, bad.1, bad.2));
+            assert!(rules(ON, car, Some((now, false))).iter().all(|r| !r.0));
+        }
+    }
+
+    #[test]
+    fn only_offroad_does_without_modelds_report() {
+        const OFFROAD: (bool, &str) = (true, super::super::OFFROAD);
+        const PARKED: (bool, &str) = (true, "OK");
+        for link in [
+            base(base_sha(LS2_ID).unwrap(), [1; 16]),
+            base(base_sha("springbok-1-0").unwrap(), [1; 16]),
+            grid8(Px421, [1; 16]),
+            grid8(NooV8R2, [1; 16]),
+        ] {
+            let b = update_baseline(&link).unwrap();
+            let profile = Profile::from_id(b.id).map(Profile::id);
+            let good = json!({"generation":rpc::encode_generation([1; 16]), "validated":true,
+                "ready":true, "sha256":link["sha256"], "grid8_profile":profile});
+            for park in [OFFROAD, PARKED] {
+                assert!(b.served(&good, park));
+                assert!(!b.served(&good, (false, park.1)));
+                // modeld still runs and does not confirm this session.
+                for (key, bad) in [
+                    ("ready", json!(false)),
+                    ("validated", json!(false)),
+                    ("generation", json!(rpc::encode_generation([2; 16]))),
+                ] {
+                    let mut model = good.clone();
+                    model[key] = bad;
+                    assert!(!b.served(&model, park), "{} {key}", b.id);
+                }
+                assert!(!b.served(&Value::Null, park));
+            }
+            assert!(b.served(&json!({}), OFFROAD));
+            assert!(!b.served(&json!({}), PARKED));
+            assert!(!b.served(&json!({}), (false, NO_CAR)));
         }
     }
 

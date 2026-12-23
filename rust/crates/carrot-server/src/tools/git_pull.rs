@@ -17,7 +17,7 @@ async fn comma_current(root: &Path, before: &str, target: &str) -> bool {
 pub(super) async fn run(context: &Context, manual: bool) -> Result<Reply, Failure> {
     let manual = manual && context.streaming();
     // Capture this before fetching or staging the comma package, which can take minutes.
-    let (parked, park_reason) = openpilot_jetlink::park::r2::park_status();
+    let (parked, park_reason) = openpilot_jetlink::park::r2::update_status();
     let started_parked = manual && parked;
     if manual {
         context.pull_started(started_parked, park_reason);

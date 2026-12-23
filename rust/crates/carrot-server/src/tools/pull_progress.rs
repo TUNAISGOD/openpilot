@@ -43,7 +43,9 @@ pub(super) fn start(job: &mut Value, paired: bool) -> Result<(), Error> {
 pub(super) fn started(job: &mut Value, parked: bool, reason: &str) -> Result<(), Error> {
     let mut status = job.get(JETSON).clone();
     if matches!(status, Value::Object(_)) {
-        let mode = if parked {
+        let mode = if parked && reason == openpilot_jetlink::park::OFFROAD {
+            "offroad"
+        } else if parked {
             "parked"
         } else if MOVING.contains(&reason) {
             "driving"
@@ -573,6 +575,7 @@ mod tests {
     fn only_fresh_vehicle_state_records_a_driving_start() {
         for (parked, reason, mode) in [
             (true, "OK", "parked"),
+            (true, openpilot_jetlink::park::OFFROAD, "offroad"),
             (false, "P단 아님", "driving"),
             (false, "standstill=false", "driving"),
             (false, "|vEgo|>=0.01", "driving"),

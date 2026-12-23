@@ -26,7 +26,6 @@ COMMANDS = ('nx4-pull-v1', 'nx4-pull-v2')
 PROGRAM = pkg.HOME / 'receiver.py'
 SERVICE = 'carrot-jetlink.service'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
-LS2 = '27760d1f4b506c4003d8e9a3b802b5c7eb755762c723b09056dbf0f9ad4cc9f7'
 
 
 def usb_route(local):
@@ -141,6 +140,20 @@ def running():
   return state['MainPID'], state['NRestarts']
 
 
+def loaded_engine(path):
+  # V8 records only its own last standard engine. A Grid8 session has a separate cache.
+  # Any recorded engine may be active: the service always restarts on V8.
+  try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as src:
+      info = os.fstat(fd)
+      require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 4096, 'engine')
+      sha = json.loads(src.read(4096))['sha256']
+  except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    raise Refused('engine') from None
+  require(type(sha) is str and re.fullmatch('[0-9a-f]{64}', sha), 'engine')
+
+
 def service(action):
   subprocess.run(['systemctl', action, SERVICE], check=True, timeout=30)
   if action == 'start':
@@ -208,8 +221,7 @@ def apply(api, folder, local, wire, commit):
   # Never perform a fresh ONNX build or delete the previous engine. Migrate a verified cache only.
   save_timing(api)
   api.link.check_gate()
-  last = api.link.HOST / 'cache/last-loaded.json'
-  require(not last.is_symlink() and json.loads(last.read_bytes()).get('sha256') == LS2, 'ls2')
+  loaded_engine(api.link.HOST / 'cache/last-loaded.json')
   running()
   usb_route(local)
   wire.confirm()

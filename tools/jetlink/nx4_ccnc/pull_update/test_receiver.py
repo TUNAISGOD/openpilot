@@ -25,8 +25,18 @@ sys.path.insert(0, str(HERE))
 import packages as pkg
 import provision
 import receiver as rx
+import replace_receiver as swap
 
 CANDIDATE = HERE.parent / 'px421/jetson-release.unsigned.json'
+# Standard V8 engines and the two Grid8 graphs, as recorded by the running host.
+MODELS = {
+  'ls2': '27760d1f4b506c4003d8e9a3b802b5c7eb755762c723b09056dbf0f9ad4cc9f7',
+  'springbok': '833d8f965c5db6dcfdf4ef6a5ac29e1470283b3e10bb6c0fd9094c3cca5b6432',
+  't6w5': '2cfe2d7873b56a2b7b53b594a9d14fe51afffccdedf6a63dc566c6a25c7f219a',
+  'n16': '01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a',
+  'px_noo_v8': '74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9',
+  'r2': '0e42a00ec008efcce119cbafecf3f4924102316671b2625ca919a4bf8f5ba030',
+}
 
 
 def release_bytes(release):
@@ -89,7 +99,6 @@ class Packages(Temporary):
     self.assertEqual(api.PX420_STORE, pkg.DATA / 'nx4-grid8-px420')
     self.assertNotEqual(api.link.ADDON, api.PX420_ADDON)
     self.assertEqual(api.px420_hook(api.HOOK), api.HOOK.replace(b'v421_bsd', b'v420_bsd'))
-    self.assertEqual(api.LS2, rx.LS2)
     self.assertEqual(api.link.TIMING_SHA, hashlib.sha256((self.root / 'installer/frame_timing.py').read_bytes()).hexdigest())
     with self.assertRaisesRegex(pkg.Refused, 'selector'):
       pkg.installer(archive[:-1] + b'x', release, self.root / 'tampered')
@@ -245,6 +254,116 @@ class Admission(Temporary):
       rx.usb_route(local)
 
 
+@unittest.skipUnless(os.geteuid() == 0, 'installed files belong to root')
+class Replacement(Temporary):
+  def setUp(self):
+    super().setUp()
+    self.root.chmod(0o755)
+    self.data = self.root / 'data'
+    self.home = self.data / 'nx4-pull-update'
+    self.private = self.home / 'private'
+    self.target = self.home / 'receiver.py'
+    for folder, mode in ((self.data, 0o755), (self.home, 0o755), (self.private, 0o700)):
+      folder.mkdir()
+      folder.chmod(mode)
+    self.old = b"LS2 = 'required'\n"
+    for name in (*provision.PROGRAMS, provision.KEYFILE):
+      (self.home / name).write_bytes(self.old if name == 'receiver.py' else b'# kept\n')
+      (self.home / name).chmod(0o644)
+    self.receipt = self.private / 'installed'
+    self.receipt.write_bytes(b'serial 6')
+    for module in (swap, pkg):
+      for name, path in (('DATA', self.data), ('HOME', self.home), ('PRIVATE', self.private)):
+        self.replace(module, name, path)
+    self.replace(swap, 'TARGET', self.target)
+    self.replace(Path, 'is_mount', return_value=True)
+    self.source = HERE / 'receiver.py'
+    self.current, self.new = swap.digest(self.old), swap.digest(self.source.read_bytes())
+
+  def intact(self, data):
+    info = self.target.lstat()
+    self.assertEqual(self.target.read_bytes(), data)
+    self.assertEqual((info.st_uid, info.st_gid, info.st_nlink, stat.S_IMODE(info.st_mode)), (0, 0, 1, 0o644))
+    self.assertEqual(self.receipt.read_bytes(), b'serial 6')
+    self.assertFalse(list(self.home.glob('.receiver-*')) + list(self.private.glob('.receiver-*')))
+    # The service user can still read the programs but not replace them.
+    pid = os.fork()
+    if not pid:
+      try:
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+        provision.check_access()
+        os._exit(0)
+      except BaseException as error:
+        print(repr(error), file=sys.stderr, flush=True)
+        os._exit(1)
+    self.assertEqual(os.waitpid(pid, 0)[1], 0)
+
+  def test_replace_repeat_and_roll_back(self):
+    self.assertTrue(swap.replace(self.source, self.current, self.new))
+    self.intact(self.source.read_bytes())
+    backup = self.private / f'receiver-{self.current}.py'
+    self.assertEqual((backup.read_bytes(), stat.S_IMODE(backup.stat().st_mode)), (self.old, 0o600))
+    self.assertFalse(swap.replace(self.source, self.current, self.new))
+    self.assertTrue(swap.replace(backup, self.new, self.current))
+    self.intact(self.old)
+    self.assertTrue(swap.replace(self.source, self.current, self.new))
+    self.intact(self.source.read_bytes())
+
+  def test_wrong_versions_or_a_running_update_change_nothing(self):
+    broken = self.root / 'broken.py'
+    broken.write_bytes(b'def broken(:\n')
+    link = self.root / 'link.py'
+    link.symlink_to(self.source)
+    zero = '0' * 64
+    for source, current, new in [(self.source, zero, self.new), (self.source, self.current, zero), (self.source, self.current, 'x'),
+                                 (self.source, self.new, self.new), (broken, self.current, swap.digest(broken.read_bytes())),
+                                 (link, self.current, self.new)]:
+      with self.subTest(source=source, current=current, new=new), self.assertRaises((SystemExit, SyntaxError, OSError)):
+        swap.replace(source, current, new)
+    lock = os.open(self.private, os.O_DIRECTORY)
+    try:
+      rx.fcntl.flock(lock, rx.fcntl.LOCK_EX)
+      with self.assertRaisesRegex(SystemExit, 'in progress'):
+        swap.replace(self.source, self.current, self.new)
+    finally:
+      os.close(lock)
+    self.intact(self.old)
+    self.assertEqual(list(self.private.iterdir()), [self.receipt])
+
+  def test_unexpected_modes_links_or_backup_are_refused(self):
+    self.target.chmod(0o664)
+    with self.assertRaisesRegex(SystemExit, 'mode'):
+      swap.replace(self.source, self.current, self.new)
+    self.target.chmod(0o644)
+    extra = self.home / 'second-link'
+    os.link(self.target, extra)
+    with self.assertRaisesRegex(SystemExit, 'links'):
+      swap.replace(self.source, self.current, self.new)
+    extra.unlink()
+    self.private.chmod(0o722)
+    with self.assertRaisesRegex(SystemExit, 'untrusted'):
+      swap.replace(self.source, self.current, self.new)
+    self.private.chmod(0o700)
+    (self.private / f'receiver-{self.current}.py').write_bytes(b'other')
+    with self.assertRaisesRegex(SystemExit, 'backup'):
+      swap.replace(self.source, self.current, self.new)
+    self.intact(self.old)
+
+  def test_failed_confirmation_restores_the_previous_receiver(self):
+    original, reads = swap.read, []
+
+    def corrupted(path):
+      reads.append(path)
+      data, info = original(path)
+      return (b'other', info) if reads.count(self.target) == 2 else (data, info)
+
+    with patch.object(swap, 'read', corrupted), self.assertRaisesRegex(SystemExit, 'not confirmed'):
+      swap.replace(self.source, self.current, self.new)
+    self.intact(self.old)
+
+
 @contextmanager
 def channel(replies=(), prefix=b'', close_after_send=False):
   endpoint, client = socket.socketpair()
@@ -328,7 +447,7 @@ class Update(Temporary):
     server = self.root / 'server.py'
     server.write_bytes(b'previous')
     (self.root / 'cache').mkdir()
-    (self.root / 'cache/last-loaded.json').write_text(json.dumps({'sha256': rx.LS2}))
+    (self.root / 'cache/last-loaded.json').write_text(json.dumps({'sha256': MODELS['ls2']}))
     self.api = api = Mock()
     api.link.HOST = self.root
     api.link.STORE = self.root / 'pending'
@@ -370,14 +489,76 @@ class Update(Temporary):
     self.api.prepare.assert_called_once()
     self.api.verify_profiles.assert_called_once()
 
-  def test_fail_closed_parking_and_ls2(self):
-    for answers in [(), (b'PARKED\nextra',), (b'NO\n',)]:
-      with self.assertRaises(pkg.Refused):
-        self.apply(answers)
-    (self.root / 'cache/last-loaded.json').write_text('{}')
-    with self.assertRaisesRegex(pkg.Refused, 'ls2'):
-      self.apply()
+  def test_fail_closed_parking_for_every_model(self):
+    last = self.root / 'cache/last-loaded.json'
+    for name, sha in MODELS.items():
+      last.write_text(json.dumps({'sha256': sha, 'frame_skip': 4, 'backend': 'trt'}))
+      for answers in [(), (b'PARKED\nextra',), (b'NO\n',), (b'PARKED \n',)]:
+        with self.subTest(name=name, answers=answers), self.assertRaises(pkg.Refused):
+          self.apply(answers)
     self.service.assert_not_called()
+    self.commit.assert_not_called()
+    self.assertEqual(self.api.SERVER.read_bytes(), b'previous')
+
+  def test_any_recorded_engine_updates_without_a_switch(self):
+    last = self.root / 'cache/last-loaded.json'
+    for name, sha in MODELS.items():
+      with self.subTest(name=name):
+        record = json.dumps({'sha256': sha, 'frame_skip': 4, 'backend': 'trt'})
+        last.write_text(record)
+        self.api.SERVER.write_bytes(b'previous')
+        self.service.reset_mock()
+        self.commit.reset_mock()
+        self.apply()
+        self.assertEqual(self.operations(), ['stop', 'start'])
+        self.commit.assert_called_once()
+        # The model record is only read, never rewritten to another engine.
+        self.assertEqual(last.read_text(), record)
+
+  def test_any_recorded_engine_is_restored_after_a_failure(self):
+    last = self.root / 'cache/last-loaded.json'
+    for name, sha in MODELS.items():
+      with self.subTest(name=name):
+        last.write_text(json.dumps({'sha256': sha}))
+        self.service.reset_mock()
+        self.api.link.validate.side_effect = OSError('failed')
+        with self.assertRaises(OSError):
+          self.apply()
+        self.assertEqual(self.operations(), ['stop', 'start', 'stop', 'start'])
+        self.assertEqual(self.api.SERVER.read_bytes(), b'previous')
+        self.assertEqual(json.loads(last.read_text())['sha256'], sha)
+    self.commit.assert_not_called()
+
+  def test_missing_corrupt_or_linked_engine_record_is_refused_before_parking(self):
+    last = self.root / 'cache/last-loaded.json'
+    good = json.dumps({'sha256': MODELS['r2']}).encode()
+    bad = [b'', b'{', b'{}', b'[]', b'null', b'"' + MODELS['r2'].encode() + b'"', b'\xff\xfe', b'[' * 4000,
+           b'{"sha256":null}', b'{"sha256":["' + MODELS['r2'].encode() + b'"]}', good[:-3] + b'"}',
+           good.replace(b'0e42', b'0E42'), good.replace(b'"}', b'\\n"}'), good + b' ' * 4096]
+    for data in bad:
+      last.write_bytes(data)
+      with self.subTest(data=data[:80]):
+        self.check_refused()
+    real = self.root / 'real.json'
+    real.write_bytes(good)
+    last.unlink()
+    self.check_refused()
+    last.symlink_to(real)
+    self.check_refused()
+    last.unlink()
+    last.mkdir()
+    self.check_refused()
+    last.rmdir()
+    os.mkfifo(last)
+    self.check_refused()
+    self.service.assert_not_called()
+    self.commit.assert_not_called()
+
+  def check_refused(self):
+    # Nothing may be asked of the comma, so it never enters HOLD.
+    with channel() as (wire, seen), self.assertRaisesRegex(pkg.Refused, '^engine$'):
+      rx.apply(self.api, self.root, '192.168.60.34', wire, self.commit)
+    self.assertEqual(seen, [])
 
   def test_abort_after_preparation(self):
     with self.assertRaisesRegex(pkg.Refused, 'disconnect'):

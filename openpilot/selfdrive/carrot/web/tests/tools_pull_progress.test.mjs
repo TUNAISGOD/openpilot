@@ -147,7 +147,7 @@ test("retry click is delivered once before closing the result dialog", async () 
 });
 
 // Records of the comma's jetson_progress for each approved scenario.
-const USB_WAIT = "LS2 / CCNC USB 대기 중";
+const USB_WAIT = "젯슨 / CCNC USB 대기 중";
 const usbPending = { phase: "downloading", percent: 24, bytes: 312400000, total: 793400000,
   start_mode: "parked", notice: "usb_pending", reason: USB_WAIT };
 const deferred = extra => ({ done: true, comma_update: { phase: "current" },
@@ -167,7 +167,7 @@ test("USB still booting at 1% downloads ahead with a sky card, in all languages"
   assert.equal(view.side.title, "먼저 파일부터 받습니다");
   assert.equal(view.side.body, "젯슨 USB 연결이 아직 준비되지 않아 1%에서 멈추지 않고 다운로드·검증을 먼저 진행합니다.");
   assert.equal(view.side.label + view.side.reason, "현재 상태: " + USB_WAIT);
-  assert.match(pullView({ jetson_progress: usbPending }, "en").side.reason, /Waiting for LS2/);
+  assert.match(pullView({ jetson_progress: usbPending }, "en").side.reason, /Waiting for Jetson/);
   assert.match(pullView({ jetson_progress: usbPending }, "zh").side.reason, /正在等待/);
 });
 
@@ -219,9 +219,10 @@ test("a 55% deferral is a finished download, not a failure", () => {
   assert.deepEqual([usb.title, usb.side.tone, usb.side.reason, usb.retryLabel, usb.devices[1].state],
     ["다운로드 완료 · USB 대기", "sky", USB_WAIT, "이어하기 / 재시도", "ready"]);
 
-  const ls2 = pullView(deferred({ start_mode: "parked", reason: "LS2 전환 필요" }));
-  assert.equal(ls2.title, "다운로드 완료 · LS2 전환 대기");
-  assert.equal(ls2.retryLabel, "이어하기 / 재시도");
+  const receiver = pullView(deferred({ start_mode: "parked", reason: "젯슨 수신기 업데이트 필요" }));
+  assert.equal(receiver.title, "다운로드 완료 · 젯슨 수신기 업데이트 필요");
+  assert.equal(receiver.retryLabel, "이어하기 / 재시도");
+  assert.match(receiver.note, /수신기를 한 번 업데이트하거나, P단 정차 중 LS2 Nav v2 A0로/);
 });
 
 test("older jobs, early refusals and real failures keep their previous display", () => {
@@ -273,6 +274,29 @@ test("an unknown start or an unpaired Jetson shows no start badge", () => {
   }
 });
 
+test("an offroad start installs without a Park signal and is never called Park or driving", () => {
+  const progress = { ...usbPending, start_mode: "offroad", notice: null, reason: null };
+  for (const [phase, percent, note] of [["checking", 1, /시동을 켜지 말고/], ["downloading", 30, /다운로드 중에도 전원/],
+    ["transferring", 72, /시동을 켜지 말고/], ["installing", 88, /시동을 켜지 말고/]]) {
+    const view = pullView({ comma_update: staged, jetson_progress: { ...progress, phase, percent } });
+    assert.deepEqual(view.mode, { tone: "green", text: "시동 꺼짐·차량 분리 시작" });
+    assert.deepEqual([view.side.tone, view.side.kicker], ["green", "시동 꺼짐·차량 분리 확인됨"]);
+    assert.match(view.note, note);
+    assert.doesNotMatch(JSON.stringify(view), /운행 중|D\/N\/R|P단 정차|P단을 유지|P단과 전원/);
+  }
+  const usb = pullView({ comma_update: staged, jetson_progress: { ...progress, notice: "usb_pending", reason: USB_WAIT } });
+  assert.equal(usb.side.tone, "sky");
+  assert.match(usb.side.hint, /시동이 꺼져 있으면/);
+  const lost = pullView(deferred({ start_mode: "offroad", notice: "park_lost", reason: "carState 없음/무효" }));
+  assert.equal(lost.side.hint, "(시작: 시동 꺼짐·차량 분리)");
+  assert.match(lost.note, /도중에 상태가 바뀌어 55%/);
+  assert.equal(lost.canRetry, true);
+  // Nothing inherited from Object may pass as a start.
+  for (const start_mode of ["constructor", "toString", "__proto__", 1, {}]) {
+    assert.equal(pullView({ comma_update: staged, jetson_progress: { ...progress, start_mode } }).mode, null);
+  }
+});
+
 test("JetlinkMode changed during the download asks for JetlinkMode 0, not for Park", () => {
   const MODE = "JetlinkMode!=0";
   const running = pullView({ comma_update: staged, jetson_progress: { ...usbPending, notice: null, reason: MODE } });
@@ -293,8 +317,8 @@ test("JetlinkMode changed during the download asks for JetlinkMode 0, not for Pa
 test("every scenario is complete in Korean, English and Chinese", () => {
   const raw = ["P단 아님", "standstill=false", "|vEgo|>=0.01", "주행 보조 활성", "JetlinkMode!=0", "carState 없음/무효",
     "carState 지연(>=500ms)", "selfdriveState 없음/무효", "selfdriveState 지연(>=500ms)", "park-lock", USB_WAIT,
-    "LS2 전환 필요", "운행 중 시작", "정차 조건 일시 해제"];
-  const jobs = raw.flatMap(reason => ["parked", "driving", "unknown"].flatMap(start_mode => [null, "usb_pending", "park_lost"].flatMap(notice => [
+    "젯슨 수신기 업데이트 필요", "운행 중 시작", "정차 조건 일시 해제"];
+  const jobs = raw.flatMap(reason => ["parked", "offroad", "driving", "unknown"].flatMap(start_mode => [null, "usb_pending", "park_lost"].flatMap(notice => [
     { comma_update: staged, jetson_progress: { ...usbPending, start_mode, notice, reason } },
     deferred({ start_mode, notice, reason }), deferred({ percent: 1, start_mode, notice, reason }),
   ])));

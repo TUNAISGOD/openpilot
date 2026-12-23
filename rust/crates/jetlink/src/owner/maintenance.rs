@@ -4,6 +4,15 @@ use super::*;
 use std::io::Write;
 pub const SOCKET: &str = "/data/jetson-pull/hold.sock";
 
+/// Every model the Git Pull can hold without a switch: any Grid8 policy,
+/// including a public r2, and the standard engines of the V8 host.
+pub(super) fn updatable(grid8: Option<crate::px420_wire::Profile>, sha: &str) -> bool {
+    match grid8 {
+        Some(profile) => profile.model() == sha,
+        None => crate::jetson_pick::base_id(sha).is_some(),
+    }
+}
+
 pub(super) fn listener(path: &Path) -> Option<UnixListener> {
     if path != Path::new("/dev/shm/carrot-jetlink.sock")
         || !Path::new("/data/jetson-pull/enabled").is_file()
@@ -18,17 +27,18 @@ pub(super) fn listener(path: &Path) -> Option<UnixListener> {
 }
 
 pub(super) fn requested(socket: &Option<UnixListener>, generation: [u8; 16]) -> Option<UnixStream> {
-    let socket = socket.as_ref()?;
-    if !crate::park::in_park() {
+    // Accept first: a drive frame then costs one empty accept, no file reads,
+    // and a request that arrived onroad is refused instead of kept for later.
+    let (mut stream, _) = socket.as_ref()?.accept().ok()?;
+    if !crate::park::r2::update_allowed() {
         return None;
     }
-    let (mut stream, _) = socket.accept().ok()?;
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
         .ok()?;
     let mut request = [0u8; 16];
     stream.read_exact(&mut request).ok()?;
-    let baseline = crate::park::r2::live()?;
+    let baseline = crate::park::r2::live_update()?;
     if request != generation || generation != baseline.generation {
         return None;
     }
@@ -73,6 +83,27 @@ pub(super) fn hold(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_supported_model_can_be_held_but_no_mismatched_or_unknown_one() {
+        use crate::{jetson_pick as pick, px420_wire::Profile};
+        for profile in Profile::ALL {
+            assert!(updatable(Some(profile), profile.model()));
+            assert!(!updatable(None, profile.model()));
+            assert!(!updatable(Some(profile), pick::LS2_SHA));
+        }
+        for sha in [
+            pick::LS2_SHA,
+            pick::SPRINGBOK_SHA,
+            pick::T6W5_SHA,
+            pick::N16_SHA,
+            pick::KR_V8_SHA,
+        ] {
+            assert!(updatable(None, sha));
+        }
+        assert!(!updatable(None, &"0".repeat(64)));
+    }
+
     #[test]
     fn maintenance_holds_only_until_release_or_loss_of_park() {
         for lost in [true, false] {

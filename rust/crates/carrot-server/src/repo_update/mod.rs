@@ -1,6 +1,9 @@
 //! Conservative recovery for abandoned Git locks.
 mod lookup;
+mod packs;
 mod processes;
+#[cfg(test)]
+mod tests;
 
 use crate::{git_status::Repository, Error};
 use num_traits::ToPrimitive;
@@ -66,6 +69,10 @@ fn identity(metadata: &Metadata) -> (u64, u64, i64, i64, u64) {
     )
 }
 
+fn removed_message(name: &str) -> String {
+    format!("[repo_update] removed abandoned {name} after checking Git processes")
+}
+
 impl Recovery {
     pub fn new(repository: Repository) -> Arc<Self> {
         Self::with_inspection(repository, Inspection::default())
@@ -106,6 +113,16 @@ impl Recovery {
         for name in ["index.lock", "shallow.lock"] {
             removed |= self.recover_lock(lock, name)?;
         }
+        // Only disk space: a failure here must not stop the Git operation.
+        if let Ok(path) = lookup::lock_path(&self.repository, lock, "objects/pack") {
+            let inspection = &self.inspection;
+            packs::remove_abandoned(
+                &path,
+                (inspection.now)(),
+                |time| drop((inspection.pause)(time)),
+                || matches!(processes::git_running(&inspection.proc_root), Ok(false)),
+            );
+        }
         Ok(removed)
     }
 
@@ -145,7 +162,7 @@ impl Recovery {
             )));
         }
         fs::remove_file(&path).map_err(|error| crate::state::io_error(error, &path))?;
-        println!("[repo_update] removed abandoned index.lock after checking Git processes");
+        println!("{}", removed_message(name));
         Ok(true)
     }
 }

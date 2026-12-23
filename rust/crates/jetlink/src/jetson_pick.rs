@@ -158,6 +158,30 @@ pub(crate) fn ls2_spec() -> Result<ModelSpec, Error> {
     Ok(spec)
 }
 
+/// The packaged Cinque v2, saved as "default". See model_spec::LEGACY_JSON.
+const DEFAULT_SHA: &str = "09d080f36965bb2a0790500452bd328aa03c484d0222aa79d1ad9f021a522aec";
+/// Every standard engine of the V8 host, by its saved choice.
+const BASE_MODELS: [(&str, &str); 6] = [
+    (LS2_ID, LS2_SHA),
+    (SPRINGBOK_ID, SPRINGBOK_SHA),
+    (T6W5_ID, T6W5_SHA),
+    ("n16", N16_SHA),
+    ("n16-kr-v8", KR_V8_SHA),
+    ("default", DEFAULT_SHA),
+];
+
+pub(crate) fn base_id(sha: &str) -> Option<&'static str> {
+    BASE_MODELS
+        .into_iter()
+        .find_map(|(id, model)| (model == sha).then_some(id))
+}
+
+pub(crate) fn base_sha(id: &str) -> Option<&'static str> {
+    BASE_MODELS
+        .into_iter()
+        .find_map(|(base, sha)| (base == id).then_some(sha))
+}
+
 pub(crate) fn springbok_spec() -> Result<ModelSpec, Error> {
     let spec = ModelSpec::parse(SPRINGBOK_SPEC)?;
     if spec.sha256 != SPRINGBOK_SHA
@@ -981,6 +1005,33 @@ mod tests {
         save_t6w5(cache, &link).unwrap();
         assert_eq!(read_preference(cache).unwrap(), "n16-kr-t6w5:n16-kr-v8");
         assert!(choices(cache, &hello, true).unwrap().springbok.is_none());
+    }
+
+    #[test]
+    fn base_models_match_their_specs_and_never_name_a_grid8_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let default = ModelSpec::parse(crate::model_spec::LEGACY_JSON.as_bytes()).unwrap();
+        let mut specs = vec![
+            (LS2_ID, ls2_spec().unwrap()),
+            (SPRINGBOK_ID, springbok_spec().unwrap()),
+            (T6W5_ID, t6w5_spec().unwrap()),
+            ("default", default),
+        ];
+        for id in ["n16", "n16-kr-v8"] {
+            save(cache, id).unwrap();
+            specs.push((id, resolve(cache).unwrap().unwrap().spec));
+        }
+        assert_eq!(specs.len(), BASE_MODELS.len());
+        for (id, spec) in specs {
+            assert_eq!(base_id(&spec.sha256), Some(id));
+            assert_eq!(base_sha(id), Some(spec.sha256.as_str()));
+        }
+        for grid8 in crate::px420_wire::Profile::ALL {
+            assert_eq!(base_id(grid8.model()), None);
+            assert_eq!(base_sha(grid8.id()), None);
+        }
+        assert_eq!(base_sha("future-model:n16"), None);
     }
 
     #[test]

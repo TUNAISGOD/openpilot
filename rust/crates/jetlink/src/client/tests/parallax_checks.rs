@@ -1669,6 +1669,62 @@ fn maintenance_before_retirement_can_return_to_original_noo_on_fresh_owner() {
 }
 
 #[test]
+fn r2_returns_after_maintenance_or_stays_on_the_saved_base_with_its_choice_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    let saved = "ls2-nav-v2-a0:springbok-1-0:n16-kr-v8";
+    std::fs::write(cache.join("orin-model"), saved).unwrap();
+    selection::remember(cache, &jetson_pick::ls2_spec().unwrap()).unwrap();
+    let r2 = Grid8::NooV8R2;
+    px::save_grid8(cache, r2.id(), true).unwrap();
+    let request = px::local_request(cache).unwrap();
+    for _ in 0..2 {
+        assert!(px::LocalBoot::claim(cache, request, false).unwrap());
+    }
+    px::LocalBoot::set_active(cache, Some(r2)).unwrap();
+    assert!(px::return_ready(cache, jetson_pick::LS2_ID, true).is_err());
+    px::return_ready(cache, r2.id(), true).unwrap();
+
+    // The host restarts on V8. A release with the same policy switches back.
+    let mut peer = nx4_peer("base");
+    peer["stateful_v2"] = json!(true);
+    peer["carrot_nav_u8_v1"] = json!(true);
+    peer[NX4_GRID8] = json!([Px421.id()]);
+    peer[grid::R2_PLAN_KEY] = json!(grid::R2_PLAN_SHA);
+    let mut client = usb(cache, peer.clone(), Value::Null, 0, true);
+    assert!(matches!(client.connect(), Err(Error::Closed)));
+    assert_eq!(
+        packet(&client.transport.sent[1]).1["tuna_nx4_select_v1"],
+        r2.id()
+    );
+
+    // A release with a newer policy key is unknown to the running client. It
+    // must serve the saved base, never a different policy under the same id.
+    px::LocalBoot::set_active(cache, Some(r2)).unwrap();
+    peer.as_object_mut().unwrap().remove(NX4_GRID8);
+    peer["tuna_nx4_grid8_future"] = json!([Px421.id()]);
+    peer[grid::R2_PLAN_KEY] = json!("0".repeat(64));
+    let mut client = v8_ls2(cache, peer, true);
+    assert_eq!(
+        client.connect().unwrap()["artifact_sha256"],
+        jetson_pick::LS2_SHA
+    );
+    let status = client.status.lock().unwrap().clone();
+    assert_eq!(status["orin_nx4_mode"], "base");
+    assert_eq!(status["orin_grid8_ready"], json!([]));
+    assert!(px::local_request(cache).unwrap() == request);
+    assert_eq!(px::profile(cache).requested_id, Some(r2.id()));
+    assert_eq!(px::profile(cache).current_id, None);
+    for id in [r2.id(), jetson_pick::LS2_ID] {
+        assert!(px::return_ready(cache, id, true).is_err());
+    }
+    assert_eq!(
+        std::fs::read_to_string(cache.join("orin-model")).unwrap(),
+        saved
+    );
+}
+
+#[test]
 fn retired_noo_falls_back_to_ls2_without_switch_or_r2_approval() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path();

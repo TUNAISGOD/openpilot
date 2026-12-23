@@ -8,9 +8,14 @@ use super::{
     commands::{git, run, Deadline, Options},
     text, Failure, Repository,
 };
+use std::{collections::HashSet, time::Instant};
 
 /// The limit Carrot Web has for a branch change: a whole tree on a depth-1 clone.
 const BRANCH_CHANGE_SECONDS: u64 = 300;
+/// All fetches of one pull together.
+const PULL_SECONDS: u64 = 180;
+/// As many commits as the web's git log can show to go back to.
+const KEPT: usize = 50;
 
 pub(super) fn is_shallow(repository: &Repository<'_>) -> Result<bool, Failure> {
     Ok(git(
@@ -218,8 +223,67 @@ fn fetch(
     Ok(())
 }
 
-/// On a shallow clone, deepens until `before` is linked to `expected`, at most
-/// 64 commits.
+fn has_commit(repository: &Repository<'_>, commit: &str) -> Result<bool, Failure> {
+    let object = format!("{commit}^{{commit}}");
+    let args = ["cat-file", "-e", &object];
+    Ok(run(repository, &args, Deadline::Integer(15))?.code == 0)
+}
+
+/// Whether the history of these revisions stops at a shallow boundary.
+fn cut_off(repository: &Repository<'_>, revisions: &[&str]) -> Result<bool, Failure> {
+    let path = git(
+        repository,
+        &["rev-parse", "--git-path", "shallow"],
+        Options::default(),
+    )?;
+    let boundaries = match std::fs::read_to_string(repository.directory.join(path)) {
+        Ok(boundaries) => boundaries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Failure::Caught(format!("Git shallow: {error}"))),
+    };
+    let boundaries: HashSet<_> = boundaries.lines().collect();
+    let mut args = vec!["rev-list"];
+    args.extend(revisions);
+    let commits = git(repository, &args, Options::default())?;
+    Ok(commits.lines().any(|commit| boundaries.contains(commit)))
+}
+
+fn count(repository: &Repository<'_>, args: &[&str]) -> Result<usize, Failure> {
+    git(repository, args, Options::default())?
+        .parse()
+        .map_err(|_| Failure::Caught("Unable to measure shallow history.".into()))
+}
+
+/// How many commits, `before` included, a fetch must keep behind it: all of a
+/// complete history, else up to `KEPT` or the first merge (a depth counts
+/// along every parent, so past a merge it could download old history).
+fn kept_history(repository: &Repository<'_>, before: &str) -> Result<usize, Failure> {
+    if !cut_off(repository, &[before])? {
+        // One more, or the root commit itself becomes a boundary.
+        return Ok(1 + count(repository, &["rev-list", "--count", before])?);
+    }
+    let limit = format!("--max-count={KEPT}");
+    let args = ["rev-list", "--first-parent", "--parents", &limit, before];
+    let commits = git(repository, &args, Options::default())?;
+    let mut commits = commits.lines();
+    let mut kept = 0;
+    // A merge is listed with two parents or more.
+    while commits.next().is_some_and(|commit| {
+        kept += 1;
+        commit.split(' ').count() <= 2
+    }) {}
+    Ok(kept)
+}
+
+/// Fetches `expected` with the commits that link it to `before`; on a shallow
+/// clone it looks for `before` up to 64 commits away.
+///
+/// Always an absolute `--depth`, counted from `expected`. `--deepen` moves
+/// every boundary in .git/shallow that the server knows: 50 old releases and
+/// branches were downloaded one commit further, past the time limit, for an
+/// update of two commits. A depth also makes the server drop a boundary whose
+/// parents are already here. Counting in the history behind `before` leaves
+/// that history and its boundary where they are.
 pub(super) fn link_history(
     repository: &Repository<'_>,
     remote: &str,
@@ -227,34 +291,32 @@ pub(super) fn link_history(
     expected: &str,
     before: &str,
 ) -> Result<(), Failure> {
-    for increment in [1, 3, 12, 48] {
-        if is_ancestor(repository, before, expected)? {
-            break;
+    if has_commit(repository, expected)? && is_ancestor(repository, before, expected)? {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let kept = kept_history(repository, before)?;
+    // A release is two commits.
+    for distance in [2, 4, 8, 16, 32, 64] {
+        if has_commit(repository, expected)? {
+            if is_ancestor(repository, before, expected)?
+                || is_ancestor(repository, expected, before)?
+                || !cut_off(repository, &[expected, &format!("^{before}")])?
+            {
+                break;
+            }
+            // `before` is further away than the commits already here: a retry
+            // does not download them again.
+            let args = ["rev-list", "--first-parent", "--count", expected];
+            if distance < count(repository, &args)? {
+                continue;
+            }
         }
-        if is_ancestor(repository, expected, before)? || !is_shallow(repository)? {
-            break;
-        }
-        // Count the first-parent history already present so a retry cannot
-        // keep downloading history after reaching the same limit.
-        let depth = git(
-            repository,
-            &[
-                "rev-list",
-                "--first-parent",
-                "--count",
-                "--max-count=65",
-                expected,
-            ],
-            Options::default(),
-        )?
-        .parse::<u32>()
-        .map_err(|_| Failure::Caught("Unable to measure shallow history.".into()))?;
-        let deepen = increment.min(65u32.saturating_sub(depth));
-        if deepen == 0 {
-            break;
-        }
-        let depth = format!("--deepen={deepen}");
-        fetch(repository, remote, source, expected, (Some(&depth), 45))?;
+        let depth = format!("--depth={}", kept + distance);
+        let depth = is_shallow(repository)?.then_some(depth.as_str());
+        let left = PULL_SECONDS.saturating_sub(started.elapsed().as_secs());
+        let limits = (depth, left.max(1));
+        fetch(repository, remote, source, expected, limits)?;
     }
     Ok(())
 }
@@ -268,23 +330,6 @@ pub(super) fn fetch_branch(
 ) -> Result<(), Failure> {
     let source = format!("refs/heads/{branch}");
     let target = format!("refs/remotes/{remote}/{branch}");
-    let object = format!("{expected}^{{commit}}");
-    if run(
-        repository,
-        &["cat-file", "-e", &object],
-        Deadline::Integer(15),
-    )?
-    .code
-        != 0
-    {
-        let depth = is_shallow(repository)?.then_some("--depth=1");
-        let seconds = match (before, depth) {
-            (None, _) => BRANCH_CHANGE_SECONDS,
-            (Some(_), Some(_)) => 45,
-            (Some(_), None) => 180,
-        };
-        fetch(repository, remote, &source, expected, (depth, seconds))?;
-    }
     if let Some(before) = before {
         link_history(repository, remote, &source, expected, before)?;
         if !is_ancestor(repository, before, expected)? {
@@ -292,6 +337,11 @@ pub(super) fn fetch_branch(
                 "Cannot fast-forward to {remote}/{branch}: local HEAD is ahead, has diverged, or is beyond the shallow history limit. Local HEAD was preserved."
             )));
         }
+    } else if !has_commit(repository, expected)? {
+        // Adds this branch's boundary and moves no other.
+        let depth = is_shallow(repository)?.then_some("--depth=1");
+        let limits = (depth, BRANCH_CHANGE_SECONDS);
+        fetch(repository, remote, &source, expected, limits)?;
     }
     // Publish the advertised tip only after the fetch and any ancestry check.
     let publish = ["update-ref", target.as_str(), expected];
