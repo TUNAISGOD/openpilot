@@ -89,8 +89,7 @@ pub(super) fn run(
         heads: &heads,
     };
     let prepared = upstream::choose(repository, &selection, options.upstream)?;
-    let shallow = shallow::is_shallow(repository)?;
-    let scoped_fetch = shallow || options.pull;
+    let limited = options.pull || shallow::is_shallow(repository)?;
     if options.pull && prepared.target.is_empty() {
         return Err(Failure::Caught(
             "Select a branch with an upstream before pulling.".into(),
@@ -115,7 +114,8 @@ pub(super) fn run(
     )?);
     let source = format!("refs/heads/{}", prepared.target);
     let destination = format!("refs/remotes/{selected}/{}", prepared.target);
-    if scoped_fetch && !prepared.target.is_empty() {
+    // Only the target is fetched; the branch list asks the server.
+    if !prepared.target.is_empty() {
         if shallow::excluded(&specs, &source) {
             return Err(Failure::Caught(format!(
                 "Branch {source} is excluded by the fetch configuration."
@@ -178,31 +178,13 @@ pub(super) fn run(
     let has_exact = specs
         .iter()
         .any(|spec| spec.trim_start_matches('+') == exact);
-    if !specs.contains(&wildcard) && !has_exact && (!scoped_fetch || !prepared.target.is_empty()) {
+    if !specs.contains(&wildcard) && !has_exact && (!limited || !prepared.target.is_empty()) {
         git(
             repository,
             &["config", "--local", "--add", &key, &wildcard],
             Options::default(),
         )?;
         messages.push(format!("Enabled remote branch tracking for {selected}."));
-    }
-    if !scoped_fetch {
-        let mut fetch = vec!["fetch", "--prune", "--no-recurse-submodules", selected];
-        let reference = format!("+{source}:{destination}");
-        if !prepared.target.is_empty() {
-            fetch.push(&reference);
-        }
-        let output = git(
-            repository,
-            &fetch,
-            Options {
-                deadline: Deadline::Float(180),
-                ..Options::default()
-            },
-        )?;
-        if !output.is_empty() {
-            messages.push(output);
-        }
     }
     if !prepared.target.is_empty() {
         messages.push(upstream::finish(repository, &selection, &prepared)?);

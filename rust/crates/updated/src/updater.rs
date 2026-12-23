@@ -221,19 +221,11 @@ impl<'a> Updater<'a> {
         let output = self
             .context
             .commands
-            .run(&args(&["git", "fetch", "origin", &branch]), Some(&merged))?;
+            .run(&fetch_command(&branch), Some(&merged))?;
         report::info(self.context.logger, &format!("git fetch success: {output}"))?;
         report::info(self.context.logger, "git reset in progress")?;
         let commands = [
-            args(&[
-                "git",
-                "checkout",
-                "--force",
-                "--no-recurse-submodules",
-                "-B",
-                &branch,
-                "FETCH_HEAD",
-            ]),
+            checkout_command(&branch),
             args(&[
                 "git",
                 "branch",
@@ -271,6 +263,26 @@ impl<'a> Updater<'a> {
         Ok(())
     }
 }
+/// The one branch that is staged, without tags: Git adds every tag whose commit
+/// is here. No --depth, unlike a branch change: the comma 4 installer goes back
+/// to the installed source only when that is an ancestor of the new one.
+fn fetch_command(branch: &str) -> Vec<String> {
+    args(&["git", "fetch", "--no-tags", "origin", branch])
+}
+/// AGNOS 20.8 has no git-lfs: the hook it left would fail this step.
+fn checkout_command(branch: &str) -> Vec<String> {
+    args(&[
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "checkout",
+        "--force",
+        "--no-recurse-submodules",
+        "-B",
+        branch,
+        "FETCH_HEAD",
+    ])
+}
 fn short(value: &str) -> String {
     value.chars().take(7).collect()
 }
@@ -292,4 +304,77 @@ pub fn remote_head(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((hash, branch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run(directory: &Path, argv: &[String]) -> std::process::Output {
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(directory)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap()
+    }
+    fn git(directory: &Path, values: &[&str]) -> String {
+        let identity = [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+        ];
+        let output = run(directory, &args(&[&identity[..], values].concat()));
+        assert!(output.status.success(), "git {values:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    /// AGNOS 20.8: the hook git-lfs left in the clone fails without git-lfs.
+    #[test]
+    fn a_failing_post_checkout_hook_does_not_fail_the_staged_checkout() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (seed, merged) = (root.path().join("seed"), root.path().join("merged"));
+        std::fs::create_dir(&seed).unwrap();
+        git(&seed, &["init", "-q", "-b", "TUNA-RUST"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(root.path(), &["clone", "-q", "seed", "merged"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git(&seed, &["tag", "prebuilt-two"]);
+        git(&seed, &["switch", "-q", "-c", "other"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "three"]);
+        let hook = merged.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ncommand -v no-such-git-lfs >/dev/null 2>&1 || exit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fetched = run(&merged, &fetch_command("TUNA-RUST"));
+        assert!(fetched.status.success(), "{fetched:?}");
+        assert_eq!(git(&merged, &["tag"]), "", "tags are not fetched");
+        let refs = git(
+            &merged,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        );
+        assert!(!refs.contains("other"), "{refs}");
+
+        let checkout = checkout_command("TUNA-RUST");
+        let hooked: Vec<_> = [&checkout[..1], &checkout[3..]].concat();
+        assert!(!run(&merged, &hooked).status.success());
+        let staged = run(&merged, &checkout);
+        assert!(staged.status.success(), "{staged:?}");
+        assert_eq!(
+            git(&merged, &["rev-parse", "HEAD"]),
+            git(&seed, &["rev-parse", "TUNA-RUST"])
+        );
+    }
 }

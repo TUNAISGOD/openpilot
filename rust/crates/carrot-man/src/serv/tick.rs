@@ -399,12 +399,13 @@ impl CarrotServ {
             self.corner_peak = 0.;
         }
         let (desired, source) = candidates
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(speed, _)| speed.is_finite())
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap_or((250., "none"));
         let (desired_speed, source) = if let Some(car) = car {
-            self.gas_floor(car, desired, source, road_changed, input.now)
+            self.navigation_overrides(car, (desired, source), road_changed, input.now, &candidates)
         } else {
             (desired, source.into())
         };
@@ -684,6 +685,84 @@ mod camera_tests {
         let next_external = s.tick(input);
         assert_eq!(next_external.source, "cam");
         assert_eq!(next_external.desired_speed, external.desired_speed);
+    }
+
+    /// A gas tap over a bump leaves the camera, section and curve behind it.
+    #[test]
+    fn a_gas_tap_over_a_bump_leaves_the_slowdowns_behind_it() {
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        for (key, value) in [
+            ("AutoNaviSpeedCtrlMode", "2"),
+            ("VehicleNaviCanControl", "2"),
+            ("VehicleSpeedCameraControlMode", "1"),
+            ("AutoNaviSpeedSafetyFactor", "100"),
+            ("AutoNaviSpeedDecelRate", "135"),
+            ("AutoCurveSpeedLowerLimit", "30"),
+            ("AutoNaviSpeedBumpSpeed", "30"),
+            ("AutoNaviSpeedBumpTime", "1"),
+            ("AutoRoadSpeedLimitOffset", "-1"),
+            ("VehicleNaviSpeedCtrlEnd", "6"),
+            ("TurnSpeedControlMode", "1"),
+        ] {
+            params.put(key, value.as_bytes()).unwrap();
+        }
+        let settings = Settings::read(&params).unwrap();
+        for other in ["hda", "hda_section", "vturn"] {
+            let mut s = CarrotServ::new(settings.clone());
+            let mut input = TickInput {
+                now: 1.,
+                car: Some(CarState {
+                    can_valid: true,
+                    v_ego: 23.,
+                    v_cruise: 100.,
+                    speed_bump_distance: 5.,
+                    ..CarState::default()
+                }),
+                selfdrive_alive: true,
+                distance_traveled: 0.,
+                vision_speed: 250.,
+                route_speed: 250.,
+                gps: Default::default(),
+                nav_instruction: None,
+                lane_change_wait: 0,
+                path_bend: None,
+            };
+            let detect = |input: &mut TickInput, on: bool| {
+                let car = input.car.as_mut().unwrap();
+                match other {
+                    "hda" => {
+                        car.speed_limit = 50.;
+                        car.speed_limit_distance = if on { 10. } else { 0. };
+                    }
+                    "hda_section" => {
+                        car.vehicle_navi_section_active = on;
+                        car.vehicle_navi_speed = 50.;
+                    }
+                    _ => input.vision_speed = if on { 50. } else { 250. },
+                }
+            };
+            let mut tick = |input: &TickInput| {
+                let d = s.tick(input.clone());
+                (d.desired_speed.round(), d.source)
+            };
+            detect(&mut input, true);
+            assert_eq!(tick(&input), (30., "hda_bump".into()), "{other}");
+            input.car.as_mut().unwrap().gas_pressed = true;
+            assert_eq!(tick(&input), (83., "gas".into()), "{other}");
+            input.car.as_mut().unwrap().gas_pressed = false;
+            assert_eq!(tick(&input), (50., other.into()));
+            // Released, then detected again, still before the bump.
+            detect(&mut input, false);
+            assert_eq!(tick(&input), (83., "gas".into()), "{other}");
+            detect(&mut input, true);
+            assert_eq!(tick(&input), (50., other.into()));
+            // Past the bump the other one stays, and the floor is gone.
+            input.car.as_mut().unwrap().speed_bump_distance = 0.;
+            assert_eq!(tick(&input), (50., other.into()));
+            detect(&mut input, false);
+            assert_ne!(tick(&input).1, "gas", "{other}");
+        }
     }
 }
 

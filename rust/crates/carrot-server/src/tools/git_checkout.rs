@@ -24,13 +24,11 @@ pub(super) async fn checkout(context: &Context, body: &Value) -> Result<Reply, F
         if configured.code != 0 {
             return context.result(configured, None);
         }
-        let fetched = context
-            .git(&["fetch", "--prune", "--", remote], 300, true)
-            .await?;
+        let fetched = context.fetch_branch(remote, local).await?;
         if fetched.code != 0 {
             return context.result(fetched, None);
         }
-        format!("refs/remotes/{remote}/{local}")
+        fetched.output
     } else {
         let exists = context
             .git(
@@ -47,11 +45,11 @@ pub(super) async fn checkout(context: &Context, body: &Value) -> Result<Reply, F
         if exists.code == 0 {
             local.into()
         } else {
-            let fetched = context.native_fetch().await?;
+            let fetched = context.fetch_branch("origin", local).await?;
             if fetched.code != 0 {
                 return context.result(fetched, None);
             }
-            format!("origin/{local}")
+            fetched.output
         }
     };
     let result = context

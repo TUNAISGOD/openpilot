@@ -18,6 +18,9 @@ done
 helper_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$root"
 root=$(pwd -P)
+# AGNOS 20.8 has no git-lfs, and the post-checkout hook it left in the clone
+# then makes a git switch that worked report a failure.
+git() { command git -c core.hooksPath=/dev/null "$@"; }
 prepare_comma4() {
   [[ -f /AGNOS && $(uname -m) == aarch64 ]] || return 0
   local model manifest=rust/tuna-c4-manifest.json
@@ -47,7 +50,7 @@ if [[ $mode == --ff-only ]]; then
   git --no-replace-objects merge-base --is-ancestor HEAD "$commit" ||
     { echo 'Cannot fast-forward to the selected commit' >&2; exit 1; }
   prepare_comma4
-  exec git --no-replace-objects merge --ff-only --no-autostash -- "$commit"
+  exec git -c core.hooksPath=/dev/null --no-replace-objects merge --ff-only --no-autostash -- "$commit"
 fi
 
 commit=$(git rev-parse --verify --end-of-options "$target^{commit}")

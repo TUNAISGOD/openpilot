@@ -22,6 +22,8 @@ mod git_pull;
 mod git_remote;
 mod git_reset;
 mod git_summary;
+#[cfg(test)]
+mod git_tests;
 mod group;
 pub mod http;
 pub mod info;

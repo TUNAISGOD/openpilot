@@ -3,37 +3,57 @@ use super::{
     runner::{Completed, Failure},
     text,
 };
-use crate::{json_fields::set, Value};
+use crate::{git_config::ServerRefs, json_fields::set, Value};
+
+/// The servers' branches, and those already here of a remote that did not answer.
+fn remote_names(server: &ServerRefs, here: &str) -> String {
+    let kept = here.lines().map(str::trim).filter(|name| {
+        server.failed.iter().any(|(remote, _)| {
+            name.strip_prefix(remote.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    });
+    let names: Vec<_> = server
+        .names
+        .iter()
+        .map(String::as_str)
+        .chain(kept)
+        .collect();
+    names.join("\n")
+}
 
 pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
-    context.progress("fetch --all --prune --no-tags", 1, 2)?;
-    // The list reads branches only. Fetching the upstream carrot remote's new
-    // tags took 208 s on a device (2026-11-27), past the 180 s limit, and the
-    // whole list failed: tags are skipped, and a slow or failed fetch still
-    // lists the refs already fetched.
-    let fetch = match context
-        .git(&["fetch", "--all", "--prune", "--no-tags"], 180, true)
-        .await
-    {
-        Ok(fetch) if fetch.code == 0 => fetch,
-        Ok(fetch) => {
-            if context.streaming() {
-                context.append("\n(fetch failed: listing the branches already fetched)\n")?;
-            }
-            fetch
+    context.progress("git ls-remote --heads", 1, 2)?;
+    // The names come from the servers. Fetching every branch of the remotes was
+    // cut at the 180 s limit (GBs after device_cleanup.sh dropped them) and
+    // then listed the current one alone. A remote that cannot be asked is
+    // listed from the refs already here.
+    let server = match context.server_refs(None).await? {
+        Ok(server) => server,
+        Err(message) => {
+            return context.result(
+                Completed {
+                    streams: None,
+                    code: 1,
+                    output: message,
+                },
+                None,
+            )
         }
-        Err(Failure::Timeout) => {
-            if context.streaming() {
-                context.append("\n(fetch timed out: listing the branches already fetched)\n")?;
-            }
-            Completed {
-                streams: None,
-                code: 124,
-                output: "fetch timed out".into(),
-            }
-        }
-        Err(error) => return Err(error),
     };
+    let mut asked = Vec::new();
+    for remote in &server.answered {
+        asked.push(format!("{remote}: listed by its server"));
+    }
+    for (remote, message) in &server.failed {
+        asked.push(format!(
+            "{remote}: {message}\n(listing the branches already fetched)"
+        ));
+    }
+    let asked = asked.join("\n");
+    if context.streaming() {
+        context.append(&format!("{asked}\n"))?;
+    }
     context.progress("git refs", 2, 2)?;
     let local = context
         .git(
@@ -42,13 +62,14 @@ pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
             false,
         )
         .await?;
-    let remote = context
+    let mut remote = context
         .git(
             &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
             30,
             false,
         )
         .await?;
+    remote.output = remote_names(&server, &remote.output);
     if context.streaming() && (!local.output.is_empty() || !remote.output.is_empty()) {
         context.append("\n$ git refs\n")?;
         if !local.output.is_empty() {
@@ -68,7 +89,7 @@ pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
             Completed {
                 streams: None,
                 code,
-                output: format!("{}\n\n{}\n{}", fetch.output, local.output, remote.output)
+                output: format!("{asked}\n\n{}\n{}", local.output, remote.output)
                     .trim()
                     .into(),
             },
@@ -175,7 +196,7 @@ pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
             true,
         )?
     } else {
-        fetch.output
+        asked
     };
     Ok(Reply::ok(Value::object([
         ("ok", Value::Bool(true)),
@@ -209,4 +230,23 @@ pub(super) async fn list(context: &Context) -> Result<Reply, Failure> {
         ),
         ("remote_urls", remote_urls),
     ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_that_did_not_answer_is_listed_from_the_refs_here() {
+        let server = ServerRefs {
+            names: vec!["origin/TUNA-RUST".into(), "origin/new".into()],
+            answered: vec!["origin".into()],
+            failed: vec![("fork".into(), "offline".into())],
+        };
+        let here = "origin/stale\nfork\nfork/dev\nforked/x";
+        assert_eq!(
+            remote_names(&server, here),
+            "origin/TUNA-RUST\norigin/new\nfork/dev"
+        );
+    }
 }

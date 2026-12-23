@@ -166,32 +166,26 @@ pub(super) fn branch_refs(config: &Config) -> Result<(String, String), Failure> 
         launcher: &config.launcher,
         lock: Some(lock.as_fd()),
     };
-    let shallow = git_config::is_shallow(&repository)?;
-    if !shallow {
-        checked_git(config, &["fetch", "--all", "--prune"], &lock)?;
+    // The servers' branch names (ls-remote) instead of a fetch of every branch,
+    // which downloaded GBs and timed out.
+    let server = git_config::server_refs(&repository)?;
+    if server.answered.is_empty() && !server.failed.is_empty() {
+        let errors: Vec<_> = server.failed.into_iter().map(|(_, error)| error).collect();
+        return Err(Error::Source(errors.join("\n")).into());
     }
     let current = checked_git(config, &["branch", "--show-current"], &lock)?;
-    let mut args = vec![
-        "for-each-ref",
-        "--format=%(refname:short)\t%(refname)\t%(upstream:short)",
-        "refs/heads/",
-    ];
-    if !shallow {
-        args.push("refs/remotes/");
-    }
-    let mut refs = checked_git(config, &args, &lock)?;
-    if shallow {
-        let remotes = checked_git(config, &["remote"], &lock)?;
-        for remote in remotes.lines() {
-            let heads = checked_git(config, &["ls-remote", "--heads", "--", remote], &lock)?;
-            for (name, _) in heads.lines().filter_map(|line| {
-                let (commit, reference) = line.split_once('\t')?;
-                Some((reference.strip_prefix("refs/heads/")?, commit))
-            }) {
-                use std::fmt::Write;
-                let _ = write!(refs, "\n{remote}/{name}\trefs/remotes/{remote}/{name}");
-            }
-        }
+    let mut refs = checked_git(
+        config,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(refname)\t%(upstream:short)",
+            "refs/heads/",
+        ],
+        &lock,
+    )?;
+    for name in &server.names {
+        use std::fmt::Write;
+        let _ = write!(refs, "\n{name}\trefs/remotes/{name}");
     }
     Ok((current, refs))
 }
@@ -412,4 +406,124 @@ pub(super) fn internal_command(arguments: &[OsString]) -> Result<Option<i32>, Er
         }
         argv => inherited(&config, argv, &lock)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    fn git(directory: &Path, args: &[&str]) -> Result<String, String> {
+        // The actions inherit this environment: never run them on another repository.
+        assert!(std::env::var_os("GIT_DIR").is_none(), "unset GIT_DIR");
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Ok(String::from_utf8(output.stdout).unwrap().trim().into())
+        } else {
+            Err(String::from_utf8(output.stderr).unwrap())
+        }
+    }
+    fn commit(seed: &Path, message: &str) {
+        git(seed, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+    }
+
+    /// The 6999 page on a full and a shallow clone with the current branch
+    /// alone, and AGNOS 20.8's post-checkout hook without git-lfs.
+    #[test]
+    fn the_branch_list_and_a_branch_change_download_only_the_chosen_branch() {
+        for shallow in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (seed, device) = (root.path().join("seed"), root.path().join("device"));
+            fs::create_dir(&seed).unwrap();
+            git(&seed, &["init", "-q", "-b", "TUNA-RUST"]).unwrap();
+            commit(&seed, "base");
+            for branch in ["feature", "heavy"] {
+                git(&seed, &["switch", "-q", "-c", branch, "TUNA-RUST"]).unwrap();
+                commit(&seed, branch);
+            }
+            let url = format!("file://{}", seed.display());
+            let mut clone = vec!["clone", "-q", "--single-branch", "--branch", "TUNA-RUST"];
+            clone.extend(shallow.then_some("--depth=1"));
+            clone.extend([url.as_str(), "device"]);
+            git(root.path(), &clone).unwrap();
+            let config = |args: &[&str]| git(&device, &[&["config"][..], args].concat()).unwrap();
+            config(&[
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ]);
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/device_stage_update.sh");
+            let script = fs::read_to_string(script).unwrap().replace("\r\n", "\n");
+            for (path, text) in [
+                ("rust/bin/openpilot-runtime-install", script.as_str()),
+                (".git/hooks/post-checkout", "#!/bin/sh\nexit 2\n"),
+            ] {
+                let path = device.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, text).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let executable = std::env::current_exe().unwrap();
+            let config = Config {
+                repository: device.clone(),
+                web: root.path().into(),
+                launcher: executable
+                    .parent()
+                    .unwrap()
+                    .with_file_name("openpilot-process-child"),
+                data: root.path().into(),
+                params: root.path().into(),
+                tmux_log: root.path().join("tmux.log"),
+            };
+            let missing = |branch: &str| {
+                let tip = git(&seed, &["rev-parse", branch]).unwrap();
+                git(&device, &["cat-file", "-e", &tip]).is_err()
+            };
+
+            git(
+                &device,
+                &["remote", "add", "fork", "file:///nonexistent.git"],
+            )
+            .unwrap();
+            let Ok((current, refs)) = branch_refs(&config) else {
+                panic!("the branch list failed");
+            };
+            assert_eq!(current, "TUNA-RUST");
+            assert!(
+                refs.contains("\norigin/heavy\trefs/remotes/origin/heavy"),
+                "{refs}"
+            );
+            assert!(missing("feature") && missing("heavy"));
+
+            let lock = File::create(root.path().join("lock")).unwrap();
+            let change = |action: &str, value: Option<&str>| {
+                native_action(&config, action, value, &lock).unwrap()
+            };
+            assert_eq!(change("__fetch-native", None), 0);
+            assert!(missing("feature") && missing("heavy"));
+            assert_eq!(change("__stage-checkout", Some("origin/feature")), 0);
+            assert_eq!(
+                git(&device, &["rev-parse", "HEAD"]),
+                git(&seed, &["rev-parse", "feature"])
+            );
+            assert!(missing("heavy"));
+
+            // No server at all is an error, not an empty list.
+            git(
+                &device,
+                &["remote", "set-url", "origin", "file:///nonexistent.git"],
+            )
+            .unwrap();
+            assert!(matches!(
+                branch_refs(&config),
+                Err(Failure::Runtime(Error::Source(message))) if message.contains("nonexistent.git")
+            ));
+        }
+    }
 }

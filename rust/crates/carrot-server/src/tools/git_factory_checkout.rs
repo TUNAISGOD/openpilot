@@ -10,13 +10,13 @@ pub(super) async fn checkout(context: &Context, body: &Value) -> Result<Reply, F
     if branch.is_empty() {
         return Ok(context.invalid("missing branch", ""));
     }
-    let fetched = context.native_fetch().await?;
+    let local = branch.strip_prefix("origin/").unwrap_or(&branch);
+    let fetched = context.fetch_branch("origin", local).await?;
     if fetched.code != 0 {
         return context.result(fetched, None);
     }
-    let local = branch.strip_prefix("origin/").unwrap_or(&branch);
     let result = context
-        .stage_update(&format!("origin/{local}"), Some(local), false, false)
+        .stage_update(&fetched.output, Some(local), false, false)
         .await?;
     let staged = result.code == 0;
     let mut reply = context.result(

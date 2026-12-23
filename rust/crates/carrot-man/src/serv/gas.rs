@@ -25,6 +25,41 @@ impl CarrotServ {
         }
     }
 
+    /// The gas floor, then what a floor kept after the pedal is released may
+    /// not hide: any other source of `candidates`, since the driver overrode
+    /// one alone. Before, a tap over a bump at 50 km/h also hid a camera, a
+    /// section or a curve at 40 until the bump was gone.
+    ///
+    /// While the pedal is held the floor wins over all of them: the driver is
+    /// setting the speed. A bump behind another source stays hidden as before
+    /// (old navigation alerts can survive on fast roads).
+    pub fn navigation_overrides(
+        &mut self,
+        car: &CarState,
+        (desired, overridden): (f64, &str),
+        road_changed: bool,
+        now: f64,
+        candidates: &[(f64, &str)],
+    ) -> (f64, String) {
+        let (speed, source) = self.gas_floor(car, desired, overridden, road_changed, now);
+        if source != "gas" || car.gas_pressed {
+            return (speed, source);
+        }
+        // VehicleSpeedCameraControlMode 2 dismisses the vehicle's current
+        // enforcement event, which it can report as several sources at once.
+        let vehicle_event = |name| matches!(name, "hda" | "hda_section" | "school");
+        let mut kept = (speed, "gas");
+        for &(value, name) in candidates {
+            let dismissed = name == overridden
+                || matches!(name, "bump" | "hda_bump")
+                || vehicle_event(name) && vehicle_event(overridden);
+            if !dismissed && value.is_finite() && value < kept.0 {
+                kept = (value, name);
+            }
+        }
+        (kept.0, kept.1.into())
+    }
+
     pub fn gas_floor(
         &mut self,
         car: &CarState,
@@ -173,5 +208,143 @@ mod tests {
                 "{turn_info} {distance}"
             );
         }
+    }
+
+    fn car(kph: f64, gas: bool) -> CarState {
+        CarState {
+            v_ego: kph / 3.6,
+            gas_pressed: gas,
+            ..CarState::default()
+        }
+    }
+
+    /// One tick over `candidates`, the slowest first.
+    fn tick(s: &mut CarrotServ, c: &CarState, candidates: &[(f64, &str)]) -> (f64, String) {
+        s.navigation_overrides(c, candidates[0], false, 0., candidates)
+    }
+
+    #[test]
+    fn a_floor_hides_only_the_source_it_was_pressed_over() {
+        for (source, other) in [
+            ("hda_bump", "hda"),
+            ("hda_bump", "cam"),
+            ("hda_bump", "hda_section"),
+            ("hda_bump", "hda_curve"),
+            ("hda_bump", "vturn"),
+            ("hda_bump", "route"),
+            ("hda_bump", "stock_turn"),
+            ("hda_bump", "stock_ramp"),
+            ("bump", "section"),
+            ("bump", "waze"),
+            ("atc", "police"),
+            ("vturn", "hda_ramp"),
+            ("hda_ramp", "vturn"),
+            ("road", "school"),
+            ("atc", "atc2"),
+            ("vturn", "route"),
+            ("route", "vturn"),
+        ] {
+            let mut s = serv(-1, 0.);
+            let mut c = car(50., false);
+            let both = [(30., source), (40., other), (f64::INFINITY, "none")];
+            assert_eq!(tick(&mut s, &c, &both), (30., source.into()));
+            c.gas_pressed = true;
+            // The driver's speed, whatever else is active.
+            assert_eq!(tick(&mut s, &c, &both), (50., "gas".into()), "{source}");
+            c.gas_pressed = false;
+            assert_eq!(tick(&mut s, &c, &both), (40., other.into()), "{source}");
+            // It ends, rises over the floor or is alone: the floor is back.
+            assert_eq!(
+                tick(&mut s, &c, &[(30., source), (60., other)]),
+                (50., "gas".into())
+            );
+            assert_eq!(tick(&mut s, &c, &both[..1]), (50., "gas".into()));
+            // Detected again: it counts again.
+            assert_eq!(tick(&mut s, &c, &both), (40., other.into()), "{source}");
+            // The brake ends the floor.
+            c.brake_pressed = true;
+            assert_eq!(tick(&mut s, &c, &both), (30., source.into()), "{source}");
+        }
+    }
+
+    #[test]
+    fn of_several_others_the_slowest_counts_and_a_hidden_bump_stays_hidden() {
+        let mut s = serv(-1, 0.);
+        let mut c = car(70., false);
+        let all = [
+            (30., "atc"),
+            (60., "vturn"),
+            (35., "hda_bump"),
+            (36., "bump"),
+            (55., "hda"),
+        ];
+        tick(&mut s, &c, &all);
+        c.gas_pressed = true;
+        assert_eq!(tick(&mut s, &c, &all), (70., "gas".into()));
+        c.gas_pressed = false;
+        assert_eq!(tick(&mut s, &c, &all), (55., "hda".into()));
+    }
+
+    #[test]
+    fn a_speed_that_is_not_finite_never_replaces_the_floor() {
+        for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            let mut s = serv(-1, 0.);
+            let mut c = car(70., false);
+            let all = [(30., "hda_bump"), (bad, "vturn"), (55., "hda")];
+            tick(&mut s, &c, &all);
+            c.gas_pressed = true;
+            assert_eq!(tick(&mut s, &c, &all), (70., "gas".into()));
+            c.gas_pressed = false;
+            assert_eq!(tick(&mut s, &c, &all), (55., "hda".into()));
+            assert_eq!(tick(&mut s, &c, &all[..2]), (70., "gas".into()));
+        }
+    }
+
+    #[test]
+    fn enforced_cameras_are_never_overridden() {
+        for source in ["cam", "section", "police", "hda", "hda_section", "school"] {
+            let mut s = serv(-1, 0.);
+            let mut c = car(80., false);
+            let two = [(50., source), (60., "road")];
+            tick(&mut s, &c, &two);
+            c.gas_pressed = true;
+            assert_eq!(tick(&mut s, &c, &two), (50., source.into()));
+        }
+    }
+
+    /// VehicleSpeedCameraControlMode 2: the press dismisses the vehicle's
+    /// event, also when a section and its camera report it together.
+    #[test]
+    fn mode_two_still_dismisses_the_whole_vehicle_event() {
+        for (source, twin) in [
+            ("hda", "hda_section"),
+            ("hda_section", "hda"),
+            ("hda", "school"),
+            ("school", "hda"),
+        ] {
+            let mut s = serv(-1, 0.);
+            s.settings.camera_control_mode = 2;
+            let mut c = car(80., false);
+            let event = [(50., source), (50., twin), (90., "road")];
+            tick(&mut s, &c, &event);
+            c.gas_pressed = true;
+            assert_eq!(tick(&mut s, &c, &event), (80., "gas".into()));
+            c.gas_pressed = false;
+            assert_eq!(tick(&mut s, &c, &event), (80., "gas".into()), "{source}");
+            // Another navigation app's camera is not that event.
+            let app = [(50., source), (50., twin), (60., "cam")];
+            assert_eq!(tick(&mut s, &c, &app), (60., "cam".into()), "{source}");
+        }
+    }
+
+    /// The floor that follows a turn's cap down does not hide the others.
+    #[test]
+    fn before_a_junction_turn_the_lowered_floor_yields_to_a_slower_camera() {
+        let mut s = pressed(2, 60.);
+        let c = car(56., false);
+        let two = [(40., "route"), (45., "hda")];
+        assert_eq!(tick(&mut s, &c, &two), (45., "hda".into()));
+        // 40 * 1.3, as without a camera.
+        assert_eq!(tick(&mut s, &c, &two[..1]), (52., "gas".into()));
     }
 }

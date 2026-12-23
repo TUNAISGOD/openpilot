@@ -17,8 +17,8 @@ fn source_error(error: Failure) -> Error {
     }
 }
 
-pub(super) fn is_shallow(repository: &Repository<'_>) -> Result<bool, Error> {
-    shallow::is_shallow(repository).map_err(source_error)
+pub(super) fn server_refs(repository: &Repository<'_>) -> Result<shallow::ServerRefs, Error> {
+    shallow::server_refs(repository, None).map_err(source_error)
 }
 
 pub(super) fn fetch_for_checkout(
@@ -26,80 +26,7 @@ pub(super) fn fetch_for_checkout(
     remote: &str,
     branch: &str,
 ) -> Result<String, Error> {
-    use commands::{git, Deadline, Options};
-    let source = format!("refs/heads/{branch}");
-    let target = format!("refs/remotes/{remote}/{branch}");
-    let specs = text::lines(
-        &git(
-            repository,
-            &["config", "--get-all", &format!("remote.{remote}.fetch")],
-            Options {
-                allowed: &[0, 1],
-                ..Options::default()
-            },
-        )
-        .map_err(source_error)?,
-    );
-    if shallow::excluded(&specs, &source) {
-        return Err(Error::Source(format!(
-            "Branch {source} is excluded by the fetch configuration."
-        )));
-    }
-    let listing = git(
-        repository,
-        &["ls-remote", "--exit-code", "--heads", "--", remote, &source],
-        Options {
-            deadline: Deadline::Integer(45),
-            ..Options::default()
-        },
-    )
-    .map_err(source_error)?;
-    let expected = listing
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(_, reference)| *reference == source)
-        .map(|(commit, _)| commit)
-        .ok_or_else(|| Error::Source(format!("Remote branch {remote}/{branch} is unavailable.")))?;
-    let local = git(
-        repository,
-        &["rev-parse", "--quiet", "--verify", &source],
-        Options {
-            allowed: &[0, 1],
-            ..Options::default()
-        },
-    )
-    .map_err(source_error)?;
-    if !local.is_empty() {
-        if local == expected {
-            return Ok(source);
-        }
-        return Err(Error::Source(format!(
-            "Local branch {branch} has a different commit; switch to it and pull separately."
-        )));
-    }
-    shallow::fetch_branch(repository, remote, branch, expected, None).map_err(source_error)?;
-    // Depth-one/single-branch clones may have no mapping for the selected
-    // branch. Add only that mapping so creating its local upstream works.
-    let exact = format!("{source}:{target}");
-    let wildcard = format!("refs/heads/*:refs/remotes/{remote}/*");
-    if !specs.iter().any(|spec| {
-        let spec = spec.trim_start_matches('+');
-        spec == exact || spec == wildcard
-    }) {
-        git(
-            repository,
-            &[
-                "config",
-                "--local",
-                "--add",
-                &format!("remote.{remote}.fetch"),
-                &format!("+{exact}"),
-            ],
-            Options::default(),
-        )
-        .map_err(source_error)?;
-    }
-    Ok(target)
+    shallow::fetch_for_checkout(repository, remote, branch).map_err(source_error)
 }
 
 /// The caller holds the transaction lock around this multi-command operation.

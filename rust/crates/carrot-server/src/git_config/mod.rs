@@ -2,8 +2,11 @@
 mod commands;
 mod repair;
 mod shallow;
+mod sync;
 mod text;
 mod upstream;
+
+pub use shallow::ServerRefs;
 
 use crate::Error;
 use std::{os::fd::BorrowedFd, path::Path};
@@ -18,6 +21,40 @@ pub struct Repository<'a> {
 enum Failure {
     Caught(String),
     Boundary(Error),
+}
+
+/// Every remote's branches (or those of `only`), asked from its server without
+/// a download.
+pub fn server_refs(
+    repository: &Repository<'_>,
+    only: Option<&str>,
+) -> Result<Result<ServerRefs, String>, Error> {
+    caught(shallow::server_refs(repository, only))
+}
+
+/// Fetches `<remote>/<branch>` alone; the ref to stage.
+pub fn fetch_for_checkout(
+    repository: &Repository<'_>,
+    remote: &str,
+    branch: &str,
+) -> Result<Result<String, String>, Error> {
+    caught(shallow::fetch_for_checkout(repository, remote, branch))
+}
+
+/// Fetches the branches of `remote` that local branches track.
+pub fn sync_tracked(
+    repository: &Repository<'_>,
+    remote: &str,
+) -> Result<Result<String, String>, Error> {
+    caught(sync::tracked(repository, remote))
+}
+
+fn caught<T>(result: Result<T, Failure>) -> Result<Result<T, String>, Error> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(Failure::Caught(message)) => Ok(Err(message)),
+        Err(Failure::Boundary(error)) => Err(error),
+    }
 }
 
 pub fn repair_git_config(
