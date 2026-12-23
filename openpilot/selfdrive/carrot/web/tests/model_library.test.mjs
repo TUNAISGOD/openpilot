@@ -722,7 +722,7 @@ test('NX4 keeps CCNC, blocks missing links and restores V8 after a local Paralla
   const library = (requested, current) => ({
     ...data, orin_model: requested ? id : base,
     orin_models: [{ id: base, name: 'N16 KR V8', available: true },
-      { id, name: 'Parallax V4.2.11', available: true }, data.models[0]],
+      { id, name: 'Parallax V4.2.12', available: true }, data.models[0]],
     parallax: { local: true, park_switch: true, parked: true, base, requested, current, requested_id: requested ? id : null },
   });
   const calls = [], prompts = [], notices = [];
@@ -775,7 +775,7 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
   const old = { document: globalThis.document, postJson: globalThis.postJson, confirm: globalThis.confirm, showAppToast: globalThis.showAppToast };
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
-  const px = { id: 'parallax421', name: 'Parallax V4.2.11', sha256: '7'.repeat(64), available: true };
+  const px = { id: 'parallax421', name: 'Parallax V4.2.12', sha256: '7'.repeat(64), available: true };
   const base = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav', sha256: '2'.repeat(64), available: true };
   const host = { label: 'jetSON', transport: 'usb', state: 'ready', fresh: true, sha256: base.sha256 };
   const library = (requested, current, parked = true) => ({
@@ -791,7 +791,7 @@ test('park switch waits for the actual Jetson model, retries a mismatch and resp
     return { library: library(body.action === 'orin_nx4_421', false) };
   };
   globalThis.confirm = prompt => {
-    assert.match(prompt, /Parallax V4\.2\.11.*72 km\/h/);
+    assert.match(prompt, /Parallax V4\.2\.12.*72 km\/h/);
     assert.doesNotMatch(prompt, /restart|next boot/i);
     return true;
   };
@@ -844,7 +844,7 @@ test('verified r2 retires split NOO, requires separate consent and preserves LS2
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
   const noo = { id: 'springbock_noo_v8', name: 'Springbock NOO v8', sha256: 'a'.repeat(64), available: true, noo: true };
-  const r2 = { id: 'springbock_noo_v8_r2', name: 'Springbock NOO v8 r2 (PX V4.2.11)', sha256: 'b'.repeat(64), available: true, noo: true };
+  const r2 = { id: 'springbock_noo_v8_r2', name: 'Springbock NOO v8 r2 (PX V4.2.12)', sha256: 'b'.repeat(64), available: true, noo: true };
   const ls2 = { id: 'ls2-nav-v2-a0', name: 'LS2 Nav v2 A0', available: true, noo: true };
   const lib = { ...data, orin_model: noo.id, orin_models: [{ id: 'parallax421' }, noo, r2, ls2],
     parallax: { park_switch: true, local: true, parked: true, current: true, current_id: noo.id, base: ls2.id } };
@@ -893,7 +893,7 @@ test('Grid8 shared SHA needs a fresh verified policy, park and explicit consent'
   t.after(() => Object.assign(globalThis, old));
   const { editor } = setupDocument();
   const sha256 = 'a'.repeat(64);
-  const px = { id: 'parallax421', name: 'Parallax V4.2.11', sha256, available: true, noo: false };
+  const px = { id: 'parallax421', name: 'Parallax V4.2.12', sha256, available: true, noo: false };
   const noo = { id: 'springbock_noo_v8', name: 'Springbock NOO v8', sha256, available: true, noo: true };
   const lib = { ...data, orin_model: noo.id, orin_models: [px, noo],
     parallax: { park_switch: true, local: true, parked: true, requested: true, current: true, requested_id: noo.id, current_id: noo.id } };
@@ -916,7 +916,7 @@ test('Grid8 shared SHA needs a fresh verified policy, park and explicit consent'
   renderLibrary(lib, false, { ...host, fresh: false });
   assert.doesNotMatch(content(), /Running model matches|running: Springbock/);
   renderLibrary(lib, true, host);
-  globalThis.confirm = message => { assert.match(message, /V4\.2\.11/); return false; };
+  globalThis.confirm = message => { assert.match(message, /V4\.2\.12/); return false; };
   await change(px.id);
   assert.equal(pick().value, noo.id);
   assert.deepEqual(calls, []);
@@ -925,7 +925,7 @@ test('Grid8 shared SHA needs a fresh verified policy, park and explicit consent'
   assert.deepEqual(calls, [{ action: 'orin_nx4_421', model: px.id }]);
   globalThis.confirm = message => {
     assert.match(message, /navigation route.*Parallax 4\.2\.0/);
-    assert.doesNotMatch(message, /4\.2\.11/);
+    assert.doesNotMatch(message, /4\.2\.12/);
     return true;
   };
   await change(noo.id);
@@ -957,7 +957,7 @@ for (const retired of ['parallax-personal-v3104', 'parallax407', 'parallax420'])
   const { editor } = setupDocument();
   const sha256 = 'b'.repeat(64);
   const lib = { ...data, orin_model: 'n16', orin_models: [{ id: 'n16', name: 'N16 Nav', available: true },
-    { id: 'parallax421', name: 'Parallax V4.2.11', available: false, sha256 }],
+    { id: 'parallax421', name: 'Parallax V4.2.12', available: false, sha256 }],
     parallax: { local: true, park_switch: true, parked: true, base: 'n16', requested: false, current: true, current_id: retired === 'parallax407' ? null : retired } };
   const calls = [];
   globalThis.postJson = async (_, body) => { calls.push(body); return { library: lib }; };

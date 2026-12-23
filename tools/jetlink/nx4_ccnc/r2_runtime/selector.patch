@@ -67,7 +67,7 @@
          self._nx4_policy = False
          self._nonce = None
 -        self._inventory = READY if client.get(READY) is True else READY_420
-+        self._inventory = next((key for key in (READY, READY_429, READY_421) if client.get(key) is True), READY_420)
++        self._inventory = next((key for key in (READY, READY_4211, READY_429, READY_421) if client.get(key) is True), READY_420)
          policies = {k: v for k, v in client.items() if k.startswith(POLICY_PREFIXES)}
 -        self._target = next((key for key, wire in WIRE.items() if policies == {wire: SPEC}), None)
 -        if self._inventory == READY_420 and self._target == PX:
@@ -156,7 +156,7 @@
    from jetlink import parallax_wire as px
    from jetlink.transport.usbbulk import UsbBulkTransport
 -  require(px.CAPABILITY == WIRE[mode] and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
-+  # Both profiles share this host. Without the split plans it is standard PX4211.
++  # Both profiles share this host. Without the split plans it is standard PX4212.
 +  require(px.CAPABILITY == WIRE[PX] and px.WEIGHTS_SHA == PX_WEIGHTS and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
    server = ns['server']
 -  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())

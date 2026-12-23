@@ -93,6 +93,7 @@ fn r2_parts(version: &str) -> Option<(i32, [u64; 2])> {
         // The second part ends with the 3,276,662-byte PX weights.
         "42902" => Some((4, [395_003_414, 398_280_076])),
         "421102" => Some((5, [395_003_414, 398_280_076])),
+        "421202" => Some((6, [395_003_414, 398_280_076])),
         _ => None,
     }
 }
@@ -1567,15 +1568,15 @@ mod tests {
     }
 
     #[test]
-    fn px429_and_px4211_releases_require_exact_parts_and_their_serial() {
-        for (version, serial) in [("px42902", 4), ("px421102", 5)] {
+    fn px429_to_px4212_releases_require_exact_parts_and_their_serial() {
+        for (version, serial) in [("px42902", 4), ("px421102", 5), ("px421202", 6)] {
             check_weighted_release(version, serial);
         }
-        // The staged list is the signed serial 5 release.
+        // The staged list is the signed serial 6 release.
         let raw = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
         let release = parse(raw).unwrap();
-        assert_eq!(release.serial, 5);
-        assert_eq!(release.files[2].name, "nx4-noo-px421102.tar.gz");
+        assert_eq!(release.serial, 6);
+        assert_eq!(release.files[2].name, "nx4-noo-px421202.tar.gz");
         assert!(signed_r2(&release));
     }
 

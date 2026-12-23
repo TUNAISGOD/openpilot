@@ -836,12 +836,18 @@ fn previous_weights_only_return_to_ls2_and_never_activate_a_new_choice() {
             grid::R2_PX420_SOURCE,
             "carrot_springbock_noo_v8_r2_px420_bsd",
         ),
-        // V4.2.9 uses the same host source as the current weights.
+        // V4.2.9 and V4.2.11 use the same host source as the current weights.
         (Px421, Px421.source(), "carrot_parallax_v429_bsd"),
         (
             Grid8::NooV8R2,
             Grid8::NooV8R2.source(),
             "carrot_springbock_noo_v8_r2_px429_bsd",
+        ),
+        (Px421, Px421.source(), "carrot_parallax_v4211_bsd"),
+        (
+            Grid8::NooV8R2,
+            Grid8::NooV8R2.source(),
+            "carrot_springbock_noo_v8_r2_px4211_bsd",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -861,7 +867,7 @@ fn previous_weights_only_return_to_ls2_and_never_activate_a_new_choice() {
         );
         assert_eq!(client.status.lock().unwrap()["orin_grid8_ready"], json!([]));
         // Do not trust a list that was not addressed to this client.
-        for previous in [NX4_GRID8_421, NX4_GRID8_429] {
+        for previous in [NX4_GRID8_421, NX4_GRID8_429, NX4_GRID8_4211] {
             let mut listed = nx4_peer("base");
             listed[previous] = json!([Px421.id()]);
             assert_eq!(grid8_inventory(&listed), None);

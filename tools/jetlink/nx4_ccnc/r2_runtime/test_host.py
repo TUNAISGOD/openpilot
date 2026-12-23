@@ -1,4 +1,4 @@
-"""python -IB test_host.py /path/to/px421/out/parallax421 /path/to/v4.2.11/parallax_v4.npz /path/to/2026-12-21_jetlink-apk100"""
+"""python -IB test_host.py /path/to/px421/out/parallax421 /path/to/v4.2.12/parallax_v4.npz /path/to/2026-12-21_jetlink-apk100"""
 import argparse
 import io
 import json
@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 APK = HERE.parent / 'apk_noo'
 sys.path[:0] = [str(HERE), str(APK)]
 import numpy as np
-from test_r2_reply import PX4211, R2, check_stream, digest, pinned, saved
+from test_r2_reply import PX4212, R2, check_stream, digest, pinned, saved
 from r2_reply import Reply
 import build
 import replay
@@ -153,7 +153,7 @@ def check_install_probe(bundle, root, raw):
 
 
 def stage_host(bundle, weights, root):
-  # Use the installer's actual allowlist and PX4211 changes. parallax_wire
+  # Use the installer's actual allowlist and PX4212 changes. parallax_wire
   # detects the split turn/curb engines at import time.
   parts = [dict(name=name, size=1, sha256='0' * 64) for name in split.NAMES]
   path = root / packages.SELECTOR
@@ -163,11 +163,11 @@ def stage_host(bundle, weights, root):
   api = packages.installer(archive, {'files': [first, *parts]}, root / 'installer')
   runtime = api.copy_runtime(bundle, root, weights)
   marks = api.link.host_marks(root, True)
-  print('PX4211 runtime:', len(marks), 'files,', sum(mark[1] for mark in marks.values()), 'bytes')
+  print('PX4212 runtime:', len(marks), 'files,', sum(mark[1] for mark in marks.values()), 'bytes')
   sys.path[:0] = [str(runtime / 'third_party/jetlink'), str(runtime)]
   from jetlink import parallax_wire as px
   from jetlink.spec import ModelSpec
-  assert not px.V8 and px.CAPABILITY == api.link.WIRE[api.link.PX] == 'carrot_parallax_v4211_bsd'
+  assert not px.V8 and px.CAPABILITY == api.link.WIRE[api.link.PX] == 'carrot_parallax_v4212_bsd'
   assert px.WEIGHTS_SHA == api.link.PX_WEIGHTS
   return ModelSpec.from_dict(json.loads((runtime / api.link.GRAPH).read_bytes()))
 
@@ -191,7 +191,7 @@ def main():
         check_install_probe(Path(tmp), Path(tmp), rows[0])
       host = Host(camera)
       try:
-        samples = check_stream(host, archive, side, rows, reference, native, PX4211)
+        samples = check_stream(host, archive, side, rows, reference, native, PX4212)
         assert host.engine.device_state.reset.call_count == 7  # initial + six recording boundaries
         assert host.engine.device_state.validate.call_count == 172
         # Ten changes of route ID without a full reset. Each must clear only

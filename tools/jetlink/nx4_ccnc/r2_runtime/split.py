@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 
-VERSION = '421102'
+VERSION = '421202'
 NAMES = (f'nx4-parallax-px{VERSION}.tar.gz', f'nx4-noo-px{VERSION}.tar.gz')
 LIMIT = 512 << 20
 BLOCK = 1 << 20

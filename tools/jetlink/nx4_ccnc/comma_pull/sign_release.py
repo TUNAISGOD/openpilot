@@ -15,7 +15,8 @@ def manifest(folder, serial, version):
   # listed here. Other suffixes still hold archives.
   previous, weights = {'42102': (2, None),
                        '42902': (3, 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8'),
-                       '421102': (4, '131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5')}.get(version, (1, None))
+                       '421102': (4, '131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5'),
+                       '421202': (5, '87cc950f9617258caadd604877825bb8a884b82c183e5b4cdcc4d4ec0a6cfca5')}.get(version, (1, None))
   tail_size = 3276662 if weights else 0
   whole = hashlib.sha256() if previous > 1 else None
   files = []

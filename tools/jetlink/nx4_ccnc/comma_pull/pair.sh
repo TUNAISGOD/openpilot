@@ -31,8 +31,8 @@ case "${1:-}" in
   seed)
     test -d "$root/cache"
     case "${3:-420}" in
-      420|421|42102|42902|421102) version=${3:-420};;
-      *) echo 'expected Grid8 version 420, 421, 42102, 42902 or 421102' >&2; exit 2;;
+      420|421|42102|42902|421102|421202) version=${3:-420};;
+      *) echo 'expected Grid8 version 420, 421, 42102, 42902, 421102 or 421202' >&2; exit 2;;
     esac
     # The PX weights follow the second half of the unchanged r2 plan.
     tail=3276662
@@ -40,6 +40,7 @@ case "${1:-}" in
       42102) tail=0; pinned=;;
       42902) pinned=c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8;;
       421102) pinned=131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5;;
+      421202) pinned=87cc950f9617258caadd604877825bb8a884b82c183e5b4cdcc4d4ec0a6cfca5;;
       *) tail=;;
     esac
     if test -n "$tail"; then
@@ -69,5 +70,5 @@ case "${1:-}" in
   disable)
     rm -f "$root/enabled"
     ;;
-  *) echo 'pair.sh init | seed DIRECTORY [420|421|42102|42902|421102] | enable HOST_PUBLIC_KEY | disable' >&2; exit 2;;
+  *) echo 'pair.sh init | seed DIRECTORY [420|421|42102|42902|421102|421202] | enable HOST_PUBLIC_KEY | disable' >&2; exit 2;;
 esac

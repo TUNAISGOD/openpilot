@@ -78,7 +78,7 @@ pub fn policy_session(
     match (selected, receipt) {
         (Some(expected), Some((profile, connection))) if profile == expected && connection != 0 => {
             let profile = match profile {
-                // The V4.2.11 retrain keeps the 4.2.0 cereal payload and control gates.
+                // The V4.2.12 retrain keeps the 4.2.0 cereal payload and control gates.
                 // Only the version-pinned Jetlink handshake selects a policy.
                 Profile::Px421 => Grid8Profile::Parallax420,
                 // r2 has its own engine and HELLO, but uses exactly the PX420 action policy.

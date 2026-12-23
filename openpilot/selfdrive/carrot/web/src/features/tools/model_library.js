@@ -2,8 +2,8 @@
 const EN = {
   grid8_failed: "Model switch failed. Stay in Park and retry after checking USB and CCNC.",
   grid8_reboot: "Legacy Jetson runtime detected. Stay parked and restart both devices to return to V8.",
-  grid8_px: "Parallax V4.2.11 uses no navigation input. Set cruise mode separately. Modes 2 and 3 may add lane centering above 72 km/h during Parallax steering. Switch now?",
-  r2_confirm: "Springbock NOO v8 r2 (PX V4.2.11) is experimental. Navigation can change steering. Confirm the external route and stay parked until the model and CCNC are ready. Switch to r2?",
+  grid8_px: "Parallax V4.2.12 uses no navigation input. Set cruise mode separately. Modes 2 and 3 may add lane centering above 72 km/h during Parallax steering. Switch now?",
+  r2_confirm: "Springbock NOO v8 r2 (PX V4.2.12) is experimental. Navigation can change steering. Confirm the external route and stay parked until the model and CCNC are ready. Switch to r2?",
   r2_missing: "r2 not installed or not verified on Jetson USB",
   r2_ready: "Installed · experimental",
   r2_pick: "Springbock NOO v8 r2 is installed. To use it, select it here while parked and confirm the change.",
