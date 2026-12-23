@@ -6,9 +6,10 @@ use crate::{
     },
     lever::{
         lever_maneuver, DriverPress, LaneCrossing, LaneSettled, LeverChoice, LeverForcedTurn,
-        LeverRequestWait, LEVER_REQUEST_WAIT_S, STALK_QUEUE_GUARD_S,
+        LeverRequestWait, LEVER_LATCHED, LEVER_REQUEST_WAIT_S, STALK_QUEUE_GUARD_S,
     },
     side::SideState,
+    turn_intent::{Take, GAP_S},
     types::{
         maximum, minimum, Config, IndicatorConfig, Input, InvalidModel, Maneuver, Navigation,
         State, DT, MIN_SPEED, POCKET_MIN_SPEED,
@@ -115,6 +116,10 @@ pub struct DesireHelper {
     turn_near_wait: u8,
     #[serde(skip)]
     turn_near_open: bool,
+    /// `turn_near_open` only through a LeverTurnIntent latch: it closes again
+    /// when that latch ends, unless navigation's own gate opened meanwhile.
+    #[serde(skip)]
+    turn_near_intent: bool,
     /// md: the recognizer's stop line in this turn phase — last distance seen
     /// and seconds since.
     #[serde(skip)]
@@ -169,6 +174,24 @@ pub struct DesireHelper {
     /// Voice lane-change intent (carrot `AssistantLane`).
     #[serde(skip)]
     pub assistant: crate::indicator::assistant::AssistantLane,
+    /// This frame's gates; drivingd's turn-intent log reads them.
+    #[serde(skip)]
+    pub gates: Gates,
+    /// LeverTurnIntent: the last published frame's turn-intent candidate,
+    /// direction (1 left, 2 right) and modelV2 time, for the next update.
+    #[serde(skip)]
+    pub turn_intent: Option<(u8, f64)>,
+    /// What the last update did with it; None when there was none.
+    #[serde(skip)]
+    pub turn_intent_take: Option<Take>,
+}
+
+/// `blocked`, `vehicle_ready` and `turn_allowed` of the last update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gates {
+    pub blocked: bool,
+    pub vehicle_ready: bool,
+    pub turn_allowed: bool,
 }
 
 /// The Tesla automatic-signal state of carrot's DesireHelper.
@@ -252,6 +275,7 @@ impl Default for DesireHelper {
             stock_hold_epoch: None,
             turn_near_wait: 0,
             turn_near_open: false,
+            turn_near_intent: false,
             turn_stop_seen: None,
             turn_stop_lost: 0.0,
             indicator_supported: false,
@@ -274,6 +298,9 @@ impl Default for DesireHelper {
             turn_pulse: TurnPulse::default(),
             tesla: Tesla::default(),
             assistant: crate::indicator::assistant::AssistantLane::default(),
+            gates: Gates::default(),
+            turn_intent: None,
+            turn_intent_take: None,
         }
     }
 }
@@ -938,6 +965,13 @@ impl DesireHelper {
         mut config: impl FnMut() -> Config,
         mut command: impl FnMut(bool) -> Option<String>,
     ) -> Result<u8, InvalidModel> {
+        // An update that fails validation leaves no gates of an older frame.
+        self.gates = Gates::default();
+        // A turn-intent candidate is taken by this update or never.
+        let intent = self.turn_intent.take();
+        self.turn_intent_take = None;
+        // Whatever becomes of it, this latch gets no other.
+        let spent = intent.is_some() && self.lever_forced_turn.spend();
         input.validate()?;
         self.frame = self.frame.wrapping_add(1);
         self.noo_line_blocked = false;
@@ -1045,6 +1079,10 @@ impl DesireHelper {
             self.boundary_indicator.filter_lamp(physical_stalk_press)
         };
         let lever = car.blinker_lever;
+        if car.turn_signal_driver_valid {
+            self.lever_forced_turn
+                .verified(lever, car.turn_signal_driver_direction);
+        }
         let forced_turn = self.lever_forced_turn.update(lever, car.blinker_lamp);
         if self.lever_wait.update(
             self.config.lever_wait,
@@ -1328,6 +1366,43 @@ impl DesireHelper {
             && [0_usize, 5, 10, 15]
                 .into_iter()
                 .all(|i| input.model.orientation_rate_z[i].is_finite());
+        self.gates = Gates {
+            blocked,
+            vehicle_ready,
+            turn_allowed,
+        };
+        // LeverTurnIntent: the last frame's candidate makes this latch the
+        // forced turn only where the gesture would give a turn now.
+        self.turn_intent_take = intent.map(|(direction, t)| {
+            let latched = lever == LEVER_LATCHED
+                && car.turn_signal_driver_valid
+                && car.turn_signal_driver_direction == direction
+                && driver_enabled
+                && blinker == direction
+                && (0. ..=GAP_S).contains(&(now - t));
+            let lever_turn = lever_maneuver(lever, car.v_ego, self.config.latched_turn, true).0
+                == Some(LeverChoice::Turn);
+            let cap = self.config.lever_turn_intent_cap();
+            Take::decide(
+                self.config.lever_turn_intent,
+                latched,
+                spent,
+                self.lane_change_state == State::Off,
+                self.gates,
+                lever_turn,
+                cap > 0. && car.v_ego <= cap,
+            )
+        });
+        let applied = self.turn_intent_take == Some(Take::Applied);
+        if applied {
+            self.lever_forced_turn.force();
+        }
+        let forced_turn = forced_turn || applied;
+        // The driver let go before navigation's gate opened: it waits again.
+        if self.turn_near_intent && !self.lever_forced_turn.by_intent() {
+            self.turn_near_intent = false;
+            self.turn_near_open = false;
+        }
         if blocked {
             self.lane_change_state = State::Off;
             self.lane_change_direction = 0;
@@ -1363,7 +1438,25 @@ impl DesireHelper {
             } else {
                 (None, false)
             };
-            match lever_type {
+            // The navigation turn to this side is already the running maneuver.
+            // A lever to the same side agrees with it; read as a lane change it
+            // dropped the turn request 20 m before the corner (Tucson NX4,
+            // 000004c2, 12-17 12:53:17 and 12:55:53). Farther away, past the
+            // corner's own phase, faster than BlinkerLatchedTurn or before the
+            // turn is asked, the lever still changes lanes first.
+            let atc_turn_here = self.atc_type
+                == if blinker == 1 {
+                    "turn left"
+                } else {
+                    "turn right"
+                };
+            let agrees = self.config.latched_turn > 0.
+                && atc_enabled
+                && atc_turn_here
+                && self.maneuver_type == Maneuver::Turn
+                && (-TURN_PASSED_M..=TURN_FIRST_M).contains(&input.navigation.x_dist_to_turn)
+                && car.v_ego <= self.config.latched_turn;
+            match lever_type.filter(|_| !agrees || forced_turn) {
                 Some(LeverChoice::Turn) => new_type = Maneuver::Turn,
                 Some(LeverChoice::LaneChange) => new_type = Maneuver::LaneChange,
                 None => {}
@@ -1399,39 +1492,30 @@ impl DesireHelper {
             if enabled && self.maneuver_type == Maneuver::Turn && self.enable_turn_desires {
                 self.lane_change_state = State::Off;
                 let side = if blinker == 1 { 1 } else { 2 };
-                // Navigation's own turn: not the driver's lever, not the app.
+                // Navigation's own turn: not the driver's lever, not the app. A
+                // lever that only agrees with it does not ask for it earlier.
                 let atc_turn = atc_enabled
-                    && !driver_enabled
+                    && (!driver_enabled || (agrees && !forced_turn))
                     && self.tesla.app_direction == 0
                     && matches!(self.atc_type.as_str(), "turn left" | "turn right");
                 if !turn_allowed {
                     self.turn_near_open = false;
                 } else if !atc_turn {
+                    if self.lever_forced_turn.by_intent() && !self.turn_near_open {
+                        self.turn_near_intent = true;
+                    }
+                    // Navigation's gate opening meanwhile outlives the latch.
+                    if self.turn_near_intent && atc_enabled && atc_turn_here {
+                        let (open, held) =
+                            self.navigation_turn_gate(&input.navigation, side, car.v_ego);
+                        self.turn_near_intent = !open || held;
+                    }
                     self.turn_near_open = true;
                 } else if !self.turn_near_open {
-                    // md: the recognizer's stop line decides when it is seen;
-                    // TMAP's distance only without one.
-                    let open = match self.stop_line_gate(&input.navigation, side) {
-                        Some(open) => open || turn_map_passed(&input.navigation, side),
-                        None => turn_near(&input.navigation, side, car.v_ego),
-                    };
-                    // A left turn crossed the centre line before the junction and
-                    // an ATC right turn steered into a slip lane's traffic island
-                    // (driver reports, 2026-12): while the NOO model still sees
-                    // the yellow centre line on the left / a solid edge on the
-                    // right the car is before the junction or beside the island.
-                    // The blinker stays on; well past TMAP's point it goes anyway.
-                    self.noo_turn_held = open
-                        && input
-                            .navigation
-                            .noo_turn_lines
-                            .is_some_and(|lines| match side {
-                                1 => lines[0],
-                                2 => lines[1],
-                                _ => false,
-                            })
-                        && !turn_line_hold_passed(&input.navigation, side);
-                    self.turn_near_open = open && !self.noo_turn_held;
+                    let (open, held) =
+                        self.navigation_turn_gate(&input.navigation, side, car.v_ego);
+                    self.noo_turn_held = held;
+                    self.turn_near_open = open && !held;
                 }
                 if !turn_allowed {
                     self.turn_direction = 0;
@@ -2067,6 +2151,10 @@ fn pocket_start_allowed(v_ego: f64, side: &SideState, blindspot: bool) -> bool {
 const LAST_LANE_WAIT_M: f64 = 60.0;
 /// A driver push against an ATC fork change must last this long to end it.
 const FORK_CANCEL_HOLD_S: f64 = 0.5;
+/// A latched lever keeps the running navigation turn it agrees with from this
+/// far before TMAP's point (upstream TURN_FIRST_M) to this far behind it.
+const TURN_FIRST_M: f64 = 40.0;
+const TURN_PASSED_M: f64 = 34.0;
 
 /// No lane to change into on this side now: the last lane, or less than a
 /// lane's width (2.5 m, held over frames) to the road edge.
@@ -2106,6 +2194,35 @@ const STOP_LOST_S: f64 = 1.0;
 const STOP_MATCH_M: (f64, f64) = (-15.0, 30.0);
 
 impl DesireHelper {
+    /// Whether navigation's own turn desire starts now, and whether the NOO
+    /// model's line still holds it.
+    fn navigation_turn_gate(
+        &mut self,
+        nav: &crate::types::Navigation,
+        side: u8,
+        v_ego: f64,
+    ) -> (bool, bool) {
+        // md: the recognizer's stop line decides when it is seen;
+        // TMAP's distance only without one.
+        let open = match self.stop_line_gate(nav, side) {
+            Some(open) => open || turn_map_passed(nav, side),
+            None => turn_near(nav, side, v_ego),
+        };
+        // A left turn crossed the centre line before the junction and
+        // an ATC right turn steered into a slip lane's traffic island
+        // (driver reports, 2026-12): while the NOO model still sees
+        // the yellow centre line on the left / a solid edge on the
+        // right the car is before the junction or beside the island.
+        // The blinker stays on; well past TMAP's point it goes anyway.
+        let held =
+            open && nav.noo_turn_lines.is_some_and(|lines| match side {
+                1 => lines[0],
+                2 => lines[1],
+                _ => false,
+            }) && !turn_line_hold_passed(nav, side);
+        (open, held)
+    }
+
     /// `Some(open)` while the stop line decides, `None` for the TMAP distance.
     fn stop_line_gate(&mut self, nav: &crate::types::Navigation, side: u8) -> Option<bool> {
         let matched = nav.stop_line_m.filter(|d| {
@@ -2266,6 +2383,617 @@ mod atc_last_lane_tests {
     fn the_turn_and_forks_still_blink_from_the_last_lane() {
         assert_eq!(blink("turn right", true, 190.), 2);
         assert_eq!(blink("fork right", true, 190.), 2);
+    }
+}
+
+/// LeverTurnIntent: a turn-intent candidate and the update after it.
+#[cfg(test)]
+mod lever_turn_tests {
+    use super::DesireHelper;
+    use crate::{
+        turn_intent::Take,
+        types::{Config, Input, Maneuver, State},
+    };
+
+    /// 20 km/h, below lane-change speed, lateral control on.
+    fn road() -> Input {
+        let mut input = Input::default();
+        input.car.v_ego = 20. / 3.6;
+        input.car.turn_signal_driver_valid = true;
+        input
+    }
+
+    /// The right lever latched: its lamp on, the verified lever right.
+    fn latched() -> Input {
+        let mut input = road();
+        input.car.blinker_lever = 2;
+        input.car.right_blinker = true;
+        input.car.turn_signal_driver_direction = 2;
+        input
+    }
+
+    struct Drive {
+        helper: DesireHelper,
+        now: f64,
+        /// The helper after each update, serialized, and its meta.leverTurn.
+        states: Vec<String>,
+    }
+
+    impl Drive {
+        /// BlinkerLatchedTurn and LeverTurnIntentMaxSpeed 50 km/h,
+        /// LeverTurnIntent `on`.
+        fn new(on: bool) -> Self {
+            let mut helper = DesireHelper::new(false, None);
+            helper.config = Config {
+                latched_turn: 50. / 3.6,
+                lever_turn_intent: on,
+                lever_turn_intent_max_speed: 50. / 3.6,
+                ..Config::default()
+            };
+            Self {
+                helper,
+                now: 100.,
+                states: Vec::new(),
+            }
+        }
+
+        fn step(&mut self, input: &Input) {
+            self.now += 0.05;
+            let mut input = input.clone();
+            input.indicator.now = self.now;
+            let config = self.helper.config.clone();
+            self.helper
+                .update(&input, move || config.clone(), |_| None)
+                .expect("valid model");
+            let state = serde_json::to_string(&self.helper).expect("serializable");
+            self.states
+                .push(format!("{state} {}", self.helper.lever_turn));
+        }
+
+        fn run(&mut self, input: &Input, frames: usize) {
+            for _ in 0..frames {
+                self.step(input);
+            }
+        }
+
+        /// drivingd's hand-over of a right candidate after this frame.
+        fn candidate(&mut self) {
+            self.helper.turn_intent = Some((2, self.now));
+        }
+    }
+
+    #[test]
+    fn a_candidate_turns_the_latch_on_the_next_update_until_the_lever_is_released() {
+        let mut drive = Drive::new(true);
+        drive.run(&latched(), 10);
+        assert_eq!(
+            drive.helper.maneuver_type,
+            Maneuver::LaneChange,
+            "a plain latch"
+        );
+        assert_eq!(drive.helper.desire, 0);
+        drive.candidate();
+        drive.step(&latched());
+        assert_eq!(drive.helper.turn_intent_take, Some(Take::Applied));
+        assert_eq!(drive.helper.turn_intent, None);
+        assert_eq!((drive.helper.desire, drive.helper.lever_turn), (2, true));
+        for _ in 0..40 {
+            drive.step(&latched());
+            assert_eq!(drive.helper.turn_intent_take, None);
+            assert_eq!(drive.helper.desire, 2, "held like the gesture");
+        }
+        drive.step(&road());
+        assert_eq!(drive.helper.desire, 0, "released");
+        drive.run(&latched(), 20);
+        assert_eq!(drive.helper.desire, 0, "the next latch is plain again");
+    }
+
+    /// Every frame, the take's included, is as without the candidate.
+    #[test]
+    fn a_candidate_that_is_not_taken_changes_nothing() {
+        type Change = fn(&mut Drive, &mut Input);
+        let cases: [(Take, bool, Change); 14] = [
+            (Take::SettingOff, false, |_, _| {}),
+            (Take::LatchEnded, true, |_, input| *input = road()),
+            (Take::LatchEnded, true, |_, input| {
+                input.car.right_blinker = false;
+                input.car.left_blinker = true;
+                input.car.turn_signal_driver_direction = 1;
+            }),
+            (Take::LatchEnded, true, |_, input| {
+                input.car.turn_signal_driver_valid = false
+            }),
+            (Take::LatchEnded, true, |drive, _| drive.now += 0.2),
+            (Take::LaneChange, true, |drive, _| {
+                drive.helper.lane_change_state = State::Starting
+            }),
+            (Take::Blocked, true, |_, input| input.lateral_active = false),
+            (Take::NotVehicleReady, true, |_, input| {
+                input.car.can_valid = false
+            }),
+            (Take::NotTurnAllowed, true, |_, input| {
+                input.model.orientation_rate_z[5] = f64::NAN
+            }),
+            (Take::LatchedTurnSpeed, true, |drive, _| {
+                drive.helper.config.latched_turn = 15. / 3.6
+            }),
+            (Take::LatchedTurnSpeed, true, |drive, _| {
+                drive.helper.config.latched_turn = 0.
+            }),
+            (Take::MaxSpeed, true, |drive, _| {
+                drive.helper.config.lever_turn_intent_max_speed = 15. / 3.6
+            }),
+            (Take::MaxSpeed, true, |drive, _| {
+                drive.helper.config.lever_turn_intent_max_speed = 0.
+            }),
+            (Take::MaxSpeed, true, |drive, _| {
+                drive.helper.config.lever_turn_intent_max_speed = f64::NAN
+            }),
+        ];
+        for (take, on, change) in cases {
+            let [with, without] = [true, false].map(|candidate| {
+                let mut drive = Drive::new(on);
+                drive.run(&latched(), 10);
+                if candidate {
+                    drive.candidate();
+                }
+                let mut next = latched();
+                change(&mut drive, &mut next);
+                drive.step(&next);
+                assert_eq!(drive.helper.turn_intent_take, candidate.then_some(take));
+                drive.helper.config.latched_turn = 50. / 3.6;
+                drive.run(&latched(), 40);
+                drive.states
+            });
+            assert_eq!(with, without, "{take:?}");
+        }
+    }
+
+    /// The take and the desire of a right candidate at `kph` with the two
+    /// speed settings in km/h.
+    fn taken(latched_turn: f64, max_speed: f64, kph: f64) -> (Option<Take>, u8) {
+        let mut drive = Drive::new(true);
+        drive.helper.config.latched_turn = latched_turn / 3.6;
+        drive.helper.config.lever_turn_intent_max_speed = max_speed / 3.6;
+        let mut input = latched();
+        input.car.v_ego = kph / 3.6;
+        drive.run(&input, 10);
+        assert_eq!(drive.helper.desire, 0);
+        drive.candidate();
+        drive.step(&input);
+        let take = drive.helper.turn_intent_take;
+        drive.run(&input, 20);
+        (take, drive.helper.desire)
+    }
+
+    #[test]
+    fn the_smaller_of_the_two_speeds_caps_the_turn() {
+        let (applied, own, latched) = (
+            (Some(Take::Applied), 2),
+            (Some(Take::MaxSpeed), 0),
+            (Some(Take::LatchedTurnSpeed), 0),
+        );
+        for (latched_turn, max_speed, kph, expected) in [
+            (40., 25., 24., applied),
+            (40., 25., 25., applied),
+            (40., 25., 26., own),
+            (20., 35., 19., applied),
+            (20., 35., 21., latched),
+            (40., 0., 15., own),
+            (40., 0., 0., own),
+            (40., -25., 15., own),
+            (40., f64::NAN, 15., own),
+            (40., f64::INFINITY, 15., own),
+        ] {
+            assert_eq!(
+                taken(latched_turn, max_speed, kph),
+                expected,
+                "{latched_turn} {max_speed} {kph}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_already_taken_keeps_blinker_latched_turn_as_its_limit() {
+        let mut drive = Drive::new(true);
+        drive.helper.config.latched_turn = 40. / 3.6;
+        drive.helper.config.lever_turn_intent_max_speed = 25. / 3.6;
+        drive.run(&latched(), 10);
+        drive.candidate();
+        drive.run(&latched(), 5);
+        assert_eq!(drive.helper.desire, 2);
+        // Like the gesture: accelerating out of the corner does not end it.
+        let mut faster = latched();
+        faster.car.v_ego = 30. / 3.6;
+        drive.run(&faster, 5);
+        assert_eq!(drive.helper.desire, 2);
+    }
+
+    #[test]
+    fn an_unusable_speed_or_model_never_becomes_a_turn() {
+        for kph in [f64::NAN, f64::INFINITY, -5.] {
+            let mut drive = Drive::new(true);
+            drive.run(&latched(), 10);
+            drive.candidate();
+            let mut input = latched();
+            input.car.v_ego = kph / 3.6;
+            drive.step(&input);
+            assert_eq!(drive.helper.turn_intent_take, Some(Take::NotVehicleReady));
+            drive.run(&latched(), 20);
+            assert_eq!(drive.helper.desire, 0, "{kph}");
+        }
+        // A model frame that fails validation spends the candidate too.
+        let mut drive = Drive::new(true);
+        drive.run(&latched(), 10);
+        drive.candidate();
+        let mut broken = latched();
+        broken.model.orientation_rate_z.clear();
+        assert!(drive
+            .helper
+            .update(&broken, Config::default, |_| None)
+            .is_err());
+        assert_eq!(drive.helper.turn_intent, None);
+        assert_eq!(drive.helper.gates, super::Gates::default());
+        drive.run(&latched(), 20);
+        assert_eq!(drive.helper.desire, 0);
+    }
+
+    /// 20 km/h, "turn right" from navigation in 15 m, no lane on the right.
+    fn nav_turn() -> Input {
+        let mut input = road();
+        input.navigation.atc_type = "turn right".into();
+        input.navigation.x_dist_to_turn = 15.;
+        input
+    }
+
+    fn with_lever(mut input: Input, side: u8, position: u8) -> Input {
+        input.car.blinker_lever = position;
+        input.car.left_blinker = side == 1;
+        input.car.right_blinker = side == 2;
+        input.car.turn_signal_driver_direction = side;
+        input
+    }
+
+    #[test]
+    fn a_lever_toward_the_running_navigation_turn_keeps_it() {
+        for on in [false, true] {
+            let mut drive = Drive::new(on);
+            drive.run(&nav_turn(), 5);
+            assert_eq!(drive.helper.desire, 2);
+            // A latch passes the one-touch detent; past the turn point too.
+            let mut past = with_lever(nav_turn(), 2, 2);
+            past.navigation.x_dist_to_turn = -34.;
+            for (input, frames) in [
+                (with_lever(nav_turn(), 2, 1), 3),
+                (with_lever(nav_turn(), 2, 2), 40),
+                (past, 20),
+                (nav_turn(), 5),
+            ] {
+                for _ in 0..frames {
+                    drive.step(&input);
+                    assert_eq!(drive.helper.desire, 2);
+                    assert!(!drive.helper.lever_turn);
+                }
+            }
+            // The turn phase is over: the lever left on is a lane change again.
+            drive.step(&latched());
+            assert_eq!(drive.helper.desire, 0);
+            assert_eq!(drive.helper.maneuver_type, Maneuver::LaneChange);
+        }
+    }
+
+    #[test]
+    fn other_levers_near_a_navigation_turn_act_as_before() {
+        // The opposite side cancels the turn, and it does not come back.
+        let mut drive = Drive::new(true);
+        drive.run(&nav_turn(), 5);
+        drive.step(&with_lever(nav_turn(), 1, 2));
+        assert_eq!(drive.helper.desire, 0);
+        drive.run(&nav_turn(), 5);
+        assert_eq!(drive.helper.desire, 0);
+        // Still 41 m away, above BlinkerLatchedTurn, 35 m past the turn point,
+        // no usable distance, or before the turn is asked of the model: the
+        // driver changes lanes.
+        for case in 0..5 {
+            let mut drive = Drive::new(true);
+            let mut input = nav_turn();
+            if case < 4 {
+                drive.run(&input, 5);
+                assert_eq!(drive.helper.desire, 2);
+            }
+            match case {
+                0 => input.navigation.x_dist_to_turn = 41.,
+                1 => input.car.v_ego = 51. / 3.6,
+                2 => input.navigation.x_dist_to_turn = -35.,
+                3 => input.navigation.x_dist_to_turn = f64::NAN,
+                _ => {}
+            }
+            drive.run(&with_lever(input, 2, 2), 5);
+            assert_ne!(drive.helper.desire, 2, "case {case}");
+            assert_eq!(drive.helper.maneuver_type, Maneuver::LaneChange);
+        }
+    }
+
+    /// TUNA asks for navigation's turn only near its point; a lever that
+    /// agrees with the turn does not bring that forward.
+    #[test]
+    fn an_agreeing_lever_does_not_ask_for_the_navigation_turn_earlier() {
+        let mut near = nav_turn();
+        near.navigation.x_turn_info = 2;
+        let mut far = near.clone();
+        far.navigation.x_dist_to_turn = 35.;
+        let mut drive = Drive::new(false);
+        drive.run(&far, 5);
+        assert_eq!(drive.helper.desire, 0, "the blinker only");
+        drive.run(&with_lever(far.clone(), 2, 2), 10);
+        assert_eq!(drive.helper.desire, 0, "still waits");
+        assert_eq!(drive.helper.maneuver_type, Maneuver::Turn);
+        drive.run(&with_lever(near, 2, 2), 2);
+        assert_eq!(drive.helper.desire, 2, "asked near the turn point");
+        // The driver's own turn intent is not held back.
+        let mut drive = Drive::new(true);
+        drive.run(&far, 5);
+        drive.run(&with_lever(far.clone(), 2, 2), 3);
+        drive.candidate();
+        drive.step(&with_lever(far, 2, 2));
+        assert_eq!((drive.helper.desire, drive.helper.lever_turn), (2, true));
+    }
+
+    /// Navigation's right turn `distance` ahead, with its distance usable: the
+    /// gate opens at 16 m.
+    fn nav_at(distance: f64) -> Input {
+        let mut input = nav_turn();
+        input.navigation.x_turn_info = 2;
+        input.navigation.x_dist_to_turn = distance;
+        input
+    }
+
+    /// Latched right 35 m before navigation's turn and turning by intent.
+    fn intent_before_the_gate() -> Drive {
+        let mut drive = Drive::new(true);
+        drive.run(&nav_at(35.), 5);
+        drive.run(&with_lever(nav_at(35.), 2, 2), 10);
+        assert_eq!(drive.helper.desire, 0, "navigation waits for its gate");
+        drive.candidate();
+        drive.run(&with_lever(nav_at(35.), 2, 2), 5);
+        assert_eq!((drive.helper.desire, drive.helper.lever_turn), (2, true));
+        drive
+    }
+
+    #[test]
+    fn releasing_an_intent_turn_before_the_navigation_gate_closes_it_again() {
+        let mut drive = intent_before_the_gate();
+        assert!(drive.helper.turn_near_open);
+        drive.step(&nav_at(34.));
+        assert_eq!(drive.helper.desire, 0, "released");
+        assert!(!drive.helper.turn_near_open);
+        for distance in [33., 28., 22., 17.] {
+            drive.run(&nav_at(distance), 5);
+            assert_eq!(drive.helper.desire, 0, "{distance}");
+            assert!(!drive.helper.turn_near_open);
+        }
+        // Navigation's own turn still comes, at its own gate, and stays open.
+        drive.step(&nav_at(15.));
+        assert_eq!(drive.helper.desire, 2);
+        drive.run(&nav_at(18.), 5);
+        assert_eq!(drive.helper.desire, 2);
+        // A latch that agrees with it now, released again, changes nothing.
+        drive.run(&with_lever(nav_at(14.), 2, 2), 10);
+        drive.run(&nav_at(18.), 5);
+        assert_eq!(drive.helper.desire, 2);
+    }
+
+    #[test]
+    fn a_navigation_gate_that_opened_itself_survives_the_release() {
+        // During the latch.
+        let mut drive = intent_before_the_gate();
+        drive.run(&with_lever(nav_at(15.), 2, 2), 3);
+        drive.run(&nav_at(18.), 5);
+        assert_eq!(drive.helper.desire, 2);
+        // Not while the NOO model's line holds navigation's turn.
+        let mut drive = intent_before_the_gate();
+        let mut held = with_lever(nav_at(15.), 2, 2);
+        held.navigation.noo_turn_lines = Some([false, true]);
+        drive.run(&held, 3);
+        assert_eq!(drive.helper.desire, 2);
+        assert!(!drive.helper.noo_turn_held, "the driver's turn is not held");
+        drive.run(&nav_at(18.), 5);
+        assert_eq!(drive.helper.desire, 0);
+        // Before the latch, which 41 m from the point is a lane change first.
+        let mut drive = Drive::new(true);
+        drive.run(&nav_at(15.), 5);
+        assert_eq!(drive.helper.desire, 2);
+        drive.run(&with_lever(nav_at(41.), 2, 2), 3);
+        assert_eq!(drive.helper.desire, 0);
+        drive.candidate();
+        drive.run(&with_lever(nav_at(41.), 2, 2), 3);
+        assert_eq!(drive.helper.desire, 2);
+        drive.run(&nav_at(35.), 5);
+        assert_eq!(drive.helper.desire, 2);
+    }
+
+    /// The gesture's release is left as it was in a82a0cace.
+    #[test]
+    fn the_gesture_still_opens_the_navigation_gate_for_good() {
+        let mut drive = Drive::new(true);
+        for lamp in [2, 2, 0, 0, 2] {
+            let mut touch = with_lever(nav_at(35.), 2, 1);
+            touch.car.blinker_lamp = lamp;
+            drive.step(&touch);
+        }
+        drive.run(&with_lever(nav_at(35.), 2, 2), 5);
+        assert_eq!((drive.helper.desire, drive.helper.lever_turn), (2, true));
+        drive.run(&nav_at(34.), 5);
+        assert_eq!(drive.helper.desire, 2);
+    }
+
+    /// What the settings text tells the driver: past 5 degrees the released
+    /// lever does not end the turn; the other lever or the wheel does.
+    #[test]
+    fn a_turn_under_way_outlives_the_release_until_the_driver_cancels() {
+        let turning = |mut input: Input| {
+            input.model.orientation_rate_z = vec![0.35; 33];
+            input
+        };
+        for (nav, wheel) in [(false, true), (false, false), (true, false)] {
+            let at = |distance| if nav { nav_at(distance) } else { road() };
+            let mut drive = Drive::new(true);
+            drive.run(&with_lever(at(35.), 2, 2), 10);
+            drive.candidate();
+            drive.run(&turning(with_lever(at(35.), 2, 2)), 10);
+            assert!(drive.helper.turn_hold_heading >= super::TURN_HOLD_START_DEG);
+            drive.run(&turning(at(34.)), 10);
+            assert_eq!(drive.helper.desire, 2, "held after the release");
+            assert!(!drive.helper.turn_near_open);
+            let mut cancel = turning(at(34.));
+            if wheel {
+                cancel.car.steering_pressed = true;
+                cancel.car.steering_torque = 200.;
+            } else {
+                cancel = with_lever(cancel, 1, 2);
+            }
+            drive.step(&cancel);
+            assert_eq!(drive.helper.desire, 0, "{nav} {wheel}");
+            drive.run(&turning(at(34.)), 5);
+            assert_eq!(drive.helper.desire, 0, "{nav} {wheel}: stays cancelled");
+        }
+    }
+
+    /// The driver's push does not end navigation's own request; the other
+    /// lever does.
+    #[test]
+    fn only_the_other_lever_cancels_a_navigation_turn() {
+        let mut drive = Drive::new(true);
+        drive.run(&nav_at(15.), 5);
+        let mut push = nav_at(15.);
+        push.car.steering_pressed = true;
+        push.car.steering_torque = 200.;
+        drive.run(&push, 5);
+        assert_eq!(drive.helper.desire, 2);
+        drive.run(&with_lever(nav_at(15.), 1, 2), 1);
+        drive.run(&nav_at(15.), 5);
+        assert_eq!(drive.helper.desire, 0);
+    }
+
+    /// BlinkerLatchedTurn 40, 35 km/h, a lane on the right: navigation's turn
+    /// already blinks and waits, so the lever waits with it.
+    #[test]
+    fn an_agreeing_lever_waits_for_the_navigation_turn_instead_of_changing_lanes() {
+        let at = |distance, kph: f64| {
+            let mut input = nav_at(distance);
+            input.car.v_ego = kph / 3.6;
+            input.model.lane_line_probs = [1.; 4];
+            input.model.lane_lines = [-5.2, -1.7, 1.7, 5.2].map(|y| vec![y; 33]);
+            input.model.road_edges = [-9., 9.].map(|y| vec![y; 33]);
+            input
+        };
+        for (distance, kph, waits) in [(38., 35., true), (30., 35., true), (38., 41., false)] {
+            let mut drive = Drive::new(false);
+            drive.helper.config.latched_turn = 40. / 3.6;
+            drive.run(&at(distance, 35.), 20);
+            assert_eq!(drive.helper.maneuver_type, Maneuver::Turn);
+            drive.run(&with_lever(at(distance, kph), 2, 2), 5);
+            assert_eq!(drive.helper.desire, if waits { 0 } else { 4 });
+            let state = (drive.helper.maneuver_type, drive.helper.lane_change_state);
+            assert_eq!(
+                state == (Maneuver::Turn, State::Off),
+                waits,
+                "{distance} {kph} {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_latch_straight_to_the_other_side_does_not_inherit_the_turn() {
+        let mut drive = Drive::new(true);
+        drive.run(&latched(), 10);
+        drive.candidate();
+        drive.run(&latched(), 5);
+        assert_eq!(drive.helper.desire, 2);
+        drive.run(&with_lever(road(), 1, 2), 5);
+        assert_eq!(drive.helper.desire, 0);
+        // It is a new latch: its own candidate counts.
+        drive.helper.turn_intent = Some((1, drive.now));
+        drive.step(&with_lever(road(), 1, 2));
+        assert_eq!(drive.helper.turn_intent_take, Some(Take::Applied));
+        assert_eq!(drive.helper.desire, 1);
+    }
+
+    /// The lever is lost for a frame: carState then reads released, unverified.
+    #[test]
+    fn a_lost_lever_does_not_give_the_latch_a_second_candidate() {
+        let mut lost = latched();
+        lost.car.blinker_lever = 0;
+        lost.car.turn_signal_driver_valid = false;
+        lost.car.turn_signal_driver_direction = 0;
+        for max_speed in [15., 50.] {
+            let mut drive = Drive::new(true);
+            drive.helper.config.lever_turn_intent_max_speed = max_speed / 3.6;
+            drive.run(&latched(), 10);
+            drive.candidate();
+            drive.step(&latched());
+            drive.helper.config.lever_turn_intent_max_speed = 50. / 3.6;
+            drive.step(&lost);
+            drive.step(&latched());
+            drive.candidate();
+            drive.step(&latched());
+            assert_eq!(drive.helper.turn_intent_take, Some(Take::LatchSpent));
+            assert_eq!(drive.helper.desire, 0);
+        }
+        // A model frame that fails validation spends the candidate as well.
+        let mut drive = Drive::new(true);
+        drive.run(&latched(), 10);
+        drive.candidate();
+        let mut broken = latched();
+        broken.model.orientation_rate_z.clear();
+        assert!(drive
+            .helper
+            .update(&broken, Config::default, |_| None)
+            .is_err());
+        drive.candidate();
+        drive.step(&latched());
+        assert_eq!(drive.helper.turn_intent_take, Some(Take::LatchSpent));
+    }
+
+    /// With BlinkerLatchedTurn off the lever never decided, near a
+    /// navigation turn or elsewhere, moving or stopped.
+    #[test]
+    fn blinker_latched_turn_off_is_as_before() {
+        for kph in [0., 20.] {
+            let mut drive = Drive::new(true);
+            drive.helper.config.latched_turn = 0.;
+            let mut input = nav_turn();
+            input.car.v_ego = kph / 3.6;
+            input.navigation.x_turn_info = 2;
+            input.navigation.x_dist_to_turn = 35.;
+            drive.run(&input, 5);
+            assert_eq!(drive.helper.desire, 0);
+            // a82a0cace: the driver's lamp opens the turn at once.
+            drive.run(&with_lever(input, 2, 2), 2);
+            assert_eq!(drive.helper.desire, 2, "{kph}");
+        }
+    }
+
+    /// One-touch, the lamp lit - dark - lit, then latched: a turn as before,
+    /// LeverTurnIntent on or off.
+    #[test]
+    fn the_one_touch_gesture_still_turns() {
+        let turns = [false, true].map(|on| {
+            let mut drive = Drive::new(on);
+            let mut touch = road();
+            touch.car.blinker_lever = 1;
+            touch.car.right_blinker = true;
+            for lamp in [2, 2, 0, 0, 2] {
+                touch.car.blinker_lamp = lamp;
+                drive.step(&touch);
+                assert_eq!(drive.helper.desire, 0);
+            }
+            let mut latch = latched();
+            latch.car.blinker_lamp = 2;
+            drive.run(&latch, 20);
+            (drive.helper.desire, drive.helper.lever_turn)
+        });
+        assert_eq!(turns, [(2, true); 2]);
     }
 }
 

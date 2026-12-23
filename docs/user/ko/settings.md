@@ -360,7 +360,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 
 수동 차선변경 감지에서 순간적인 차로 폭 오류는 마지막 유효 관측부터 0.15초 이내에 정상 관측이 돌아올 때 기존 추적을 이어갑니다. 송신 단계는 감지 단계가 확정한 차선 판단을 사용합니다. [자세한 동작](lane-change.md)
 
-설정 > 차량·하드웨어 > 깜박이 제어에 자동 점등, 출력 장치, 레버 동작을 모았습니다. 자동 점등에는 `AutoBlinkerControl`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator`, `ModelPathIndicator`가 있습니다. 출력 장치에는 `CanfdBlinkerKick`, `CanfdBlinkerKickMode`, `CanfdBlinkerKickNoLever`, `CanfdBlinkerKickNoStock`, `CanfdBlinkerKickTest`, `CanfdBlinkerControl`, `CanfdBlinkerTest`, `ClassicCgwBlinker`, `ClassicCgwBlinkerTest`가 있으며 레버 동작에는 `BlinkerLatchedTurn`, `LaneChangeLeverWait`가 있습니다.
+설정 > 차량·하드웨어 > 깜박이 제어에 자동 점등, 출력 장치, 레버 동작을 모았습니다. 자동 점등에는 `AutoBlinkerControl`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator`, `ModelPathIndicator`가 있습니다. 출력 장치에는 `CanfdBlinkerKick`, `CanfdBlinkerKickMode`, `CanfdBlinkerKickNoLever`, `CanfdBlinkerKickNoStock`, `CanfdBlinkerKickTest`, `CanfdBlinkerControl`, `CanfdBlinkerTest`, `ClassicCgwBlinker`, `ClassicCgwBlinkerTest`가 있으며 레버 동작에는 `BlinkerLatchedTurn`, `LeverTurnIntent`, `LeverTurnIntentMaxSpeed`, `LaneChangeLeverWait`가 있습니다.
 
 **Panda/SPAS 깜박이 출력** (`CanfdBlinkerKick`)은 공통 판단이 만든 깜박이 요청을 Panda로 송신합니다. 차종명 제한 없이 ECAN의 SPAS 0x165(24바이트)·0x16A(32바이트)와 레버 0x3C1 또는 0x417(각 8바이트)가 확인된 카메라 SCC CAN-FD 구성에서 지원합니다. 수동 차로변경·수동 회전·모델 관찰·내비 회전·음성 차로변경의 시작과 유지, 종료는 기존 공통 설정을 따릅니다. 실제 레버 조작과 오래된 입력은 출력을 중단하며, 종료된 요청은 새 요청 없이 재개하지 않습니다.
 
@@ -663,6 +663,8 @@ ATC 차선변경 음성은 실제 시작 시점에 나옵니다. 같은 방향�
 수동 차선 접근은 짧은 경계 흔들림을 0.15초 확인하며, 수동 턴 조건까지 충족되면 같은 점등 요청으로 턴 완료를 추적합니다. 모델 턴 표시는 같은 방향 조향각 15도 이상과 실제 회전 3도/초 이상을 함께 확인합니다.
 
 `ManualLaneChangeIndicator`는 시속 5km 이상에서 수동 차로변경을 감지해 깜빡이를 요청합니다. 최근 조향 의도를 최대 1.5초 기억합니다. 좌측 중앙선 분류와 우측 로드에지 거리 제한은 사용하지 않습니다. 바깥 차선 인식 확률은 사용하지 않으며 자동 조향은 요청하지 않습니다. 자세한 조건은 [차로 변경](lane-change.md)을 참고하세요.
+
+`고정 레버 회전 판단(시험)`(`LeverTurnIntent`)의 기본값은 `0`(끔)입니다. 켜면 깜빡이 레버를 고정한 채 교차로에 다가갈 때 고정 한 번에 한 번만 회전인지 판단하고, 기존 회전 조건을 모두 통과하면 그 고정을 원터치 제스처와 같은 좌/우회전으로 바꿉니다. 이미 5° 이상 돌았거나 내비 회전이 진행 중이면 레버를 놓아도 바로 끝나지 않을 수 있으니, 반대 방향 레버로 취소하거나 핸들을 직접 돌리세요. 끄면 고정 레버는 지금처럼 차선변경이고 판단 기록(`turnIntent`)만 남습니다. `LeverTurnIntentMaxSpeed`(기본값·권장값 `25`km/h, 10~50)는 회전을 적용할 최고 속도이며, 실제 상한은 이 값과 `BlinkerLatchedTurn` 중 작은 값입니다. `BlinkerLatchedTurn`이 `0`이면 동작하지 않습니다. 레버 신호(0x3C1 또는 0x417)가 확인되고 `CanfdBlinkerKick`을 켠 현대 CAN-FD 차량에서만 동작합니다. 투싼 NX4 로그 재생으로만 확인한 시험 기능이라 새 도로에서는 틀릴 수 있습니다. 자세한 조건은 [차로 변경](lane-change.md)을 참고하세요.
 
 수동 차선변경 자동깜박이는 좌측 차선 색상·중앙선 분류와 우측 로드에지 거리로 점등을 제한하지 않습니다. 5km/h 이상, 같은 방향 조향 의도와 실제 차선 접근, 차로 폭·경계 연속성·최근 차선 신뢰도 조건은 유지합니다. 자동조향은 요청하지 않습니다. 2초 이내 끝난 접근 신호 뒤에도 같은 방향의 실제 수동 턴을 별도로 확인해 새 요청을 만들며, 반대 방향의 새 차선접근은 연속 1초 소등 후 다시 확인할 수 있습니다. 운전자 레버·반대 램프·입력 오류·취소가 우선하며 자동조향 피드백 격리는 유지합니다. 중앙선 접근이나 도로 밖으로 움직이는 경우에도 표시될 수 있습니다.
 

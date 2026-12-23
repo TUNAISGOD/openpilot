@@ -47,9 +47,33 @@ pub struct LeverForcedTurn {
     lit: bool,
     dark_s: f64,
     active: bool,
+    /// `active` comes from LeverTurnIntent, not from the gesture.
+    intent: bool,
+    /// This latch's one turn-intent candidate was used, taken or refused.
+    spent: bool,
+    /// The verified side of this latch, 0 until known.
+    latched_side: u8,
 }
 
 impl LeverForcedTurn {
+    /// A verified lever frame, before `update`: only this ends a latch for
+    /// LeverTurnIntent. A lever that is lost or fails its check also reads as
+    /// released, and must not give the same latch a second candidate. A latch
+    /// straight to the other side is a new one, never the old one's turn.
+    pub fn verified(&mut self, lever: u8, direction: u8) {
+        if lever != LEVER_LATCHED {
+            self.spent = false;
+            self.latched_side = 0;
+        } else if matches!(direction, 1 | 2) {
+            if self.latched_side != 0 && self.latched_side != direction {
+                self.active = false;
+                self.intent = false;
+                self.spent = false;
+            }
+            self.latched_side = direction;
+        }
+    }
+
     pub fn update(&mut self, lever: u8, lamp: u8) -> bool {
         if lever == LEVER_LATCHED {
             self.active = self.active || (self.armed && self.lightings >= 2);
@@ -57,6 +81,7 @@ impl LeverForcedTurn {
             return self.active;
         }
         self.active = false;
+        self.intent = false;
         if lever == LEVER_ONE_TOUCH && !self.armed {
             self.armed = true;
             self.side = lamp;
@@ -85,6 +110,23 @@ impl LeverForcedTurn {
         }
         self.lit = lamp != 0;
         false
+    }
+
+    /// LeverTurnIntent: this latch counts as the gesture from now on and ends
+    /// like it, when the lever leaves the latched detent.
+    pub fn force(&mut self) {
+        self.intent |= !self.active;
+        self.active = true;
+    }
+
+    /// Uses up this latch's one candidate; true when it already was.
+    pub fn spend(&mut self) -> bool {
+        std::mem::replace(&mut self.spent, true)
+    }
+
+    /// The forced turn now running was started by LeverTurnIntent.
+    pub fn by_intent(&self) -> bool {
+        self.active && self.intent
     }
 }
 
@@ -288,6 +330,45 @@ mod tests {
         let mut plain = LeverForcedTurn::default();
         assert!(!plain.update(LEVER_ONE_TOUCH, 1));
         assert!(!plain.update(LEVER_LATCHED, 1));
+    }
+
+    #[test]
+    fn a_latch_is_spent_until_a_verified_release_or_reversal() {
+        let mut latch = LeverForcedTurn::default();
+        latch.verified(LEVER_LATCHED, 2);
+        assert!(!latch.spend());
+        latch.verified(LEVER_LATCHED, 2);
+        // An unverified lever reads as released: `verified` is not called.
+        latch.update(0, 0);
+        latch.update(LEVER_LATCHED, 0);
+        assert!(latch.spend());
+        latch.verified(LEVER_LATCHED, 1);
+        assert!(!latch.spend(), "the other side");
+        latch.verified(0, 0);
+        assert!(!latch.spend(), "released");
+    }
+
+    #[test]
+    fn a_direct_reversal_ends_the_forced_turn() {
+        // By intent.
+        let mut turn = LeverForcedTurn::default();
+        turn.verified(LEVER_LATCHED, 2);
+        turn.force();
+        assert!(turn.update(LEVER_LATCHED, 0) && turn.by_intent());
+        turn.verified(LEVER_LATCHED, 1);
+        assert!(!turn.update(LEVER_LATCHED, 0) && !turn.by_intent());
+        // By the gesture, which `force` does not turn into an intent.
+        let mut turn = LeverForcedTurn::default();
+        for lamp in [2, 0, 2] {
+            turn.verified(LEVER_ONE_TOUCH, 2);
+            turn.update(LEVER_ONE_TOUCH, lamp);
+        }
+        turn.verified(LEVER_LATCHED, 2);
+        assert!(turn.update(LEVER_LATCHED, 2));
+        turn.force();
+        assert!(!turn.by_intent());
+        turn.verified(LEVER_LATCHED, 1);
+        assert!(!turn.update(LEVER_LATCHED, 1));
     }
 
     #[test]

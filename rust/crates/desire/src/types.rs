@@ -49,6 +49,27 @@ pub struct Config {
     /// on the NOO aux head's side, 2 the driver's too.
     #[serde(default)]
     pub noo_line_guard: i32,
+    /// LeverTurnIntent: a turn-intent candidate makes its latch the forced
+    /// turn (`lever::LeverForcedTurn`), within `lever_turn_intent_cap`.
+    #[serde(default)]
+    pub lever_turn_intent: bool,
+    /// LeverTurnIntentMaxSpeed in m/s, 0 = unusable: no latch becomes a turn.
+    #[serde(default)]
+    pub lever_turn_intent_max_speed: f64,
+}
+
+impl Config {
+    /// The fastest a turn intent may be taken, m/s: the smaller of
+    /// BlinkerLatchedTurn and LeverTurnIntentMaxSpeed, 0 when either is
+    /// missing, negative or not a number.
+    pub fn lever_turn_intent_cap(&self) -> f64 {
+        let (latched, own) = (self.latched_turn, self.lever_turn_intent_max_speed);
+        if latched.is_finite() && own.is_finite() {
+            latched.min(own).max(0.)
+        } else {
+            0.
+        }
+    }
 }
 
 /// Physical-indicator observer switches, read every 20 frames on supported
@@ -386,5 +407,28 @@ pub(crate) fn maximum(first: f64, second: f64) -> f64 {
         second
     } else {
         first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn the_turn_intent_cap_is_the_smaller_speed_and_0_when_either_is_unusable() {
+        let cap = |latched_turn, lever_turn_intent_max_speed| {
+            Config {
+                latched_turn,
+                lever_turn_intent_max_speed,
+                ..Config::default()
+            }
+            .lever_turn_intent_cap()
+        };
+        assert_eq!((cap(11., 7.), cap(5., 9.)), (7., 5.));
+        for bad in [0., -7., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!((cap(bad, 7.), cap(11., bad)), (0., 0.), "{bad}");
+        }
+        assert!(!Config::default().lever_turn_intent);
+        assert_eq!(Config::default().lever_turn_intent_cap(), 0.);
     }
 }

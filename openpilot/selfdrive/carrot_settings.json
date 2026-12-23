@@ -536,6 +536,8 @@
               "zh": "拨杆操作",
               "params": [
                 "BlinkerLatchedTurn",
+                "LeverTurnIntent",
+                "LeverTurnIntentMaxSpeed",
                 "LaneChangeLeverWait"
               ]
             }
@@ -3496,6 +3498,42 @@
       "min": 0,
       "max": 80,
       "default": 0,
+      "unit": 5,
+      "display_unit": "speedKph",
+      "risk": "high"
+    },
+    {
+      "group": "조향일반",
+      "name": "LeverTurnIntent",
+      "title": "고정 레버 회전 판단(시험)",
+      "descr": "기본값 끔(0). 켜면 레버를 끝까지 고정한 채 교차로에 다가갈 때, 고정마다 한 번 차선·도로 경계·모델 경로로 회전인지 판단해 그 고정을 좌/우회전으로 바꿉니다. 끄면 고정 레버는 기존처럼 차선변경입니다.\n주의: 이미 5° 이상 돌았거나 내비 회전이 진행 중이면 레버를 놓아도 바로 끝나지 않을 수 있습니다. 반대 방향 레버로 취소하거나 핸들을 직접 돌리세요.\n동작 조건: BlinkerLatchedTurn이 0보다 크고, 현재 속도가 BlinkerLatchedTurn과 LeverTurnIntentMaxSpeed 중 작은 값 이하일 때. 레버 신호(0x3C1 또는 0x417)가 확인되고 CanfdBlinkerKick을 켠 현대 CAN-FD 차량(예: 투싼 NX4 HEV PE)에서만 동작합니다.\n권장 속도 25km/h. 투싼 NX4 로그 492개 구간에서 고른 151개 장면 재생에서 25km/h는 회전 74건 중 31건(내비 회전 4건 포함, 이 기능만으로는 27건), 잘못된 회전 0/42건이었고, 30~40km/h는 잘못된 회전이 4~5/42건 나왔습니다. 실차 검증 전인 시험 기능이라 새 도로에서는 틀리거나 일찍 돌 수 있으니 핸들을 잡고 주시하세요.",
+      "egroup": "LAT",
+      "etitle": "Latched lever turn intent (trial)",
+      "edescr": "Default off (0). When on, with the lever fully latched on the way to a junction, it decides once per latch from the lane lines, road edge and model path whether you are turning, and makes that latch a left/right turn. Off: a latched lever stays a lane change as before.\nCaution: once the car has turned 5° or more, or while a navigation turn is active, releasing the lever may not end the turn at once. Cancel with the opposite lever or take the steering wheel.\nNeeds BlinkerLatchedTurn above 0 and a speed at or below the smaller of BlinkerLatchedTurn and LeverTurnIntentMaxSpeed. Works only on Hyundai CAN-FD cars with a verified lever signal (0x3C1 or 0x417, e.g. Tucson NX4 HEV PE) and CanfdBlinkerKick on.\n25 km/h is recommended: in a replay of 151 event windows from 492 Tucson NX4 log segments it caught 31 of 74 turns (4 of them navigation turns, 27 by this setting alone) with 0 false turns in 42 other latches, while 30-40 km/h gave 4-5 false turns in 42. A trial not yet verified on the road: on new roads it can be wrong or turn early, so keep your hands on the wheel and watch the road.",
+      "cgroup": "转向",
+      "ctitle": "锁定拨杆转弯判断（试验）",
+      "cdescr": "默认关闭（0）。开启后，拨杆锁定并接近路口时，每次锁定按车道线、道路边缘和模型路径判断一次是否转弯，并把该次锁定改为左/右转弯。关闭时锁定拨杆仍按原来视为变道。\n注意：车辆已转过 5° 以上或导航转弯正在进行时，松开拨杆可能不会立即结束转弯。请用反方向拨杆取消，或直接操作方向盘。\n条件：BlinkerLatchedTurn 大于 0，且车速不高于 BlinkerLatchedTurn 与 LeverTurnIntentMaxSpeed 中的较小值。仅适用于拨杆信号（0x3C1 或 0x417）已确认并开启 CanfdBlinkerKick 的现代 CAN-FD 车辆（如途胜 NX4 HEV PE）。\n建议 25km/h：在从途胜 NX4 的 492 段日志中选取的 151 个场景回放中，25km/h 识别出 74 次转弯中的 31 次（含 4 次导航转弯，仅靠本功能为 27 次），42 次非转弯锁定中误判 0 次；30~40km/h 在 42 次中出现 4~5 次错误转弯。该试验功能尚未经实车验证，在新道路上可能误判或过早转弯，请握住方向盘并注意路况。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "조향일반",
+      "name": "LeverTurnIntentMaxSpeed",
+      "title": "고정 레버 회전 판단 최고 속도(25)",
+      "descr": "LeverTurnIntent를 켰을 때 회전을 적용하는 최고 속도입니다. 기본값이자 권장값은 25km/h이며, 실제 상한은 이 값과 BlinkerLatchedTurn 중 작은 값입니다(BlinkerLatchedTurn이 0이면 동작 안 함).\n고정마다 한 번만 판단합니다. 예를 들어 35km/h에서 고정하고 22km/h까지 줄여도, 상한보다 빠를 때 이미 회전으로 판단했다면 차선변경으로 남습니다. 상한 이하로 줄인 뒤 고정하거나, 놓았다가 다시 고정하세요. 35km/h를 넘으면 이 값과 관계없이 판단하지 않습니다.\n투싼 NX4 로그 재생 결과(BlinkerLatchedTurn 40, 회전에는 내비 회전 4건 포함): 25km/h는 회전 31/74, 잘못된 회전 0/42. 30~40km/h는 회전 46~50/74, 잘못된 회전 4~5/42(BlinkerLatchedTurn도 30이면 3/42).",
+      "egroup": "LAT",
+      "etitle": "Latched lever turn intent: top speed (25)",
+      "edescr": "The highest speed at which LeverTurnIntent applies a turn. 25 km/h is the default and the recommended value. The real limit is the smaller of this and BlinkerLatchedTurn (nothing happens while BlinkerLatchedTurn is 0).\nA latch is judged only once. For example, latched at 35 km/h and slowed to 22 km/h it stays a lane change if the turn was already decided above the limit: latch after slowing to the limit, or release and latch again. Above 35 km/h it never decides, whatever this is set to.\nTucson NX4 log replay (BlinkerLatchedTurn 40, turns include 4 navigation turns): 25 km/h 31/74 turns and 0/42 false turns; 30-40 km/h 46-50/74 turns and 4-5/42 false turns (3/42 with BlinkerLatchedTurn at 30 too).",
+      "cgroup": "转向",
+      "ctitle": "锁定拨杆转弯判断最高车速（25）",
+      "cdescr": "开启 LeverTurnIntent 时，允许执行转弯的最高车速。默认值和建议值均为 25km/h；实际上限取此值与 BlinkerLatchedTurn 中的较小值（BlinkerLatchedTurn 为 0 时不工作）。\n每次锁定只判断一次。例如在 35km/h 锁定后减速到 22km/h，如果高于上限时已判断为转弯，仍保持变道。请减速到上限以下后再锁定，或松开后重新锁定。车速超过 35km/h 时，无论此值为多少都不判断。\n途胜 NX4 日志回放（BlinkerLatchedTurn 40，转弯含 4 次导航转弯）：25km/h 识别转弯 31/74、误判 0/42；30~40km/h 识别 46~50/74、误判 4~5/42（BlinkerLatchedTurn 也为 30 时 3/42）。",
+      "min": 10,
+      "max": 50,
+      "default": 25,
       "unit": 5,
       "display_unit": "speedKph",
       "risk": "high"

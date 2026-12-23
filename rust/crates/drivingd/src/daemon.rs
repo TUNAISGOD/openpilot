@@ -233,6 +233,7 @@ pub fn run(
     // Set while frames are answered by the peer model only.
     let mut internal_stale = false;
     let mut standby = standby::Standby::default();
+    let mut turn_intent = openpilot_driving_modeld::turn_intent::TurnIntentLog::default();
     let mut standby_logged: Option<(&'static str, Instant)> = None;
     let mut last_valid_frame = None;
     let mut camera_gap = openpilot_driving_modeld::camera_gap::CameraGapTrace::default();
@@ -968,6 +969,17 @@ pub fn run(
                 "cameraOdometry",
                 &capnp::serialize::write_message_to_words(&messages.pose),
             )?;
+            // A turn-intent candidate goes to the next frame's desire update
+            // (LeverTurnIntent), which takes it only where the gates allow.
+            if let Ok(model) = messages.model.get_root_as_reader::<event::Reader>() {
+                turn_intent.observe(
+                    logger,
+                    model,
+                    &subscribers.state,
+                    inference_started,
+                    &mut publication.desire,
+                );
+            }
             if usb_first_publication && runtime.uses_usb() {
                 usb_selection::published(&params)?;
                 usb_first_publication = false;

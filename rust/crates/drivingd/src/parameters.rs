@@ -68,6 +68,23 @@ pub fn settings(params: &Params) -> Result<Settings, Error> {
     })
 }
 
+/// LeverTurnIntentMaxSpeed, m/s. Missing is the registry default, 25 km/h; a
+/// value that is not a number in the setting's 10..=50 range is 0, which lets
+/// no latch become a turn. Never an error: it must not stop the model.
+fn lever_turn_intent_max_speed(params: &Params) -> f64 {
+    let kph = match params.get("LeverTurnIntentMaxSpeed") {
+        Ok(None) => 25,
+        Ok(Some(bytes)) if bytes.is_empty() => 25,
+        Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .filter(|kph| (10..=50).contains(kph))
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
+    f64::from(kph) * (1. / 3.6)
+}
+
 pub fn desire_config(params: &Params) -> Result<Config, Error> {
     Ok(Config {
         need_torque: integer(params, "LaneChangeNeedTorque")?,
@@ -87,5 +104,55 @@ pub fn desire_config(params: &Params) -> Result<Config, Error> {
         ccnc_auto_lc_block: params
             .get_bool(openpilot_params::CCNC_AUTO_LANE_CHANGE_BLOCK_KEY)
             .unwrap_or(false),
+        // Off unless it reads "1", the registry default included.
+        lever_turn_intent: params.get_bool("LeverTurnIntent").unwrap_or(false),
+        lever_turn_intent_max_speed: lever_turn_intent_max_speed(params),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_intent_is_off_and_25_by_default_and_a_bad_speed_disables_it() -> Result<(), Error> {
+        let directory = tempfile::tempdir()?;
+        let params = Params::open(directory.path(), "d")?;
+        std::fs::create_dir_all(params.directory())?;
+        params.put("BlinkerLatchedTurn", b"50")?;
+        let kph = |config: &Config| (3.6 * config.lever_turn_intent_cap()).round();
+        let config = desire_config(&params)?;
+        assert!(!config.lever_turn_intent);
+        assert_eq!(kph(&config), 25.);
+        for (value, on) in [("1", true), ("0", false), ("", false), ("2", false)] {
+            params.put("LeverTurnIntent", value.as_bytes())?;
+            assert_eq!(desire_config(&params)?.lever_turn_intent, on, "{value}");
+        }
+        for (value, expected) in [
+            ("", 25.),
+            ("10", 10.),
+            ("35", 35.),
+            ("50", 50.),
+            ("9", 0.),
+            ("51", 0.),
+            ("0", 0.),
+            ("-25", 0.),
+            ("nan", 0.),
+            ("25.5", 0.),
+            ("99999999999", 0.),
+            ("\u{1}x", 0.),
+        ] {
+            params.put("LeverTurnIntentMaxSpeed", value.as_bytes())?;
+            assert_eq!(kph(&desire_config(&params)?), expected, "{value:?}");
+        }
+        params.put("LeverTurnIntentMaxSpeed", &[0xff, 0xfe])?;
+        assert_eq!(kph(&desire_config(&params)?), 0.);
+        // The smaller of the two; off with BlinkerLatchedTurn off.
+        params.put("LeverTurnIntentMaxSpeed", b"35")?;
+        params.put("BlinkerLatchedTurn", b"20")?;
+        assert_eq!(kph(&desire_config(&params)?), 20.);
+        params.put("BlinkerLatchedTurn", b"0")?;
+        assert_eq!(kph(&desire_config(&params)?), 0.);
+        Ok(())
+    }
 }
