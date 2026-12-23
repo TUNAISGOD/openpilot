@@ -84,6 +84,8 @@ pub struct Model {
     pub assistant_id: String,
     pub assistant_route: String,
     pub desire: Vec<f64>,
+    /// modelV2.meta.desire asks for a turn or a lane change (or is unreadable).
+    pub desire_requested: bool,
     pub orientation_x: Vec<f64>,
     pub orientation_y: Vec<f64>,
     pub acceleration_y: Vec<f64>,
@@ -196,6 +198,8 @@ pub struct Lead {
     pub relative_speed: f64,
     pub radar: bool,
     pub path: f64,
+    /// Metres to the left of the car.
+    pub left: f64,
 }
 #[derive(Default)]
 pub struct Radar {

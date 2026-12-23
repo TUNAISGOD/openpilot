@@ -1109,3 +1109,371 @@ impl Worker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! One navigation turn from the cue to a stop at the junction and on. Lateral control
+    //! ends below 0.3 m/s and at a standstill; the lamp must not end with it.
+    use super::*;
+    use capnp::{message::Builder, serialize::write_message_to_words};
+
+    const SERVICES: [&str; 6] = [
+        "carControl",
+        "selfdriveState",
+        "pandaStates",
+        "modelV2",
+        "carrotMan",
+        "livePose",
+    ];
+
+    fn packet(now: f64, fill: impl FnOnce(event::Builder<'_>)) -> Vec<u8> {
+        let mut message = Builder::new_default();
+        let mut root = message.init_root::<event::Builder>();
+        root.set_valid(true);
+        root.set_log_mono_time((now * 1e9) as u64);
+        fill(root);
+        write_message_to_words(&message)
+    }
+
+    /// What the car and the other processes report; the junction is ahead on `side`.
+    struct Scene {
+        side: Side,
+        speed: f64,
+        distance: f64,
+        cue: f64,
+        /// The direction of the cue; the route's own by default.
+        cue_side: Side,
+        /// Navigation still guides to this turn.
+        route: bool,
+        send_route: bool,
+        send_state: bool,
+        active: bool,
+        lat_enabled: bool,
+        fault: bool,
+        can_valid: bool,
+        cancelled: bool,
+        gear: car_state::GearShifter,
+        angle: f64,
+        torque: f64,
+        heading: f64,
+        /// The driver used the lever: card's Kick reports the override.
+        lever: bool,
+    }
+
+    struct Drive {
+        now: f64,
+        worker: Worker,
+        subs: Subscribers,
+        settings: Params,
+        root: std::path::PathBuf,
+        s: Scene,
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Drive {
+        fn new(mode: Mode, side: Side) -> Self {
+            static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("blink-turn-{}-{serial}", std::process::id()));
+            let settings = Params::open(&root, "d").unwrap();
+            settings.put("AutoBlinkerControl", b"2").unwrap();
+            settings.put_bool("AlwaysLateral", false).unwrap();
+            Self {
+                now: 1000.,
+                worker: Worker::new(mode, "HYUNDAI_TUCSON_4TH_GEN".into(), false, false),
+                subs: Subscribers::new(&SERVICES, Default::default()).unwrap(),
+                settings,
+                root,
+                s: Scene {
+                    side,
+                    speed: 8.,
+                    distance: 60.,
+                    cue: 990.,
+                    cue_side: side,
+                    route: true,
+                    send_route: true,
+                    send_state: true,
+                    active: true,
+                    lat_enabled: true,
+                    fault: false,
+                    can_valid: true,
+                    cancelled: false,
+                    gear: car_state::GearShifter::Drive,
+                    angle: 0.,
+                    torque: 0.,
+                    heading: 0.,
+                    lever: false,
+                },
+            }
+        }
+
+        /// One 50 ms cycle: the side of the lamp that is asked for.
+        fn tick(&mut self) -> Option<Side> {
+            self.now += 0.051;
+            let (now, s) = (self.now, &mut self.s);
+            s.distance -= s.speed * 0.051;
+            // controlsd steers above 0.3 m/s only
+            let steers = s.active && s.lat_enabled && !s.fault && s.speed > 0.3;
+            let direction = |side| match side {
+                Side::Left => LaneChangeDirection::Left,
+                Side::Right => LaneChangeDirection::Right,
+            };
+            let mut messages = vec![
+                packet(now, |e| {
+                    let mut cc = e.init_car_control();
+                    cc.set_enabled(s.active);
+                    cc.set_lat_active(steers);
+                }),
+                packet(now, |e| {
+                    e.init_panda_states(1);
+                }),
+                packet(now, |e| {
+                    e.init_model_v2().init_meta();
+                }),
+                packet(now, |e| {
+                    let mut pose = e.init_live_pose();
+                    pose.set_inputs_o_k(true);
+                    pose.set_sensors_o_k(true);
+                    pose.set_posenet_o_k(true);
+                    let mut o = pose.init_orientation_n_e_d();
+                    o.set_valid(true);
+                    o.set_z(s.heading as f32);
+                }),
+            ];
+            if s.send_state {
+                messages.push(packet(now, |e| {
+                    let mut ss = e.init_selfdrive_state();
+                    ss.set_enabled(s.active);
+                    ss.set_active(s.active);
+                    ss.set_atc_turn_start_mono_time((s.cue * 1e9) as u64);
+                    ss.set_atc_turn_direction(direction(s.cue_side));
+                }));
+            }
+            if s.send_route {
+                messages.push(packet(now, |e| {
+                    let mut cm = e.init_carrot_man();
+                    if s.route {
+                        cm.set_atc_type(s.side.turn());
+                        cm.set_x_turn_info(if s.side == Side::Left { 1 } else { 2 });
+                        cm.set_x_dist_to_turn(s.distance.max(0.) as i32);
+                    }
+                }));
+            }
+            self.subs.update(now, &messages).unwrap();
+
+            let lit = self.lamp();
+            let mut message = Builder::new_default();
+            let mut cs = message.init_root::<car_state::Builder>();
+            cs.set_v_ego(s_f32(self.s.speed));
+            cs.set_standstill(self.s.speed == 0.);
+            cs.set_can_valid(self.s.can_valid);
+            cs.set_lat_enabled(self.s.lat_enabled);
+            cs.set_steer_fault_temporary(self.s.fault);
+            cs.set_cruise_cancel_state(self.s.cancelled);
+            cs.set_gear_shifter(self.s.gear);
+            cs.set_steering_angle_deg(s_f32(self.s.angle));
+            cs.set_steering_pressed(self.s.torque != 0.);
+            cs.set_steering_torque(s_f32(self.s.torque));
+            cs.set_left_blinker(lit == Some(Side::Left));
+            cs.set_right_blinker(lit == Some(Side::Right));
+            let id = self
+                .worker
+                .record
+                .as_ref()
+                .and_then(|r| r.hold.as_ref())
+                .map(|h| h.id.clone());
+            let feedback = Feedback {
+                stamp: now,
+                accepted_id: id.filter(|_| !self.s.lever),
+                available: true,
+                state: if self.s.lever {
+                    "driver_override"
+                } else {
+                    "ready"
+                },
+                ..Feedback::default()
+            };
+            let cs = cs.into_reader();
+            self.worker
+                .update(now, cs, true, &self.subs, &self.settings, &feedback)
+                .unwrap();
+            self.lamp()
+        }
+
+        fn lamp(&self) -> Option<Side> {
+            let record = self.worker.record.as_ref()?;
+            record.hold.as_ref().map(|h| h.direction)
+        }
+
+        fn run(&mut self, seconds: f64) -> Vec<Option<Side>> {
+            let steps = (seconds / 0.051).ceil() as usize;
+            (0..steps).map(|_| self.tick()).collect()
+        }
+
+        fn cue(&mut self) {
+            self.s.cue = self.now + 0.03;
+        }
+
+        /// Cue at 50 m and up to the stop line, still rolling at `speed`.
+        fn approach(&mut self, speed: f64) {
+            assert!(self.run(1.).iter().all(Option::is_none), "no cue yet");
+            self.cue();
+            let side = self.s.side;
+            assert!(self.run(2.)[1..].iter().all(|l| *l == Some(side)));
+            for v in [6., 4., 2., 1., 0.4, speed] {
+                self.s.speed = v;
+                assert!(self.run(0.5).iter().all(|l| *l == Some(side)), "{v} m/s");
+            }
+        }
+    }
+
+    fn s_f32(value: f64) -> f32 {
+        value as f32
+    }
+
+    #[test]
+    fn a_turn_lamp_outlives_the_stop_at_the_junction_and_the_start_after_it() {
+        for mode in [Mode::Kick, Mode::Spas, Mode::Ble] {
+            for side in [Side::Left, Side::Right] {
+                let mut d = Drive::new(mode, side);
+                // Rolling below the speed that controlsd steers at, not at a standstill.
+                d.approach(0.288);
+                let id = d.worker.record.as_ref().unwrap().hold.clone().unwrap().id;
+                let same = |lamps: Vec<Option<Side>>| lamps.iter().all(|l| *l == Some(side));
+                assert!(same(d.run(3.)), "{mode:?} rolls");
+                d.s.speed = 0.;
+                assert!(same(d.run(60.)), "{mode:?} red light");
+                for v in [0.145, 0.288, 0.408, 1., 3.] {
+                    d.s.speed = v;
+                    assert!(same(d.run(0.6)), "{mode:?} {v} m/s");
+                }
+                // One request all the way: no second tap, no lamp of the other side.
+                let record = d.worker.record.as_ref().unwrap();
+                assert_eq!(record.hold.as_ref().unwrap().id, id);
+                assert_eq!(record.relights, 0);
+                // The turn itself ends it.
+                d.s.speed = 4.;
+                d.s.angle = 200. * side.sign();
+                for _ in 0..40 {
+                    d.s.heading -= 0.03 * side.sign();
+                    d.tick();
+                }
+                assert_eq!(d.lamp(), Some(side), "{mode:?} in the turn");
+                (d.s.angle, d.s.route) = (0., false);
+                assert_eq!(d.run(1.).last(), Some(&None), "{mode:?} done");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_turn_lamp_ends_with_the_permission_to_steer() {
+        type Change = fn(&mut Scene);
+        let cases: [(&str, Change); 9] = [
+            ("cruise cancelled", |s| s.cancelled = true),
+            ("disengaged", |s| s.active = false),
+            ("lateral switched off", |s| s.lat_enabled = false),
+            ("steering fault", |s| s.fault = true),
+            ("CAN invalid", |s| s.can_valid = false),
+            ("reverse", |s| s.gear = car_state::GearShifter::Reverse),
+            ("park", |s| s.gear = car_state::GearShifter::Park),
+            ("lever", |s| s.lever = true),
+            ("no state", |s| s.send_state = false),
+        ];
+        for (name, change) in cases {
+            for stopped in [0.288, 0.] {
+                let mut d = Drive::new(Mode::Kick, Side::Left);
+                d.approach(0.288);
+                d.s.speed = stopped;
+                assert!(d.run(1.).iter().all(|l| *l == Some(Side::Left)));
+                change(&mut d.s);
+                assert_eq!(d.run(1.).last(), Some(&None), "{name} at {stopped}");
+                // It does not come back by itself for the same cue.
+                let quiet = |s: &mut Scene| {
+                    (s.cancelled, s.active, s.lat_enabled) = (false, true, true);
+                    (s.fault, s.can_valid, s.lever) = (false, true, false);
+                    (s.gear, s.send_state) = (car_state::GearShifter::Drive, true);
+                    s.speed = 1.;
+                };
+                quiet(&mut d.s);
+                assert!(d.run(2.).iter().all(Option::is_none), "{name} returns");
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_that_stops_reporting_ends_the_lamp() {
+        let mut d = Drive::new(Mode::Kick, Side::Right);
+        d.approach(0.288);
+        d.s.speed = 0.;
+        d.s.send_route = false;
+        assert_eq!(d.run(0.5).last(), Some(&Some(Side::Right)));
+        assert_eq!(d.run(1.).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_stop_does_not_hold_the_lamp_beyond_five_minutes() {
+        let mut d = Drive::new(Mode::Kick, Side::Left);
+        d.approach(0.288);
+        d.s.speed = 0.;
+        let lamps = d.run(320.);
+        assert_eq!(lamps[5000], Some(Side::Left)); // 255 s
+        assert_eq!(lamps.last(), Some(&None));
+    }
+
+    #[test]
+    fn a_driver_who_steers_out_of_the_turn_ends_the_lamp() {
+        let mut d = Drive::new(Mode::Kick, Side::Left);
+        d.approach(0.288);
+        // Moving off again, wheel to the left, then pulled through to the right.
+        d.s.speed = 2.;
+        d.s.angle = 40.;
+        assert!(d.run(0.5).iter().all(|l| *l == Some(Side::Left)));
+        (d.s.angle, d.s.torque) = (-10., -200.);
+        assert_eq!(d.run(0.5).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_cue_for_the_other_side_is_no_lamp_and_no_change_of_side() {
+        // Navigation says left; a cue to the right belongs to something else.
+        let mut d = Drive::new(Mode::Kick, Side::Left);
+        d.run(1.);
+        d.s.cue_side = Side::Right;
+        d.cue();
+        assert!(d.run(2.).iter().all(Option::is_none));
+        // While the left lamp waits at the light it stays left.
+        let mut d = Drive::new(Mode::Kick, Side::Left);
+        d.approach(0.288);
+        d.s.speed = 0.;
+        d.s.cue_side = Side::Right;
+        d.cue();
+        assert!(d.run(5.).iter().all(|l| *l == Some(Side::Left)));
+    }
+
+    #[test]
+    fn a_stop_without_a_navigation_turn_lights_nothing() {
+        for (route, cue) in [(false, false), (false, true), (true, false)] {
+            let mut d = Drive::new(Mode::Kick, Side::Left);
+            d.s.route = route;
+            d.run(1.);
+            if cue {
+                d.cue();
+            }
+            for v in [8., 2., 0.288, 0., 0.145, 0.408, 5.] {
+                d.s.speed = v;
+                assert!(d.run(1.).iter().all(Option::is_none), "{route} {cue} {v}");
+            }
+        }
+        // Switched off
+        let mut d = Drive::new(Mode::Kick, Side::Left);
+        d.settings.put("AutoBlinkerControl", b"0").unwrap();
+        d.run(1.);
+        d.cue();
+        assert!(d.run(3.).iter().all(Option::is_none));
+    }
+}

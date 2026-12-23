@@ -136,7 +136,9 @@ pub fn run(frames: Option<u64>, assets: &Path, numerics: &Path) -> Result<(), Er
                 &subscriber.state,
                 params.integer("LanelessCentering")? > 0
                     || params.integer("JetlinkLaneChangeBoost")? > 100
-                    || params.integer("PocketLaneHold")? > 0,
+                    || params.integer("PocketLaneHold")? > 0
+                    // `turnoff.rs` works with the camera's green
+                    || matches!(params.integer("SignalAssistMode")?, 1 | 2),
             )?;
         }
         let input = crate::input_decode::decode_with_model(

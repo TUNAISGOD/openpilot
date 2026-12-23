@@ -109,6 +109,7 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
             .to_owned(),
         assistant_route: route.unwrap_or_default().to_owned(),
         desire: floats(meta.get_desire_state()?),
+        desire_requested: meta.get_desire() != Ok(log_capnp::Desire::None),
         orientation_x: floats(model.get_orientation()?.get_x()?),
         orientation_y: floats(model.get_orientation()?.get_y()?),
         acceleration_y: floats(model.get_acceleration()?.get_y()?),
@@ -342,6 +343,7 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
             relative_speed: f64::from(lead.get_v_rel()),
             radar: lead.get_radar(),
             path: f64::from(lead.get_d_path()),
+            left: f64::from(lead.get_y_rel()),
         },
         lead_two: radar.get_lead_two()?.get_status(),
         cut_in: radar.get_lead_cut_in_risk()?.get_status(),
@@ -706,6 +708,47 @@ mod tests {
                 px.steering_curvature(model.lane_change),
                 (phase == Some(Off)).then_some(f64::from(0.001_f32))
             );
+        }
+    }
+
+    #[test]
+    fn the_lead_side_and_a_requested_turn_reach_the_turnoff_hold() {
+        use log_capnp::Desire;
+        for (desire, requested) in [
+            (Desire::None, false),
+            (Desire::TurnLeft, true),
+            (Desire::TurnRight, true),
+            (Desire::LaneChangeLeft, true),
+            (Desire::KeepLeft, true),
+        ] {
+            let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
+            let mut msg = capnp::message::Builder::new_default();
+            let mut model = msg.init_root::<event::Builder>().init_model_v2();
+            model.reborrow().init_meta().set_desire(desire);
+            ego_lines(model.reborrow());
+            let mut radar = capnp::message::Builder::new_default();
+            let mut lead = radar
+                .init_root::<event::Builder>()
+                .init_radar_state()
+                .init_lead_one();
+            lead.set_status(true);
+            lead.set_d_rel(9.);
+            lead.set_y_rel(2.25);
+            state
+                .update(
+                    1.,
+                    &[
+                        capnp::serialize::write_message_to_words(&msg),
+                        capnp::serialize::write_message_to_words(&radar),
+                    ],
+                )
+                .unwrap();
+            let model = decode_model(&state, true).unwrap();
+            assert_eq!(model.desire_requested, requested, "{desire:?}");
+            assert_eq!((model.lane_x.len(), model.left_y[0]), (33, -1.25));
+            let input = decode_with_model(&state, 1., model).unwrap();
+            let lead = &input.radar.lead;
+            assert_eq!((lead.status, lead.distance, lead.left), (true, 9., 2.25));
         }
     }
 

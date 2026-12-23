@@ -34,6 +34,41 @@ fn keeping_lane(desire: &[f64]) -> bool {
     })
 }
 
+fn atc_idle(atc: &str) -> bool {
+    matches!(atc, "" | "none" | "straight") || atc.ends_with(" prepare")
+}
+
+/// Neither the driver, navigation nor the model asks for a turn or a lane change, so
+/// `turnoff.rs` may hold the car to its lane.
+fn no_left_asked(input: &Inputs) -> bool {
+    let (car, model) = (&input.car, &input.model);
+    let atc = input.carrot.turn_type.as_str();
+    // A torque that is not a number counts as a hand to the left.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let hand_to_left = car.steering_pressed && !(car.steer_torque <= 0.);
+    !model.lane_change
+        && !model.desire_requested
+        && keeping_lane(&model.desire)
+        && !hand_to_left
+        && !car.blinker
+        && atc_idle(atc)
+        // A left turn being prepared, and a NOO model that steers by the map's route.
+        && !atc.contains("left")
+        && !atc.starts_with("uturn")
+        && model.noo.is_none()
+        && model.noo_map.is_none()
+}
+
+/// Switching the signal assist off ends a hold at once.
+fn turnoff_allowed(input: &Inputs, signal_assist: i32) -> bool {
+    matches!(signal_assist, 1 | 2) && no_left_asked(input)
+}
+
+/// The camera sees a green. Without the signal assist its colour is not used.
+fn turnoff_green(input: &Inputs, signal_assist: i32) -> bool {
+    matches!(signal_assist, 1 | 2) && input.longitudinal.signal_color & 2 != 0
+}
+
 // The rate limiter and smoothing must use the same starting point.
 fn curvature_seed(previous: f64, measured: f64, starting: bool) -> f64 {
     if starting || !previous.is_finite() {
@@ -154,6 +189,8 @@ pub struct Controls {
     pub lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
     /// PocketLaneHold's state (see `pocket_hold.rs`).
     pub pocket_hold: crate::pocket_hold::PocketHold,
+    /// Not after a car that turns off to the left (see `turnoff.rs`).
+    pub turnoff: crate::turnoff::TurnoffHold,
     pub turn_speed: i32,
     pub calibration: [f64; 3],
     pub pose: Option<Pose>,
@@ -222,6 +259,7 @@ impl Controls {
             centering_learnt: None,
             lane_change_boost: crate::lane_change_boost::LaneChangeBoost::default(),
             pocket_hold: crate::pocket_hold::PocketHold::default(),
+            turnoff: crate::turnoff::TurnoffHold::default(),
             turn_speed,
             calibration: [0.; 3],
             pose: None,
@@ -393,7 +431,7 @@ impl Controls {
         } else {
             let model = &input.model;
             let atc = input.carrot.turn_type.as_str();
-            let atc_idle = matches!(atc, "" | "none" | "straight") || atc.ends_with(" prepare");
+            let atc_idle = atc_idle(atc);
             let lane_keeping = !model.lane_change
                 && !cs.steering_pressed
                 && atc_idle
@@ -467,11 +505,25 @@ impl Controls {
                 path_x: &model.path_x,
                 path_y: &model.path_y,
             });
+            let lead = &input.radar.lead;
+            let signal_assist = params.integer("SignalAssistMode")?;
+            let wish = self.turnoff.limit(&crate::turnoff::Sample {
+                allowed: !self.handoff.continuing() && turnoff_allowed(input, signal_assist),
+                green: turnoff_green(input, signal_assist),
+                speed: cs.speed,
+                model_curvature: desired_curvature,
+                lead: lead.status.then_some([lead.distance, lead.left]),
+                lane_x: &model.lane_x,
+                left_y: &model.left_y,
+                right_y: &model.right_y,
+                path_x: &model.path_x,
+                path_y: &model.path_y,
+            });
             let turn = if model.lane_change {
-                desired_curvature
+                wish
             } else {
                 crate::turn_gain::apply(
-                    desired_curvature,
+                    wish,
                     cs.speed,
                     f64::from(params.integer("TurnCurvGain")?) * 0.01,
                 )
@@ -592,6 +644,7 @@ impl Controls {
         self.centering_strength.pause();
         self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
         self.pocket_hold = crate::pocket_hold::PocketHold::default();
+        self.turnoff.reset();
     }
 }
 
@@ -1026,6 +1079,94 @@ mod tests {
         assert_eq!(normal, (0.15, 0.));
         let missing = lane_timing(f64::INFINITY, -2., f64::NAN, nominal, false);
         assert_eq!(missing, (nominal, 0.));
+    }
+
+    #[test]
+    fn the_turnoff_hold_yields_to_everything_that_may_want_the_left() {
+        use super::no_left_asked;
+        use crate::inputs::Noo;
+        use openpilot_messaging::parallax::NooValidity;
+
+        let quiet = || {
+            let mut input = Inputs::default();
+            input.car.speed = 25. / 3.6;
+            input.model.desire = vec![1., 0., 0., 0., 0., 0., 0., 0.];
+            input
+        };
+        let with = |change: &dyn Fn(&mut Inputs)| {
+            let mut input = quiet();
+            change(&mut input);
+            no_left_asked(&input)
+        };
+        assert!(with(&|_| {}));
+        for turn in ["", "none", "straight", "turn right prepare"] {
+            assert!(with(&|i| i.carrot.turn_type = turn.into()), "{turn}");
+        }
+        for turn in [
+            "turn left",
+            "turn right",
+            "atc left",
+            "atc right",
+            "fork left",
+            "turn left prepare",
+            "fork left prepare",
+            "uturn",
+            "uturn prepare",
+            "unknown",
+        ] {
+            assert!(!with(&|i| i.carrot.turn_type = turn.into()), "{turn}");
+        }
+        // The driver's hand to the left (torque is positive to the left) ends it; a hand
+        // that pulls back from the model's left does not.
+        let hand = |pressed: bool, torque: f64| {
+            with(&|i| {
+                i.car.steering_pressed = pressed;
+                i.car.steer_torque = torque;
+            })
+        };
+        assert!(!hand(true, 150.));
+        assert!(hand(true, -150.));
+        assert!(hand(true, 0.));
+        assert!(!hand(true, f64::NAN), "unknown side");
+        assert!(hand(false, 30.));
+        assert!(!with(&|i| i.car.blinker = true));
+        assert!(!with(&|i| i.model.lane_change = true));
+        assert!(!with(&|i| i.model.desire_requested = true));
+        assert!(!with(&|i| i.model.desire = vec![0.4, 0.5, 0., 0., 0.]));
+        assert!(!with(&|i| i.model.desire = Vec::new()));
+        assert!(!with(&|i| i.model.desire = vec![f64::NAN; 8]));
+        // NOO steers by the map; an expired map frame does not count as "nothing asked".
+        assert!(!with(&|i| i.model.noo_map = Some(NooValidity {
+            key: 42,
+            expires_ns: 1,
+        })));
+        assert!(!with(&|i| i.model.noo_map = Some(NooValidity::default())));
+        assert!(!with(&|i| i.model.noo = Some(Noo {
+            connection: 7,
+            curvature: -0.01,
+            steering: None,
+            timestamp_eof: 1,
+        })));
+    }
+
+    #[test]
+    fn a_green_and_a_hold_count_only_with_the_signal_assist() {
+        use super::{turnoff_allowed, turnoff_green};
+        let mut input = Inputs::default();
+        for (color, green) in [(0, false), (1, false), (2, true), (3, true)] {
+            input.longitudinal.signal_color = color;
+            for mode in [1, 2] {
+                assert_eq!(turnoff_green(&input, mode), green, "{mode} {color}");
+            }
+            for mode in [-1, 0, 3, i32::MAX] {
+                assert!(!turnoff_green(&input, mode), "{mode} {color}");
+            }
+        }
+        // Mode 0 in the middle of a drive ends a hold, also within the 8 s after a green.
+        input.model.desire = vec![1., 0., 0., 0., 0., 0., 0., 0.];
+        for (mode, allowed) in [(-1, false), (0, false), (1, true), (2, true), (3, false)] {
+            assert_eq!(turnoff_allowed(&input, mode), allowed, "{mode}");
+        }
     }
 
     #[test]
