@@ -1,4 +1,4 @@
-"""PC: create the unsigned PX429 release from the pinned r2 plan. Never updates an active manifest or uses release keys."""
+"""PC: create the unsigned PX4211 release from the pinned r2 plan. Never updates an active manifest or uses release keys."""
 import argparse
 import hashlib
 import json
@@ -13,7 +13,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / 'apk_noo'))
 from graphs import R2
-import px429
+import px4211
 import split
 
 PLAN_SIZE = 790006828
@@ -45,14 +45,14 @@ def selector(dest, parts):
   marker = b"if __name__ == '__main__':"
   if body.count(marker) != 1:
     raise ValueError('Invalid selector entry point')
-  constants = f'MODULE_HASHES = {digests!r}\nOVERLAY = {px429.HASHES!r}\nPX_WEIGHTS = {px429.WEIGHTS[1]!r}\n'
+  constants = f'MODULE_HASHES = {digests!r}\nOVERLAY = {px4211.HASHES!r}\nPX_WEIGHTS = {px4211.WEIGHTS[1]!r}\n'
   profile = constants.encode() + source(HERE / 'profile.py.in')
   body = body.replace(marker, profile + b'\n\n' + marker)
-  records = {px429.HEADS + name: source(ROOT / 'px429' / name) for name in px429.RECORDS}
-  if any(hashlib.sha256(data).hexdigest() != px429.HASHES[name] for name, data in records.items()):
-    raise ValueError('Unexpected PX429 records')
+  records = {px4211.HEADS + name: source(ROOT / 'px4211' / name) for name in px4211.RECORDS}
+  if any(hashlib.sha256(data).hexdigest() != px4211.HASHES[name] for name, data in records.items()):
+    raise ValueError('Unexpected PX4211 records')
   release = (f'PARTS = {parts!r}\nSPEC = {R2.spec!r}\nMODULES = {modules!r}\n'
-             f'WEIGHTS_FILE = {px429.WEIGHTS_FILE!r}\nWEIGHTS = {px429.WEIGHTS!r}\nEDITS = {px429.EDITS!r}\nRECORDS = {records!r}\n').encode()
+             f'WEIGHTS_FILE = {px4211.WEIGHTS_FILE!r}\nWEIGHTS = {px4211.WEIGHTS!r}\nEDITS = {px4211.EDITS!r}\nRECORDS = {records!r}\n').encode()
   installer = source(HERE / 'install.py.in').replace(b'# INSERT_RELEASE', release + source(HERE / 'split.py'))
   overrides = {'nx4_px_link.py': body, 'install.py': installer, 'prepare_engine.py': source(base / 'install.py'),
                'README.md': source(HERE / 'README.md')}
@@ -60,11 +60,11 @@ def selector(dest, parts):
 
 
 def build(plan, weights, out, serial):
-  if serial <= 3 or out.exists():
-    raise ValueError('Use a new output folder and a serial above the first r2 release')
+  if serial <= 4 or out.exists():
+    raise ValueError('Use a new output folder and a serial above the V4.2.9 release')
   tail = weights.read_bytes()
-  if (len(tail), hashlib.sha256(tail).hexdigest()) != px429.WEIGHTS:
-    raise ValueError('Unexpected PX429 weights')
+  if (len(tail), hashlib.sha256(tail).hexdigest()) != px4211.WEIGHTS:
+    raise ValueError('Unexpected PX4211 weights')
   with tempfile.TemporaryDirectory(dir=out.parent, prefix='.r2-release-') as tmp:
     folder = Path(tmp)
     parts = split.split(plan, folder, PLAN_SIZE, PLAN_SHA, tail)
@@ -79,7 +79,7 @@ def build(plan, weights, out, serial):
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('plan', type=Path)
-  parser.add_argument('weights', type=Path, help='parallax_v4.npz of V4.2.9')
+  parser.add_argument('weights', type=Path, help='parallax_v4.npz of V4.2.11')
   parser.add_argument('out', type=Path)
   parser.add_argument('--serial', type=int, required=True)
   args = parser.parse_args()

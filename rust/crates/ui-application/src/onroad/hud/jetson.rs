@@ -133,7 +133,7 @@ fn metric(value: Option<f64>, limit: f64, prefix: &str, suffix: &str) -> (String
     }
 }
 
-const GRID8_PX_LABEL: &str = "PX 4.2.9";
+const GRID8_PX_LABEL: &str = "PX 4.2.11";
 const GRID8_NOO_LABEL: &str = "SB NOO v8";
 
 // The weights are shared. Only identify the policy after the live USB handshake.
@@ -506,7 +506,7 @@ mod tests {
         let noo = Some(jetson_pick::NOO_V8_ID);
         assert_eq!(grid8_label(&link, &model, px), None);
         link["grid8_profile"] = "parallax421".into();
-        assert_eq!(grid8_label(&link, &model, px), Some("PX 4.2.9"));
+        assert_eq!(grid8_label(&link, &model, px), Some("PX 4.2.11"));
         assert_eq!(grid8_label(&link, &model, None), None);
         assert_eq!(grid8_label(&link, &model, noo), None);
         link["grid8_profile"] = "springbock_noo_v8".into();

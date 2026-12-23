@@ -11,9 +11,12 @@ def manifest(folder, serial, version):
   if not (2 <= serial <= 2147483647 and re.fullmatch('[0-9]{3,6}', version)):
     raise ValueError('invalid serial or PX version')
   # The fixed-size v2 envelope uses these suffixes for two opaque, ordered
-  # halves of the pinned r2 plan. 42902 also ends with the PX V4.2.9 weights.
-  # Other suffixes still hold archives.
-  previous, tail_size = {'42102': (2, 0), '42902': (3, 3276662)}.get(version, (1, 0))
+  # halves of the pinned r2 plan. The second also ends with the PX weights
+  # listed here. Other suffixes still hold archives.
+  previous, weights = {'42102': (2, None),
+                       '42902': (3, 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8'),
+                       '421102': (4, '131ceca47292fd5089f25c9152b16e0a2f48c8cbd3cde3bba034a31b74c2bde5')}.get(version, (1, None))
+  tail_size = 3276662 if weights else 0
   whole = hashlib.sha256() if previous > 1 else None
   files = []
   for name, limit in [('grid8-timing.tar', 2), (f'nx4-parallax-px{version}.tar.gz', 512), (f'nx4-noo-px{version}.tar.gz', 512)]:
@@ -34,8 +37,8 @@ def manifest(folder, serial, version):
           todo -= len(block)
         tail = f.read()
         part.update(tail)
-        if extra and hashlib.sha256(tail).hexdigest() != 'c32f37ca468e6000f88f5de090e825fc431071407c3c1decb00b705806f7b9b8':
-          raise ValueError('Unexpected PX V4.2.9 weights')
+        if extra and hashlib.sha256(tail).hexdigest() != weights:
+          raise ValueError('Unexpected PX weights')
         digest = part.hexdigest()
       else:
         digest = hashlib.file_digest(f, 'sha256').hexdigest()

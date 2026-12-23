@@ -90,8 +90,9 @@ pub(super) fn paired() -> bool {
 fn r2_parts(version: &str) -> Option<(i32, [u64; 2])> {
     match version {
         "42102" => Some((3, [395_003_414; 2])),
-        // The second part ends with the 3,276,662-byte PX V4.2.9 weights.
+        // The second part ends with the 3,276,662-byte PX weights.
         "42902" => Some((4, [395_003_414, 398_280_076])),
+        "421102" => Some((5, [395_003_414, 398_280_076])),
         _ => None,
     }
 }
@@ -1566,21 +1567,33 @@ mod tests {
     }
 
     #[test]
-    fn px429_release_requires_exact_parts_and_serial_4() {
+    fn px429_and_px4211_releases_require_exact_parts_and_their_serial() {
+        for (version, serial) in [("px42902", 4), ("px421102", 5)] {
+            check_weighted_release(version, serial);
+        }
+        // The staged list is the signed serial 5 release.
+        let raw = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
+        let release = parse(raw).unwrap();
+        assert_eq!(release.serial, 5);
+        assert_eq!(release.files[2].name, "nx4-noo-px421102.tar.gz");
+        assert!(signed_r2(&release));
+    }
+
+    fn check_weighted_release(version: &str, serial: i32) {
         let mut data: serde_json::Value = serde_json::from_str(V1).unwrap();
-        data["serial"] = 4.into();
+        data["serial"] = serial.into();
         for (i, size) in [(1, 395_003_414), (2, 398_280_076)] {
             let part = &mut data["files"][i];
             part["name"] = part["name"]
                 .as_str()
                 .unwrap()
-                .replace("px420", "px42902")
+                .replace("px420", version)
                 .into();
             part["size"] = size.into();
         }
         assert!(signed_r2(&parse(&data.to_string()).unwrap()));
         for (path, bad) in [
-            ("/serial", 3),
+            ("/serial", i64::from(serial) - 1),
             ("/files/1/size", 398_280_076),
             ("/files/2/size", 395_003_414),
             ("/files/2/size", 398_280_077),

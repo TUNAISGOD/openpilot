@@ -38,10 +38,10 @@ PX420 = {
   'cpu': '1312f8c5f53c39428718a435663a8b07ad55986f691b146953564df57b8034d7',
   'orin': '47197bd4dce8af544c8e6be8f4ff5ba3e16ab988a83370e5c56edc0d23e603fc',
 }
-# The same calls on the unmodified upstream PX V4.2.9 tree 09de0401d8eb79ebde98a90fae08d2764b35e342.
-PX429 = {
-  'cpu': '79922b3d361f1c5ab69f41750d97da3148be78e54256f867e3fffbf6db6e9735',
-  'orin': '34d025812b3e66fd58923ccc776041188524a5cd4e77fceead5371b7931fef70',
+# The same calls on the unmodified upstream PX V4.2.11 tree cebfcc53bf73b3288e691549167d05c3b499fe89.
+PX4211 = {
+  'cpu': '1981c809c289299f872b7715b977fed345ed8ffe03eb92424b70c5ca4b3b6120',
+  'orin': '0d1352e18b4341d53e867e847268bed379bbdc549e3492bc49e7c8e1a4b6d0b1',
 }
 
 

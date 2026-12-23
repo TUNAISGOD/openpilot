@@ -76,7 +76,7 @@ def package(plan, weights, out, serial):
     build.build(plan, weights, staged, serial)
     manifest = json.loads((staged / 'jetson-release.unsigned.json').read_bytes())
     restored = Path(work) / 'verified.plan'
-    split.assemble(staged, manifest['files'][1:], restored, build.PLAN_SIZE, build.PLAN_SHA, build.px429.WEIGHTS)
+    split.assemble(staged, manifest['files'][1:], restored, build.PLAN_SIZE, build.PLAN_SHA, build.px4211.WEIGHTS)
     with restored.open('rb') as file:
       if hashlib.file_digest(file, 'sha256').hexdigest() != build.PLAN_SHA:
         raise ValueError('Reassembled file readback failed')
