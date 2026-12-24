@@ -11,6 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from graphs import R2
+import r2_diag as diag
 import replay
 from r2_reply import Projection, PREFIX, REPLY, strict_policy
 
@@ -28,27 +29,52 @@ class Policy:
   GPU feedback never crosses the CPU. Only the PX preparation which does not
   depend on this frame's camera output may overlap the captured CUDA graph.
   """
-  def __init__(self, engine, projection, clear_async):
+  def __init__(self, engine, projection, clear_async, gpu=None):
     self.engine = engine
     self.projection = projection
     self.clear_async = clear_async
     self.last_queued_ns = 0
+    self.gpu = gpu
+    self.begin()
     self.reset()
+    diag.GC.install()
     self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='r2-px')
 
   def close(self):
     self.worker.shutdown(wait=True)
+    diag.GC.remove()
+    if self.gpu is not None:
+      self.gpu.close()
+
+  def begin(self):
+    # Timestamps of one frame. Only the PX worker writes the px_ keys, before its future completes.
+    self.trace = {'start': diag.now()}
+    if self.gpu is not None:
+      self.gpu.clear()
 
   def reset(self):
     self.last = None
+    trace, start = self.trace, diag.now()
+    # Freeing the PX history costs time in proportion to the frames since its last reset.
+    trace.setdefault('px_reset_frames', getattr(self.projection, '_ticks', None))
     self.projection.reset()
+    trace['px_reset_us'] = trace.get('px_reset_us', 0) + (diag.now() - start) // 1000
     self.engine.device_state.reset()
+
+  def _prepare(self, q, trace):
+    trace['px_start'], cpu = diag.now(), diag.cpu_now()
+    try:
+      return self.projection.prepare(q)
+    finally:
+      trace.update(px_end=diag.now(), px_cpu_us=(diag.cpu_now() - cpu) // 1000, px_thread=diag.thread_name(diag.threading.get_ident()))
 
   def step(self, body):
     pending = None
     self.last_queued_ns = 0
+    trace = self.trace
     try:
       q = replay.decode(body, map_buffer=self.engine.host_input('nav_map'))
+      trace['decoded'] = diag.now()
       if not q.eof:
         # jetlinkd's final parked reset has no camera timestamp. Discard all
         # histories on both sides and require a new reset on the first camera.
@@ -65,18 +91,26 @@ class Policy:
           for name in replay.NAV_STATE:
             binding = self.engine.inputs[name]
             self.clear_async(binding.device_ptr, binding.nbytes, self.engine.stream)
-      pending = self.worker.submit(self.projection.prepare, q)
+      trace['submit'] = diag.now()
+      pending = self.worker.submit(self._prepare, q, trace)
+      trace['submitted'] = diag.now()
       for name, array in q.inputs.items():
         if name != 'nav_map':
           np.copyto(self.engine.host_input(name), array, casting='safe')
       queued = time.monotonic_ns()
       self.last_queued_ns = queued
+      trace['copied'] = diag.now()
       outputs = self.engine.run()
+      trace['ran'] = diag.now()
       self.engine.device_state.validate()
       raw = outputs['outputs']
       if raw.shape != (1, 22240) or raw.dtype != '<f4' or not np.isfinite(raw).all():
         raise ValueError('Invalid r2 output')
-      row = self.projection.finish(q, raw[0], pending.result())
+      trace['checked'] = diag.now()
+      prepared = pending.result()
+      trace['joined'] = diag.now()
+      row = self.projection.finish(q, raw[0], prepared)
+      trace['finished'] = diag.now()
       self.last = q.frame, q.eof, q.route
       return row, queued
     except BaseException:
@@ -108,13 +142,17 @@ def warm(engine, spec, camera):
       or {a.name: b.name for a, b in state.pairs} != replay.STATE_PAIRS):
     raise ValueError('r2 requires all five device queues on the captured stream')
   projection = Projection(noo_math, strict_policy(px, split=False)(camera))
-  policy = Policy(engine, projection, cudart.memset_async)
+  # Hook only after the graph capture and its first replay.
+  policy = Policy(engine, projection, cudart.memset_async, diag.GpuTimer(engine, cudart))
   return Loaded(spec.sha256, spec, engine, None, {}, policy)
 
 
-def session_type(parent, protocol):
+def session_type(parent, protocol, timing=None):
+  schedstats = diag.schedstats()
+  diag.log.info('r2 diag v2 sched_schedstats=%s', schedstats)
+
   class R2Session(parent):
-    def _log_infer_error(self, now, frame, seq, exc, gpu, queue, total):
+    def _log_infer_error(self, now, frame, seq, exc, gpu, queue, total, cuda=None):
       last = getattr(self, '_r2_err_log_ns', None)
       if last is None or now - last >= ERROR_LOG_INTERVAL_NS:
         suppressed = getattr(self, '_r2_err_suppressed', 0)
@@ -124,11 +162,12 @@ def session_type(parent, protocol):
         detail = ' '.join(str(exc).split())[:120]
         suffix = f' suppressed={suppressed}' if suppressed else ''
         log.warning(
-            'r2 infer %s frame=%d seq=%d exc=%s gpu_us=%d queue_us=%d total_us=%d msg=%s%s',
-            kind, frame, seq, type(exc).__name__, gpu, queue, total, detail, suffix,
+            'r2 infer %s frame=%d seq=%d exc=%s gpu_us=%d queue_us=%d total_us=%d cuda_elapsed_us=%s msg=%s%s',
+            kind, frame, seq, type(exc).__name__, gpu, queue, total, cuda, detail, suffix,
         )
-      else:
-        self._r2_err_suppressed = getattr(self, '_r2_err_suppressed', 0) + 1
+        return True
+      self._r2_err_suppressed = getattr(self, '_r2_err_suppressed', 0) + 1
+      return False
 
     def _infer(self, loaded, msg):
       start = time.monotonic_ns()
@@ -137,6 +176,7 @@ def session_type(parent, protocol):
       now = None
       policy = loaded.policy
       try:
+        policy.begin()
         frame, flags = protocol.unpack_infer_req(msg.payload)
         if (not self._nx4_policy or not self._parallax_negotiated or not self._usb2() or self._ccnc is None
             or loaded.sha256 != R2.spec['sha256'] or (self._policy is not policy and not flags & replay.RESET_QUEUES)):
@@ -159,14 +199,22 @@ def session_type(parent, protocol):
         gpu = _u32(getattr(loaded.engine, 'last_gpu_us', 0) or 0) if measured_queued else 0
         queue = _u32((measured_queued - start) // 1000) if measured_queued else 0
         total = _u32((now - start) // 1000)
-        self._log_infer_error(now, _u32(frame), msg.seq, exc, gpu, queue, total)
+        # Same order as before. Only the durations and one event query are new here.
+        failed = diag.now()
+        cuda = policy.gpu.read() if policy.gpu is not None else None
+        logged = self._log_infer_error(now, _u32(frame), msg.seq, exc, gpu, queue, total, cuda)
+        reset = diag.now()
         policy.reset()
+        done = diag.now()
         self._policy = None
         self._send(protocol.Msg.INFER_RESP, msg.seq, (protocol.pack_infer_resp(frame, protocol.Status.INFER_FAILED, gpu, queue, total),))
+        diag.report(timing, policy, start, _u32(frame), msg.seq, total, failed=True, detail=logged,
+                    log_us=(reset - failed) // 1000, reset_us=(done - reset) // 1000, sched_schedstats=schedstats)
         return
       self._send(protocol.Msg.INFER_RESP, msg.seq, parts)
       self.frames += 1
       self.host.frame_stats.record(total, gpu)
+      diag.report(timing, policy, start, frame, msg.seq, total)
 
   return R2Session
 

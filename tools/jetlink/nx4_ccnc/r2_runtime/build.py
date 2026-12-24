@@ -40,7 +40,7 @@ def selector(dest, parts):
     subprocess.run(['patch', '--quiet', '--batch', '--fuzz=0', str(path)], check=True, input=source(HERE / 'selector.patch'))
     body = path.read_bytes()
   modules = {name: source(ROOT / 'apk_noo' / name) for name in ('r2_reply.py', 'graphs.py', 'apk98-spec.json', 'replay.py')}
-  modules['r2_host.py'] = source(HERE / 'r2_host.py')
+  modules.update((name, source(HERE / name)) for name in ('r2_host.py', 'r2_diag.py'))
   digests = {name: hashlib.sha256(data).hexdigest() for name, data in modules.items()}
   marker = b"if __name__ == '__main__':"
   if body.count(marker) != 1:
@@ -63,8 +63,8 @@ def selector(dest, parts):
 
 
 def build(plan, weights, out, serial):
-  if serial <= 6 or out.exists():
-    raise ValueError('Use a new output folder and a serial above the V4.2.12 release')
+  if serial <= 7 or out.exists():
+    raise ValueError('Use a new output folder and a serial above the first V4.2.14 release')
   tail = weights.read_bytes()
   if (len(tail), hashlib.sha256(tail).hexdigest()) != px4214.WEIGHTS:
     raise ValueError('Unexpected PX4214 weights')

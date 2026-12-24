@@ -26,6 +26,7 @@ PARALLAX = 'openpilot/selfdrive/modeld/parallax/'
 HEADS = PARALLAX + 'heads/'
 SERIAL2, SERIAL3 = 'nx4-grid8-px421/springbock_noo_v8', 'nx4-grid8-r2'
 SERIAL4, SERIAL5, SERIAL6 = 'nx4-grid8-px429', 'nx4-grid8-px4211', 'nx4-grid8-px4212'
+SERIAL7 = 'nx4-grid8-px4214'
 
 
 class Package(receiver.Temporary):
@@ -93,15 +94,15 @@ class Package(receiver.Temporary):
     weights = self.root / 'weights'
     weights.write_bytes(WEIGHTS)
     with self.assertRaisesRegex(ValueError, 'PX4214 weights'):
-      build.build(self.plan, weights, self.root / 'output', 7)
+      build.build(self.plan, weights, self.root / 'output', 8)
     with patch.object(px4214, 'WEIGHTS', PINNED):
       with self.assertRaisesRegex(ValueError, 'serial'):
-        build.build(self.plan, weights, self.root / 'output', 6)
-      with self.assertRaisesRegex(ValueError, 'plan size'):
         build.build(self.plan, weights, self.root / 'output', 7)
+      with self.assertRaisesRegex(ValueError, 'plan size'):
+        build.build(self.plan, weights, self.root / 'output', 8)
     self.assertFalse((self.root / 'output').exists())
     (self.root / pkg.SELECTOR).write_bytes(b'test')
-    for serial in (6, 7):
+    for serial in (6, 8):
       with self.assertRaisesRegex(ValueError, 'part size or release serial'):
         MANIFEST(self.root, serial, split.VERSION)
 
@@ -110,7 +111,7 @@ class Package(receiver.Temporary):
     build.selector(path, self.parts)
     archive = path.read_bytes()
     first = dict(name=pkg.SELECTOR, size=len(archive), sha256=sha256(archive).hexdigest())
-    raw = receiver.release_bytes(dict(target=pkg.TARGET, serial=7, files=[first, *self.parts]))
+    raw = receiver.release_bytes(dict(target=pkg.TARGET, serial=8, files=[first, *self.parts]))
     sig = self.signer()(raw)
     release = pkg.signed(raw, sig, self.root)
     api = pkg.installer(archive, release, self.root / 'install')
@@ -122,11 +123,14 @@ class Package(receiver.Temporary):
     self.assertNotEqual(api.link.R2, build.R2.profile)
     self.assertEqual(api.PARTS, self.parts)
     self.assertEqual(api.SPEC, build.R2.spec)
+    self.assertLessEqual({'r2_host.py', 'r2_diag.py'}, set(api.link.MODULE_HASHES))
     # The deployed receiver refuses to replace the active store or add-on.
-    self.assertEqual(api.link.STORE, pkg.DATA / 'nx4-grid8-px4214')
-    self.assertNotIn(api.link.STORE, (api.link.PX421_STORE, *(pkg.DATA / s for s in (SERIAL3, SERIAL4, SERIAL5, SERIAL6))))
+    self.assertEqual(api.link.STORE, pkg.DATA / 'nx4-grid8-px4214-diag2')
+    self.assertNotIn(api.link.STORE, (api.link.PX421_STORE, *(pkg.DATA / s for s in (SERIAL3, SERIAL4, SERIAL5, SERIAL6, SERIAL7))))
     self.assertNotIn(api.link.ADDON, api.SELECTORS)
-    self.assertEqual(api.SELECTORS.keys(), {api.OLD, api.FIRST_R2, api.PX429, api.PX4211, api.PX4212})
+    self.assertEqual(api.SELECTORS.keys(), {api.OLD, api.FIRST_R2, api.PX429, api.PX4211, api.PX4212, api.PX4214})
+    target = b'/' + api.link.ADDON.name.encode() + b'/'
+    self.assertEqual(api.previous_hook(target), b'/nx4_grid8_px4214_v1/')
     self.assertEqual(api.WEIGHTS, px4214.WEIGHTS)
     self.assertEqual(api.link.OVERLAY, px4214.HASHES)
     self.assertEqual(api.link.OVERLAY.keys(), {*api.EDITS, *api.RECORDS, *api.ADDED, api.WEIGHTS_FILE})
@@ -176,6 +180,17 @@ class Package(receiver.Temporary):
       self.assertEqual(old.handle(fixture.choose(link.NOO, client=legacy)), 'nx4_invalid_switch')
       with patch.dict(link.session_type.__globals__, validate=lambda m: link.require(m != link.R2, 'bad')):
         self.assertNotIn(link.R2_KEY, fixture.session().handle(fixture.packet(client=client)))
+
+  def test_r2_session_shares_the_selector_timing_module(self):
+    link = self.installer().link
+    graph = self.root / link.GRAPH
+    graph.parent.mkdir(parents=True)
+    graph.write_text('{}')
+    host, spec, timing = NS(session_type=Mock()), NS(ModelSpec=NS(from_dict=dict)), object()
+    with (patch.dict(sys.modules, {'jetlink': NS(spec=spec), 'jetlink.spec': spec, 'r2_host': host}),
+          patch.object(sys, 'path', list(sys.path)), patch.dict(link.r2_types.__globals__, load_timing=lambda: timing)):
+      link.r2_types(NS(EngineHost=object), 'parent', 'protocol', self.root)
+    host.session_type.assert_called_once_with('parent', 'protocol', timing)
 
   def test_px4214_hello_and_older_comma_only_returns_to_ls2(self):
     link = self.installer().link
@@ -260,10 +275,10 @@ class Package(receiver.Temporary):
         self.assertEqual(timer.call_args.args[0], 120)
         timer.return_value.start.assert_called_once()
 
-  def local_installer(self, start=SERIAL6):
+  def local_installer(self, start=SERIAL7):
     api = self.installer()
     link = api.link
-    store = self.root / 'nx4-grid8-px4214'
+    store = self.root / 'nx4-grid8-px4214-diag2'
     previous = self.root / 'nx4-grid8-px421'
     source = previous / link.PX
     runtime = source / 'runtime'
@@ -287,9 +302,9 @@ class Package(receiver.Temporary):
       (folder / 'marker').write_bytes(b'preserved')
     (self.root / 'cache/last-loaded.json').write_text(json.dumps(dict(sha256=link.LS2)))
     server = self.root / 'server.py'
-    target = b'/tools/nx4_grid8_px4214_v1/server'
+    target = b'/tools/nx4_grid8_px4214_diag2_v1/server'
     server.write_bytes(api.hook(target, {SERIAL2: api.OLD, SERIAL3: api.FIRST_R2, SERIAL4: api.PX429, SERIAL5: api.PX4211,
-                                         SERIAL6: api.PX4212}[start]))
+                                         SERIAL6: api.PX4212, SERIAL7: api.PX4214}[start]))
 
     def trusted(path):
       link.require(path.resolve(strict=True) == path and not path.is_symlink(), path)
@@ -455,6 +470,9 @@ class Package(receiver.Temporary):
   def test_commit_then_retire_live_repeat_and_rollback_from_serial_6(self):
     self.check_commit(SERIAL6)
 
+  def test_commit_then_retire_live_repeat_and_rollback_from_serial_7(self):
+    self.check_commit(SERIAL7)
+
   def check_failure(self, start):
     api, old, _ = self.local_installer(start)
     api.prepare(self.root, None, 77)
@@ -492,6 +510,9 @@ class Package(receiver.Temporary):
 
   def test_interrupted_activation_and_late_receipt_failure_preserve_old_store_for_retry_from_serial_6(self):
     self.check_failure(SERIAL6)
+
+  def test_interrupted_activation_and_late_receipt_failure_preserve_old_store_for_retry_from_serial_7(self):
+    self.check_failure(SERIAL7)
 
   def test_partial_retirement_restores_both_old_stores(self):
     api, first, _ = self.local_installer()
@@ -544,7 +565,7 @@ class Package(receiver.Temporary):
     backup.parent.mkdir()
     backup.write_bytes(host)
     check = Mock()
-    selectors = {backup.parent: '', api.FIRST_R2: '', api.PX429: '', api.PX4211: '', api.PX4212: ''}
+    selectors = {backup.parent: '', api.FIRST_R2: '', api.PX429: '', api.PX4211: '', api.PX4212: '', api.PX4214: ''}
     values = dict(SERVER=server, OLD=backup.parent, SELECTORS=selectors, verify_previous_addon=Mock(), verify_addon_source=check)
     with (patch.dict(api.entrypoint.__globals__, values), patch.object(api.base, 'trusted'),
           patch.object(api.base, 'patched', return_value=b'/' + api.OLD.name.encode() + b'/'),
@@ -552,10 +573,10 @@ class Package(receiver.Temporary):
       for addon in (*api.SELECTORS, api.link.ADDON):
         server.write_bytes(b'/' + addon.name.encode() + b'/')
         self.assertEqual(api.entrypoint(), (server.read_bytes(), host, target))
-      self.assertEqual([c.args[0] for c in check.call_args_list], [api.FIRST_R2, api.PX429, api.PX4211, api.PX4212])
+      self.assertEqual([c.args[0] for c in check.call_args_list], [api.FIRST_R2, api.PX429, api.PX4211, api.PX4212, api.PX4214])
       for other in (host, b'/nx4_grid8_v420_bsd/', b'/nx4_grid8_other/'):
         server.write_bytes(other)
-        with self.assertRaisesRegex(ValueError, 'intact PX421, r2, PX429, PX4211 or PX4212'):
+        with self.assertRaisesRegex(ValueError, 'intact PX421, r2, PX429, PX4211, PX4212 or PX4214'):
           api.entrypoint()
 
   def test_interrupted_activation_restores_real_previous_file(self):

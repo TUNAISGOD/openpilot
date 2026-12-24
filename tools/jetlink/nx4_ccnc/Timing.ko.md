@@ -33,7 +33,7 @@ python3 -B tools/jetlink/compare_latency.py c4.jsonl jetson.jsonl --session "$SE
 
 - `session_id`, `mode`, `model_sha256`으로 연결과 요청 모델을 구분합니다. 두 Grid8 프로필은 같은 가중치를 쓰므로 모드도 확인하세요. `matched`는 시간 표본을 연결했다는 의미입니다. 헤더의 `jetson.status`가 0이어도 `jetson.send_failed`가 1이면 송신에 실패했습니다. 콤마4가 결과를 채택했는지 별도로 확인합니다.
 - `jetson.send_lock_wait_ns`는 잠금 획득까지, `jetson.usb_send_ns`는 전송 함수 실행 구간, `jetson.send_elapsed_ns`는 이 둘을 포함한 송신 경과 시간입니다. USB 쓰기에는 드라이버와 스케줄링 대기도 포함될 수 있습니다. 보조 응답과 겹쳤다는 사실만으로 경합의 원인을 단정할 수 없습니다.
-- `gpu_us`, `queue_us`, `total_us`는 응답 헤더의 마이크로초 값입니다. 추가 CUDA 이벤트는 만들지 않습니다. `send_cpu_ns`는 송신 스레드가 쓴 CPU 시간입니다. `send_wait_ns`는 커널 실행 대기 통계가 제공될 때만 기록됩니다. 누락은 0을 뜻하지 않습니다. `send_non_cpu_estimate_ns`는 송신 경과 시간에서 스레드 CPU 시간을 뺀 근삿값입니다. CPU 측정 범위가 조금 더 넓어 음수는 0으로 표시합니다. 이 값만으로 USB 대기와 CPU 실행 대기를 구분할 수 없습니다. `dropped`는 비동기 기록 누락을 확인하는 데 씁니다.
+- `gpu_us`, `queue_us`, `total_us`는 응답 헤더의 마이크로초 값입니다. 추가 CUDA 이벤트는 만들지 않습니다. r2 모드만 예외이며 [단계별 시간과 `cuda_elapsed_us`](r2_runtime/README.md#구분과-복구)를 함께 남깁니다. `send_cpu_ns`는 송신 스레드가 쓴 CPU 시간입니다. `send_wait_ns`는 커널 실행 대기 통계가 제공될 때만 기록됩니다. 누락은 0을 뜻하지 않습니다. `send_non_cpu_estimate_ns`는 송신 경과 시간에서 스레드 CPU 시간을 뺀 근삿값입니다. CPU 측정 범위가 조금 더 넓어 음수는 0으로 표시합니다. 이 값만으로 USB 대기와 CPU 실행 대기를 구분할 수 없습니다. `dropped`는 비동기 기록 누락을 확인하는 데 씁니다.
 - 수집 시점과 당일 로그 양에 따라 순환되어 사라진 프레임이 있을 수 있습니다. 전송이 끝내 반환되지 않거나 전원이 끊긴 경우 마지막 진단 행을 잃을 수 있습니다. 경고 당시의 모델 전환, 전체 지연과 USB 수신 시점은 콤마4 로그를 함께 확인합니다.
 
 ### 지연 표본 별도 보관

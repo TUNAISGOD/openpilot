@@ -2,14 +2,16 @@
 # on the updater, its private directory, the ONNX, or the bench directory.
 # PX421_STORE keeps the shared camera plan, the CCNC cache and the 4.2.1 host
 # for rollback. STORE holds one PX4214 host for both policies and the r2 plan.
+# Serial 8 keeps the models, READY, WIRE and PROBES of serial 7. Only the r2
+# diagnostics changed, but a receiver never installs over the active names.
 PX421_STORE = STORE
 READY_421 = READY
 READY_429 = 'tuna_nx4_grid8_v429_bsd'
 READY_4211 = 'tuna_nx4_grid8_v4211_bsd'
 READY_4212 = 'tuna_nx4_grid8_v4212_bsd'
 READY = 'tuna_nx4_grid8_v4214_bsd'
-ADDON = TOOLS / 'nx4_grid8_px4214_v1'
-STORE = DATA / 'nx4-grid8-px4214'
+ADDON = TOOLS / 'nx4_grid8_px4214_diag2_v1'
+STORE = DATA / 'nx4-grid8-px4214-diag2'
 R2 = 'springbock_noo_v8_r2'
 # The installed v2 receiver calls live() for every WIRE entry, even on
 # ALREADY. Split NOO is only a migration source in this selector.
@@ -141,4 +143,4 @@ def r2_types(server, parent, protocol, runtime):
           policy.close()
 
   server.EngineHost = R2EngineHost
-  return r2_host.session_type(parent, protocol)
+  return r2_host.session_type(parent, protocol, load_timing())
