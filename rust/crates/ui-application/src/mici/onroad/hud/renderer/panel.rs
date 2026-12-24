@@ -178,6 +178,34 @@ impl SpeedRow {
     }
 }
 
+// vNAVI and NAVI share one place and size. Only the color tells them apart.
+fn draw_navigation(
+    draw: &mut dyn Draw,
+    (label, mode): (&str, ColorMode),
+    position: [f64; 2],
+    width: f64,
+) -> Result<(), Error> {
+    let size = fit(draw, label, 26., width, 28.);
+    style::text(
+        draw,
+        Text {
+            value: label,
+            position,
+            size,
+            font: Font::Display,
+            color: if mode == ColorMode::Vehicle {
+                LAVENDER
+            } else {
+                ORANGE
+            },
+            anchor: Anchor::LeftTop,
+            border: 1.0,
+            shadow: 3.0,
+            y_offset: 0.0,
+        },
+    )
+}
+
 impl Hud {
     // Draw the changing set speed once, outside the cached layer. The pulse stays
     // in its column even at its largest, clear of the junction and both hints.
@@ -335,29 +363,12 @@ impl Hud {
                 .to_str()
                 .map_err(crate::Error::from)?,
         };
-        if let Some((text, mode)) = navigation.status() {
+        if let Some(status) = navigation.status() {
             let left = (x + width * 0.60 - 26.)
                 .trunc()
                 .max(speed_x + f64::from(measured.x) + 7.);
-            let size = fit(draw, text, 26., gap_center[0] - 20. - left, 28.);
-            style::text(
-                draw,
-                Text {
-                    value: text,
-                    position: [left, gap_center[1] - 3.],
-                    size,
-                    font: Font::Display,
-                    color: if mode == ColorMode::Vehicle {
-                        LAVENDER
-                    } else {
-                        ORANGE
-                    },
-                    anchor: Anchor::LeftTop,
-                    border: 1.0,
-                    shadow: 3.0,
-                    y_offset: 0.0,
-                },
-            )?;
+            let span = gap_center[0] - 20. - left;
+            draw_navigation(draw, status, [left, gap_center[1] - 3.], span)?;
         }
         drop(messages);
         let gear = common::gear(&self.context)?;
@@ -407,6 +418,8 @@ mod tests {
     struct Recorder {
         scale: f64,
         ink: HashMap<String, [f32; 5]>,
+        // style::text draws the colored pass last.
+        colors: HashMap<String, u32>,
         images: Vec<ImageDraw>,
         scissor_calls: usize,
     }
@@ -440,6 +453,7 @@ mod tests {
         }
         fn text(&mut self, text: TextDraw<'_>) -> Result<(), Error> {
             let size = self.measure(text.font, text.text, text.size, text.spacing);
+            self.colors.insert(text.text.to_owned(), text.color);
             let Point { x, y } = text.position;
             let b = self
                 .ink
@@ -582,6 +596,76 @@ mod tests {
         row.draw_set(&mut draw, "100", 0.)?;
         let cruise = draw.ink["100"];
         assert!(f64::from(cruise[1]) >= arc_y + 16. - 1.5);
+        Ok(())
+    }
+
+    #[test]
+    fn vehicle_and_external_navigation_differ_only_in_color() -> Result<(), Error> {
+        let status = |vehicle: bool| {
+            Navigation {
+                vehicle_available: vehicle,
+                external_active: !vehicle,
+                owner: "",
+                lifecycle: "",
+            }
+            .status()
+            .unwrap()
+        };
+        for (scale, left) in [(1.16, 168.), (1.242, 168.), (1.242, 172.)] {
+            let mut draw = Recorder {
+                scale,
+                ..Default::default()
+            };
+            // Left moves only with the current speed, never with the label.
+            for vehicle in [true, false] {
+                draw_navigation(&mut draw, status(vehicle), [left, 206.], 266. - left)?;
+            }
+            let [vehicle, external] = ["vNAVI", "NAVI"].map(|label| draw.ink[label]);
+            assert_eq!(vehicle[..2], external[..2]);
+            assert_eq!((vehicle[3], vehicle[4]), (external[3], external[4]));
+            assert!(f64::from(vehicle[2]) < 266. + 4.);
+            assert_eq!(draw.colors["vNAVI"], LAVENDER);
+            assert_eq!(draw.colors["NAVI"], ORANGE);
+        }
+
+        // The same for a limit from either navigation, alone beside the set speed.
+        let rect = Rect {
+            width: 536. - compact::RIGHT_GUTTER,
+            height: 240.,
+            ..Rect::default()
+        };
+        let row = SpeedRow::new(rect, 307., 115.);
+        let (center, width) = row.centers[0].unwrap();
+        // 6 px clears the 3 px shadow of the widest set speed. Do not drift right.
+        let gap = center - width / 2. - (row.cruise_x + compact::CRUISE_WIDTH / 2.);
+        assert!((5. ..=6.).contains(&gap), "{gap}");
+        for label in ["Ramp", "Curve", "Turn", "Vturn", "cam"] {
+            let [vehicle, external] = [ColorMode::Vehicle, ColorMode::External].map(|mode| {
+                let mut draw = Recorder {
+                    scale: 1.242,
+                    ..Default::default()
+                };
+                row.draw_set(&mut draw, "100", 1.).unwrap();
+                // The stock camera reaches cells with its provider prefix.
+                let stock_camera = label == "cam" && mode == ColorMode::Vehicle;
+                let slot = Slot {
+                    label: if stock_camera { "HDA cam" } else { label }.into(),
+                    value: "60".into(),
+                    color_mode: mode.code(),
+                };
+                let [slot, _] = decel::cells(Some(slot), "cam", None, 1., false);
+                row.draw_hint(&mut draw, center, width, &slot.unwrap())
+                    .unwrap();
+                assert!(draw.ink["100"][2] < draw.ink[label][0].min(draw.ink["60"][0]));
+                assert!(draw.ink[label][4] >= 18., "{label}");
+                draw
+            });
+            for text in [label, "60"] {
+                assert_eq!(vehicle.ink[text], external.ink[text]);
+                assert_eq!(vehicle.colors[text], LAVENDER);
+                assert_eq!(external.colors[text], ORANGE);
+            }
+        }
         Ok(())
     }
 

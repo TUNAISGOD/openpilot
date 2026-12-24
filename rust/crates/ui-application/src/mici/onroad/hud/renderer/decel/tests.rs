@@ -3,10 +3,14 @@ use crate::onroad::hud::slots::Slots;
 use capnp::message::Builder;
 use openpilot_cereal::{
     car_capnp::{
-        car_control,
+        car_control::{self, actuators::LongControlState},
         car_state::{self, GearShifter},
     },
-    log_capnp::{controls_state, event, longitudinal_plan, selfdrive_state},
+    log_capnp::{
+        controls_state, event,
+        longitudinal_plan::{self, LongitudinalPlanSource},
+        selfdrive_state,
+    },
 };
 
 const NOW: f64 = 10.;
@@ -94,11 +98,18 @@ fn state(edit: impl FnOnce(&mut Tick<'_>)) -> State {
 }
 
 fn read(edit: impl FnOnce(&mut Tick<'_>)) -> Option<Hint> {
-    Tracker::default().read(&state(edit), NOW)
+    Tracker.read(&state(edit), NOW)
+}
+
+fn vturn(edit: impl FnOnce(&mut Tick<'_>)) -> Option<Hint> {
+    read(|t| {
+        t.nav.set_desired_source("vturn");
+        edit(t);
+    })
 }
 
 #[test]
-fn only_the_selected_limit_can_name_the_request() {
+fn the_selected_limit_names_the_cap() {
     for (raw, kind, label, expected_mode) in [
         ("hda_ramp", "", "Ramp", ColorMode::Vehicle),
         ("ramp:v", "", "Ramp", ColorMode::Vehicle),
@@ -109,6 +120,7 @@ fn only_the_selected_limit_can_name_the_request() {
         ("hda_curve", "", "Curve", ColorMode::Vehicle),
         ("curve:v", "", "Curve", ColorMode::Vehicle),
         ("vturn", "", "Vturn", ColorMode::Apply),
+        ("vturn:c", "", "Vturn", ColorMode::Apply),
         ("atc", "atc left", "Turn", ColorMode::External),
         ("atc", "turn right prepare", "Turn", ColorMode::External),
         ("atc", "fork left", "ATC", ColorMode::External),
@@ -122,7 +134,6 @@ fn only_the_selected_limit_can_name_the_request() {
             t.nav.set_atc_type(kind);
             if stock {
                 t.nav.set_stock_junction_target_speed(60.875);
-                t.plan.set_cruise_target(60.875);
             }
         })
         .unwrap();
@@ -130,268 +141,282 @@ fn only_the_selected_limit_can_name_the_request() {
         assert_eq!(hint.mode, expected_mode, "{raw}");
         assert_eq!(hint.target, if stock { 60.875 } else { 60. });
     }
-    assert_eq!(
-        read(|t| {
-            t.nav.set_desired_source("stock_ramp");
-            t.nav.set_stock_junction_target_speed(60.875);
-        }),
-        None
-    );
 }
 
 #[test]
-fn inactive_manual_or_invalid_motion_never_displays_deceleration() {
+fn the_cap_stays_visible_however_the_car_is_controlled() {
+    // Each of these hid Vturn on the comma 4 while Carrot Vision kept showing it.
     let cases: &[fn(&mut Tick<'_>)] = &[
-        |t| t.car.set_gas_pressed(true),
-        |t| t.car.set_brake_pressed(true),
-        |t| t.car.set_brake_hold_active(true),
-        |t| t.car.set_soft_hold_active(2),
-        |t| t.car.set_parking_brake(true),
-        |t| t.car.set_standstill(true),
-        |t| t.car.set_gear_shifter(GearShifter::Park),
-        |t| t.car.set_gear_shifter(GearShifter::Reverse),
-        |t| t.car.set_can_valid(false),
-        |t| t.car.set_can_timeout(true),
-        |t| t.car.set_acc_faulted(true),
-        |t| t.car.set_vehicle_sensors_invalid(true),
-        |t| t.car.set_v_ego(f32::NAN),
-        |t| t.car.set_v_ego(0.),
-        |t| t.cc.set_long_active(false),
-        |t| t.cc.set_enabled(false),
-        |t| t.sd.set_enabled(false),
-        |t| t.sd.set_active(false),
-        |t| {
-            t.cc.reborrow()
-                .get_actuators()
-                .unwrap()
-                .set_long_control_state(LongControlState::Off)
-        },
-    ];
-    for (i, edit) in cases.iter().enumerate() {
-        assert_eq!(read(edit), None, "case {i}");
-    }
-    for accel in [0.2, 0., -0.001, -0.05, f32::NAN, f32::NEG_INFINITY] {
-        assert_eq!(
-            read(|t| {
-                t.car.set_a_ego(-2.);
-                t.cc.reborrow().get_actuators().unwrap().set_accel(accel);
-            }),
-            None
-        );
-    }
-}
-
-#[test]
-fn independent_overrides_and_unmatched_caps_show_nothing() {
-    let cases: &[fn(&mut Tick<'_>)] = &[
-        |t| t.nav.set_external_route_active(true),
-        |t| t.nav.set_desired_source("none"),
-        |t| t.nav.set_desired_source("gas"),
-        |t| t.nav.set_desired_source("model"),
-        |t| t.nav.set_desired_speed(59),
-        |t| t.nav.set_stock_junction_target_speed(60.),
-        |t| t.plan.set_cruise_target(60.01),
-        |t| t.plan.set_cruise_target(f32::NAN),
-        |t| t.car.set_v_cruise(60.),
-        |t| t.car.set_v_cruise(255.),
-        |t| {
-            t.car.set_v_cruise(120.);
-            t.nav.set_desired_speed(143);
-            t.plan.set_cruise_target(120.);
-        },
-        |t| t.car.set_v_ego(14.),
-        |t| t.plan.set_should_stop(true),
-        |t| t.plan.set_x_state(3),
-        |t| t.plan.set_fcw(true),
-        |t| t.plan.set_signal_assist_action(2),
-        |t| t.plan.set_a_target_base(0.1),
-        |t| t.controls.set_force_decel(true),
-        |t| t.controls.set_longitudinal_plan_mono_time(PLAN - 1),
-        |t| t.sd.set_experimental_mode(true),
+        |_| {},
         |t| {
             t.cc.reborrow()
                 .get_actuators()
                 .unwrap()
                 .set_parallax_active(true)
         },
+        |t| t.sd.set_experimental_mode(true),
+        |t| t.cc.reborrow().get_actuators().unwrap().set_accel(0.),
+        |t| t.cc.reborrow().get_actuators().unwrap().set_accel(0.4),
+        // Holding at or below the cap, including carrot-man's in-curve hold.
+        |t| {
+            t.cc.reborrow().get_actuators().unwrap().set_accel(0.);
+            t.car.set_v_ego(16.);
+        },
+        |t| t.car.set_v_ego(6.),
+        // The lead, the model or a stop decides the acceleration.
+        |t| t.plan.set_a_target_base(0.1),
+        |t| {
+            t.plan.set_has_lead(true);
+            t.plan
+                .set_longitudinal_plan_source(LongitudinalPlanSource::Lead0);
+        },
+        |t| {
+            t.plan
+                .set_longitudinal_plan_source(LongitudinalPlanSource::E2e)
+        },
+        |t| t.plan.set_x_state(3),
+        |t| t.plan.set_should_stop(true),
+        |t| t.controls.set_force_decel(true),
+        |t| {
+            t.cc.reborrow()
+                .get_actuators()
+                .unwrap()
+                .set_long_control_state(LongControlState::Off)
+        },
+        |t| t.cc.set_long_active(false),
+        // Selfdrive stays enabled during a gas override and a standstill.
+        |t| t.sd.set_active(false),
+        |t| t.car.set_gas_pressed(true),
+        |t| {
+            t.car.set_standstill(true);
+            t.car.set_v_ego(0.);
+        },
+        // The messages need not belong to one control step.
+        |t| t.controls.set_longitudinal_plan_mono_time(PLAN - 50 * MS),
+        |t| t.plan.set_cruise_target(58.),
         |t| t.cc.reborrow().get_actuators().unwrap().set_a_target(-0.3),
-        |t| t.stamps[3] = NS - 6 * MS,
-        |t| t.stamps[5] = PLAN - MS,
+        |t| t.stamps[3] = NS - 60 * MS,
+        |t| t.stamps[5] = NS - 400 * MS,
+        |t| t.invalid = Some(1),
+        |t| t.invalid = Some(3),
+        |t| t.invalid = Some(4),
     ];
     for (i, edit) in cases.iter().enumerate() {
-        assert_eq!(read(edit), None, "case {i}");
+        let hint = vturn(edit).unwrap_or_else(|| panic!("case {i}"));
+        assert_eq!(hint.label, "Vturn", "case {i}");
+        assert_eq!(hint.mode, ColorMode::Apply, "case {i}");
+        assert_eq!(hint.target, 60., "case {i}");
     }
-    for source in [
-        LongitudinalPlanSource::Lead0,
-        LongitudinalPlanSource::Lead1,
-        LongitudinalPlanSource::E2e,
-    ] {
-        assert_eq!(
+}
+
+#[test]
+fn disengaged_or_invalid_vehicle_state_shows_nothing() {
+    let cases: &[fn(&mut Tick<'_>)] = &[
+        |t| t.sd.set_enabled(false),
+        |t| t.car.set_can_valid(false),
+        |t| t.car.set_can_timeout(true),
+        |t| t.car.set_vehicle_sensors_invalid(true),
+        |t| t.car.set_gear_shifter(GearShifter::Park),
+        |t| t.car.set_gear_shifter(GearShifter::Neutral),
+        |t| t.car.set_gear_shifter(GearShifter::Reverse),
+        |t| t.car.set_parking_brake(true),
+        |t| t.car.set_v_ego(f32::NAN),
+    ];
+    for (i, edit) in cases.iter().enumerate() {
+        assert_eq!(vturn(edit), None, "case {i}");
+        assert_eq!(read(edit), None, "vehicle navigation case {i}");
+    }
+}
+
+#[test]
+fn the_cap_must_be_below_the_set_speed_on_the_panel() {
+    let at = |set: f32, cluster: f32, cap: i32| {
+        vturn(|t| {
+            t.car.set_v_cruise(set);
+            t.car.set_v_cruise_cluster(cluster);
+            t.nav.set_desired_speed(cap);
+        })
+        .map(|hint| hint.target)
+    };
+    assert_eq!(at(61., 61., 60), Some(60.));
+    assert_eq!(at(60., 60., 60), None);
+    assert_eq!(at(50., 50., 60), None);
+    // The two set speeds can differ on cars with their own cruise display.
+    assert_eq!(at(60., 63., 60), None);
+    assert_eq!(at(63., 60., 60), None);
+    // The panel shows "--", or the paddle deceleration cleared the set speed.
+    for unset in [0., -1., 255., f32::NAN] {
+        assert_eq!(at(unset, unset, 60), None, "{unset}");
+        assert_eq!(at(100., unset, 60), None, "{unset}");
+        assert_eq!(at(unset, 100., 60), None, "{unset}");
+    }
+    for cap in [0, -1, 145, 250] {
+        assert_eq!(at(160., 160., cap), None, "{cap}");
+    }
+}
+
+#[test]
+fn only_known_sources_and_the_current_route_owner_name_a_cap() {
+    // Never a generic "apply" or "auto" label for an unnamed or other source.
+    for raw in ["", "none", "gas", "model", "apply", "gap", "cam", "road"] {
+        assert_eq!(read(|t| t.nav.set_desired_source(raw)), None, "{raw}");
+    }
+    for raw in ["stock_turn", "stock_ramp", "hda_curve", "hda_ramp"] {
+        let limit = |external: bool, can_timeout: bool| {
             read(|t| {
-                t.nav.set_desired_source("vturn");
-                t.plan.set_longitudinal_plan_source(source);
-            }),
-            None
-        );
+                t.nav.set_desired_source(raw);
+                t.nav.set_external_route_active(external);
+                t.car.set_can_timeout(can_timeout);
+            })
+            .map(|hint| hint.mode)
+        };
+        assert_eq!(limit(false, false), Some(ColorMode::Vehicle), "{raw}");
+        assert_eq!(limit(true, false), None, "{raw}");
+        assert_eq!(limit(false, true), None, "{raw}");
     }
-    // NX4 left-turn approach: the lead slows the car well below the 30 km/h ATC cap.
-    assert_eq!(
-        read(|t| {
-            t.nav.set_desired_source("atc");
-            t.nav.set_atc_type("atc left");
-            t.nav.set_desired_speed(30);
-            t.plan.set_cruise_target(30.);
-            t.plan.set_has_lead(true);
-            t.plan.set_x_state(0);
-            t.car.set_v_ego(6.);
-        }),
-        None
-    );
-    // A front car alone does not make it the solver's limiting source.
-    let hint = read(|t| {
-        t.plan.set_has_lead(true);
-        t.plan.set_x_state(0);
-        t.car.set_v_ego(16.5); // 59.4 km/h physical, 61.9 cluster
-        t.nav.set_desired_source("vturn");
-    })
-    .unwrap();
-    assert_eq!(hint.label, "Vturn");
-    assert_eq!(hint.mode, ColorMode::Apply);
+    // External guidance does not own the vision limit.
+    assert!(vturn(|t| t.nav.set_external_route_active(true)).is_some());
+    // carrot-man sends the floating cap only with its two junction sources.
+    assert_eq!(vturn(|t| t.nav.set_stock_junction_target_speed(60.)), None);
 }
 
 #[test]
-fn stale_delayed_future_invalid_and_dropped_packets_expire() {
+fn stale_or_invalid_inputs_expire_without_a_hold() {
     for (i, topic) in TOPICS.iter().enumerate() {
-        assert_eq!(read(|t| t.invalid = Some(i)), None, "invalid {topic}");
-        for stamp in [0, NS + 1, NS - 201 * MS] {
-            assert_eq!(read(|t| t.stamps[i] = stamp), None, "{topic} {stamp}");
+        let used = matches!(*topic, "carState" | "selfdriveState" | "carrotMan");
+        assert_eq!(vturn(|t| t.invalid = Some(i)).is_none(), used, "{topic}");
+    }
+    // Slots::from_messages drops an unrefreshed carrotMan at the same time.
+    let mut sm = state(|t| t.nav.set_desired_source("vturn"));
+    assert!(Tracker.read(&sm, NOW + 0.099).is_some());
+    assert_eq!(Tracker.read(&sm, NOW + 0.101), None);
+    assert_eq!(Tracker.read(&sm, NOW - 0.001), None);
+    let mut later = |at: f64| {
+        let mut packets = [Builder::new_default(), Builder::new_default()];
+        for (i, packet) in packets.iter_mut().enumerate() {
+            let mut ev = packet.init_root::<event::Builder>();
+            ev.set_valid(true);
+            if i == 0 {
+                ev.init_selfdrive_state().set_enabled(true);
+            } else {
+                let mut car = ev.init_car_state();
+                car.set_can_valid(true);
+                car.set_gear_shifter(GearShifter::Drive);
+                car.set_v_cruise(100.);
+                car.set_v_cruise_cluster(100.);
+            }
         }
-    }
-    let mut tracker = Tracker::default();
-    let mut sm = state(|_| {});
-    assert_eq!(tracker.read(&sm, NOW).unwrap().label, "Ramp");
-    assert_eq!(tracker.read(&sm, NOW + 0.101), None);
-    sm.mirror_lost();
-    assert_eq!(tracker.read(&sm, NOW), None);
+        sm.update(
+            at,
+            &packets.map(|p| capnp::serialize::write_message_to_words(&p)),
+        )
+        .unwrap();
+        Tracker.read(&sm, at)
+    };
+    assert!(later(NOW + 0.99).is_some());
+    assert_eq!(later(NOW + 1.01), None);
+    let mut lost = state(|t| t.nav.set_desired_source("vturn"));
+    lost.mirror_lost();
+    assert_eq!(Tracker.read(&lost, NOW), None);
 }
 
 #[test]
-fn new_navigation_or_plan_cannot_reassign_an_earlier_command() {
-    let mut tracker = Tracker::default();
-    let first = state(|_| {});
-    assert_eq!(tracker.read(&first, NOW).unwrap().target, 60.);
-    let next = state(|t| {
-        t.stamps[5] = PLAN + MS;
-        t.nav.set_desired_speed(58);
-        t.stamps[4] = PLAN + 6 * MS;
-        t.plan.set_cruise_target(58.);
-    });
-    // Same source, newer cap not consumed yet. Keep the exact consumed plan.
-    assert_eq!(tracker.read(&next, NOW).unwrap().target, 60.);
-    assert_eq!(Tracker::default().read(&next, NOW), None);
-    let changed = state(|t| {
-        t.stamps[5] = PLAN + 2 * MS;
-        t.nav.set_desired_source("vturn");
-    });
-    assert_eq!(tracker.read(&changed, NOW), None);
-    let mut tracker = Tracker::default();
-    tracker.read(&first, NOW);
-    let lead = state(|t| {
-        t.stamps[4] = PLAN + 6 * MS;
-        t.plan
-            .set_longitudinal_plan_source(LongitudinalPlanSource::Lead0);
-    });
-    assert_eq!(tracker.read(&lead, NOW), None);
-}
-
-#[test]
-fn phase_skew_preserves_the_consumed_plan_and_its_navigation_input() {
-    let mut tracker = Tracker::default();
-    let mismatch = state(|t| {
-        // The first command references an older plan the UI has never seen.
-        t.controls.set_longitudinal_plan_mono_time(PLAN - 50 * MS);
-    });
-    assert_eq!(tracker.read(&mismatch, NOW), None);
-    let follow = state(|t| {
-        // A tick later, both input streams have advanced, but controls used
-        // the previous plan and its 60 km/h cap, not the new 58 km/h cap.
-        for stamp in &mut t.stamps {
-            *stamp += 50 * MS;
-        }
-        t.nav.set_desired_speed(58);
-        t.plan.set_cruise_target(58.);
-    });
-    assert_eq!(Tracker::default().read(&follow, NOW + 0.05), None);
-    assert_eq!(tracker.read(&follow, NOW + 0.05).unwrap().target, 60.);
-}
-
-#[test]
-fn no_retention_across_source_changes_or_driver_interventions() {
-    let first = state(|_| {});
-    for source in ["vturn", "stock_ramp", "ramp:v"] {
-        let mut tracker = Tracker::default();
-        tracker.read(&first, NOW);
-        let changed = state(|t| {
-            t.stamps[5] = PLAN + MS;
-            t.nav.set_desired_source(source);
-        });
-        assert_eq!(tracker.read(&changed, NOW), None, "{source}");
-    }
-    let next = state(|t| {
-        t.stamps[5] = PLAN + MS;
-        t.nav.set_desired_speed(58);
-    });
-    for interrupted in [
-        state(|t| t.car.set_gas_pressed(true)),
-        state(|t| t.invalid = Some(1)),
-        state(|t| t.cc.reborrow().get_actuators().unwrap().set_accel(0.)),
-    ] {
-        let mut tracker = Tracker::default();
-        tracker.read(&first, NOW);
-        assert_eq!(tracker.read(&interrupted, NOW), None);
-        assert_eq!(tracker.read(&next, NOW), None);
+fn a_reason_and_a_speed_limit_keep_their_own_cells() {
+    let hint = vturn(|_| {});
+    for (raw, label) in [("cam", "cam"), ("hda_section", "HDA section")] {
+        let limit = || {
+            Some(Slot {
+                label: label.into(),
+                value: "80".into(),
+                color_mode: ColorMode::External.code(),
+            })
+        };
+        let [left, right] = cells(limit(), raw, hint, 1., false).map(Option::unwrap);
+        assert_eq!((left.label.as_str(), left.value.as_str()), (label, "80"));
+        assert_eq!(
+            (right.label.as_str(), right.value.as_str()),
+            ("Vturn", "60")
+        );
+        assert_eq!(right.color_mode, ColorMode::Apply.code());
+        // One cell keeps the speed limit.
+        let [left, right] = cells(limit(), raw, hint, 1., true);
+        assert!(left.is_none());
+        assert_eq!(right.unwrap().label, label);
     }
 }
 
 #[test]
-fn previews_do_not_fill_cells_and_normal_speed_warnings_survive() {
-    for raw in [
-        "stock_ramp",
-        "stock_turn",
-        "hda_ramp",
-        "vturn",
-        "atc",
-        "atc2",
-        "route",
-        "none",
-        "cam",
-        "hda_section",
-        "school",
-    ] {
+fn vehicle_and_external_cameras_share_one_label() {
+    let limit = |raw: &str, provider: &str, single: bool| {
         let sm = state(|t| {
             t.nav.set_desired_source(raw);
-            t.cc.reborrow().get_actuators().unwrap().set_accel(0.);
+            t.nav.set_decel_provider(provider);
         });
         let man = messages::carrot_man(&sm).unwrap();
         let slots = Slots::from_messages(&sm, man, 101., 1., NOW, false).unwrap();
-        let hint = Tracker::default().read(&sm, NOW);
-        let [info, status] = cells(slots.reason, raw, hint, 1., false);
-        assert!(status.is_none());
-        assert_eq!(
-            info.is_some(),
-            matches!(raw, "cam" | "hda_section" | "school"),
-            "{raw}"
-        );
-        if let Some(warning) = info {
+        let [first, second] = cells(slots.reason, raw, Tracker.read(&sm, NOW), 1., single);
+        assert_ne!(first.is_some(), second.is_some(), "{raw}");
+        assert_eq!(second.is_some(), single, "{raw}");
+        let slot = first.or(second).unwrap();
+        (slot.label, slot.value, slot.color_mode)
+    };
+    let slot = |label: &str, mode: ColorMode| (label.to_owned(), "60".to_owned(), mode.code());
+    for single in [false, true] {
+        for (raw, provider, label, mode) in [
+            ("hda", "hda", "cam", ColorMode::Vehicle),
+            ("cam", "carrot_navi_v2", "cam", ColorMode::External),
+            // Every other label keeps its provider.
+            ("hda_section", "hda", "HDA section", ColorMode::Vehicle),
+            ("hda_bump", "hda", "HDA bump", ColorMode::Vehicle),
+            ("school", "hda", "HDA school", ColorMode::Vehicle),
+            ("cam", "naver_v1", "N cam", ColorMode::External),
+            ("cam", "tmap_legacy", "T cam", ColorMode::External),
+        ] {
+            assert_eq!(limit(raw, provider, single), slot(label, mode), "{raw}");
+        }
+    }
+}
+
+#[test]
+fn previews_and_unnamed_limits_do_not_fill_cells() {
+    for (raw, label) in [
+        ("stock_ramp", "Ramp"),
+        ("stock_turn", "Turn"),
+        ("hda_ramp", "Ramp"),
+        ("vturn", "Vturn"),
+        ("atc", "ATC"),
+        ("atc2", "NAVI"),
+        ("route", "NAVI"),
+        // The curve preview (43) is present in every case but names no limit.
+        ("none", ""),
+        ("", ""),
+        ("model", ""),
+        ("gas", ""),
+        ("cam", ""),
+        ("hda_section", ""),
+        ("school", ""),
+    ] {
+        let sm = state(|t| t.nav.set_desired_source(raw));
+        let man = messages::carrot_man(&sm).unwrap();
+        let slots = Slots::from_messages(&sm, man, 101., 1., NOW, false).unwrap();
+        let hint = Tracker.read(&sm, NOW);
+        let [beside, second] = cells(slots.reason, raw, hint, 1., false);
+        assert!(second.is_none(), "{raw}");
+        let warning = matches!(raw, "cam" | "hda_section" | "school");
+        assert_eq!(beside.is_some(), warning || !label.is_empty(), "{raw}");
+        if !label.is_empty() {
+            let slot = beside.unwrap();
+            assert_eq!((slot.label.as_str(), slot.value.as_str()), (label, "60"));
+        } else if let Some(warning) = beside {
             let [left, right] = cells(Some(warning), raw, None, 1., true);
             assert!(left.is_none());
             assert_eq!(right.unwrap().value, "60");
         }
     }
     let hint = read(|_| {});
-    let [left, status] = cells(None, "hda_ramp", hint, 0.621371, false);
-    assert!(left.is_none());
-    let slot = status.unwrap();
+    let [beside, second] = cells(None, "hda_ramp", hint, 0.621371, false);
+    assert!(second.is_none());
+    let slot = beside.unwrap();
     assert_eq!(slot.label, "Ramp");
     assert_eq!(slot.value, "37");
     assert_eq!(slot.color_mode, ColorMode::Vehicle.code());
