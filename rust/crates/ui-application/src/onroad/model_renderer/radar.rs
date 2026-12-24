@@ -10,6 +10,7 @@ use openpilot_ui_framework::draw::Draw;
 impl ModelRenderer {
     pub(super) fn draw_radar(&self, input: &Input<'_>, draw: &mut dyn Draw) -> Result<(), Error> {
         if self.settings.radar_info <= 0
+            || input.parked()
             || !input.valid("radarState")?
             || !input.valid("modelV2")?
             || input.model.get_lane_lines()?.len() < 3

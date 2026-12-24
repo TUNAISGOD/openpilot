@@ -78,6 +78,10 @@ pub struct Model {
     pub lane_change: bool,
     /// laneChangeStarting (JetlinkLaneChangeBoost).
     pub lane_change_starting: bool,
+    /// laneChangeStarting or laneChangeFinishing (PX steering yields).
+    pub lane_changing: bool,
+    /// `meta.desire`: -1 turnLeft, 1 turnRight, 0 any other.
+    pub turn: i8,
     pub lane_left: bool,
     pub lane_right: bool,
     /// meta.assistantLaneSignalId / Route (carrot voice_indicator).
@@ -228,6 +232,8 @@ pub struct Pose {
 }
 #[derive(Default)]
 pub struct Inputs {
+    /// Monotonic seconds of this tick.
+    pub now: f64,
     pub startup: openpilot_control_policy::lateral_readiness::State,
     pub car: CarState,
     pub live: LiveParameters,

@@ -16,6 +16,8 @@ pub mod cgw_kick;
 pub mod cluster_extras;
 pub mod cluster_fields;
 pub mod cluster_hud;
+#[cfg(test)]
+mod cluster_tests;
 pub mod config;
 pub mod controller;
 mod controller_buttons;

@@ -1,3 +1,5 @@
+import { referenceGapM } from "./follow_gap.js";
+
 function finiteNumber(value, fallback = 0) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
@@ -71,17 +73,17 @@ export function createRoadOverlayAuxRenderer(options = {}) {
     else if (rightAssistWarn) drawRibbon(1.7, greenFill, greenStroke);
   }
 
-  function drawProjectedTfMarker(modelPath, longitudinalPlan, calibTransform, videoWidth, videoHeight) {
-    if (finiteNumber(getParams().ShowPathEnd, 0) <= 0) return;
+  function drawProjectedTfMarker(modelPath, hudState, calibTransform, videoWidth, videoHeight) {
+    const params = getParams();
+    if (finiteNumber(params.ShowPathEnd, 0) <= 0) return;
 
-    const tfDistance = finiteNumber(longitudinalPlan?.desiredDistance, 0);
-    if (!Number.isFinite(tfDistance) || tfDistance <= 0) return;
+    const tfDistance = referenceGapM(hudState, params);
+    if (tfDistance <= 0) return;
 
     const xs = Array.isArray(modelPath?.x) ? modelPath.x : [];
     if (xs.length < 2) return;
-    const lastX = finiteNumber(xs[xs.length - 1], 0);
-    if (!lastX || tfDistance > lastX) return;
 
+    // Past the end of a short path both samplers hold its last point.
     const lineY = geometry.samplePathY(modelPath, tfDistance);
     const lineZ = geometry.interpolate(tfDistance, xs, Array.isArray(modelPath?.z) ? modelPath.z : []);
     if (!Number.isFinite(lineY) || !Number.isFinite(lineZ)) return;

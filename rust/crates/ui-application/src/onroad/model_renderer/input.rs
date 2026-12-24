@@ -59,6 +59,10 @@ impl<'a> Input<'a> {
             .unwrap_or([None; 2])
     }
 
+    /// Parked: other vehicles and the following gap are not drawn.
+    pub fn parked(&self) -> bool {
+        self.car.get_gear_shifter() == Ok(car::car_state::GearShifter::Park)
+    }
     pub fn valid(&self, name: &str) -> Result<bool, Error> {
         Ok(self.messages.topic(name)?.valid)
     }

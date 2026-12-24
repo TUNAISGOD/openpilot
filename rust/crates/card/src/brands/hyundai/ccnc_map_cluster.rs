@@ -305,6 +305,27 @@ pub(super) fn finalize_slots(data: &mut Values) {
     }
 }
 
+/// No car ahead or around, as in a parked car. Warnings, lane lines and
+/// lane-change icons are other fields and stay.
+pub(super) fn hide_vehicles(data: &mut Values) {
+    for [distance, lateral, detect] in
+        SLOT_FIELDS
+            .into_iter()
+            .chain([["FF_DISTANCE_ALT", "FF_LATERAL_ALT", "FF_DETECT_ALT"]])
+    {
+        for (field, value) in [
+            // An empty front slot is sent at 204.6 m, like `front_lead`.
+            (distance, if distance == "FF_DISTANCE" { 204.6 } else { 0. }),
+            (lateral, 0.),
+            (detect, 0.),
+        ] {
+            if let Some(current) = data.get_mut(field) {
+                *current = value;
+            }
+        }
+    }
+}
+
 /// Absolute speed below which a left-side object is travelling against us.
 /// Matches the ccnc-map tracker and `side_radar::ONCOMING_DROP_SPEED`.
 const ONCOMING_SPEED: f64 = -0.9;

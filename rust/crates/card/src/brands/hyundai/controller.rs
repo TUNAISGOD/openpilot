@@ -35,6 +35,8 @@ pub struct Controller {
     pub cluster: super::canfd_cluster::ClusterState,
     /// CcncClusterDisplay / CcncTrafficBackground / CcncHdpIcon, read every second.
     pub ccnc_keys: (bool, bool, bool),
+    /// The target ring's gap, read every second while CcncClusterDisplay is on.
+    pub follow_gap: openpilot_ui_core::follow_gap::GapSettings,
     /// CcncFrontRadarSide, read every second.
     pub front_radar_side: u8,
     /// CcncHda1MapDisplay (local 5-slot surrounding map), read every second.
@@ -77,6 +79,7 @@ impl Controller {
             ),
             cluster: super::canfd_cluster::ClusterState::default(),
             ccnc_keys: (false, false, true),
+            follow_gap: Default::default(),
             front_radar_side: 0,
             hda1_map_display: false,
             stopping: if state.config.flags & f::CANFD != 0 && state.config.longitudinal {

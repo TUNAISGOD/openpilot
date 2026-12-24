@@ -6,6 +6,7 @@
 //! `onroad::hud::presentation`) and the pure helpers below; the original
 //! paths re-export them.
 pub mod calibration_math;
+pub mod follow_gap;
 pub mod indicator_display;
 pub mod lead_brake;
 pub mod numeric;

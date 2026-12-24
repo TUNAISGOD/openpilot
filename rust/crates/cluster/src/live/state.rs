@@ -45,7 +45,7 @@ impl Input {
     /// Returns invalid Cereal subscription data or timestamp conversion errors.
     pub fn project_at(&mut self, now: f64) -> Result<ClusterUiState, Error> {
         if let Some(params) = &mut self.params {
-            params.refresh_egpu(now);
+            params.refresh(now);
         }
         let speed_start = self.profile.start();
         let car = self.subscriber.state.topic("carState")?;
@@ -113,6 +113,9 @@ impl Input {
             state.navi_live.as_ref(),
         );
         self.hud(&mut state)?;
+        if let Some(params) = &self.params {
+            state.follow_gap = params.follow_gap;
+        }
         state.egpu_active = self.params.as_ref().is_some_and(|params| params.egpu);
         state.external_compute_label = self
             .params

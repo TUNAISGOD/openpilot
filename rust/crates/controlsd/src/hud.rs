@@ -59,8 +59,9 @@ pub(crate) fn write(
     hud.set_visual_alert(input.selfdrive.visual_alert.try_into()?);
     hud.set_driver_monitoring_alert(input.driver_monitoring_alert);
     // Read only by the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay /
-    // CcncTrafficBackground): traffic-light background, lane highlight,
-    // target ring at the kept gap, and stock texts for openpilot alerts.
+    // CcncTrafficBackground): traffic-light background, lane highlight and
+    // stock texts for openpilot alerts. Its target ring marks the driver's gap
+    // setting instead of desiredDistance, which is zero without a lead.
     hud.set_traffic_state(i16::try_from(input.longitudinal.traffic_state).unwrap_or_default());
     hud.set_lat_hud_state(lat_hud_state(controls, command));
     hud.set_desired_distance(input.longitudinal.desired_distance as f32);

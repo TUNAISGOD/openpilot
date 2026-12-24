@@ -30,6 +30,7 @@ openpilot-cereal = { path = "../cereal" }
 openpilot-control-policy = { path = "../control-policy", default-features = false }
 openpilot-desire = { path = "../desire", default-features = false }
 openpilot-params = { path = "../params" }
+openpilot-ui-core = { path = "../ui-core" }
 openpilot-messaging = { path = "../messaging", default-features = false }
 openpilot-msgq = { path = "../msgq", optional = true }
 openpilot-logging = { path = "../logging", optional = true }

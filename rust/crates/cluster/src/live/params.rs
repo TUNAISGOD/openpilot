@@ -5,7 +5,7 @@ use openpilot_cereal::{car_capnp::car_params, log_capnp::event};
 #[cfg(feature = "device")]
 use openpilot_jetlink::status;
 use openpilot_params::Params;
-use openpilot_ui_core::numeric;
+use openpilot_ui_core::{follow_gap::GapSettings, numeric};
 #[cfg(feature = "device")]
 use std::path::Path;
 
@@ -14,7 +14,8 @@ pub(super) struct Settings {
     pub memory: Option<Params>,
     pub egpu: bool,
     pub external_compute_label: String,
-    next_egpu: f64,
+    pub follow_gap: GapSettings,
+    next_read: f64,
 }
 impl Settings {
     pub fn new(persistent: Params, memory: Option<Params>) -> Self {
@@ -23,11 +24,15 @@ impl Settings {
             memory,
             egpu: false,
             external_compute_label: String::new(),
-            next_egpu: 0.0,
+            follow_gap: GapSettings::default(),
+            next_read: 0.0,
         }
     }
-    pub fn refresh_egpu(&mut self, now: f64) {
-        if now >= self.next_egpu {
+    /// Once a second.
+    pub fn refresh(&mut self, now: f64) {
+        if now >= self.next_read {
+            self.follow_gap =
+                GapSettings::read(|key| numeric::float(&self.persistent.get(key).ok().flatten()?));
             self.egpu = self.persistent.get_bool("UsbGpuActive").unwrap_or(false);
             // The phone HUD is the external compute itself: no comma link files.
             #[cfg(feature = "device")]
@@ -39,7 +44,7 @@ impl Settings {
                     .filter(|badge| badge.style == "active")
                     .map_or_else(String::new, |badge| badge.text);
             }
-            self.next_egpu = now + 1.0;
+            self.next_read = now + 1.0;
         }
     }
     pub fn float(&self, key: &str, scale: f64) -> Option<f64> {
@@ -114,5 +119,43 @@ impl Input {
             }
         }
         self.params = Some(Settings::new(params, memory));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gap_settings_are_read_once_a_second() {
+        let root = std::env::temp_dir().join(format!("cluster-gap-{}", std::process::id()));
+        let params = Params::open(&root, "d").unwrap();
+        let store = Params::open(&root, "d").unwrap();
+        let mut settings = Settings::new(params, None);
+        settings.refresh(100.0);
+        assert_eq!(settings.follow_gap, GapSettings::default());
+
+        for (key, value) in [
+            ("StopDistanceCarrot", "400"),
+            ("TFollowGap1", "65"),
+            // Neither value may stop the cluster.
+            ("TFollowGap2", ""),
+            ("TFollowGap3", "far"),
+            ("TFollowGap4", "240"),
+        ] {
+            store.put(key, value.as_bytes()).unwrap();
+        }
+        settings.refresh(100.9);
+        assert_eq!(settings.follow_gap, GapSettings::default());
+        settings.refresh(101.0);
+        let read = settings.follow_gap;
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            read,
+            GapSettings {
+                stop_m: 4.0,
+                times_s: [0.65, 1.2, 1.4, 2.4],
+            }
+        );
     }
 }

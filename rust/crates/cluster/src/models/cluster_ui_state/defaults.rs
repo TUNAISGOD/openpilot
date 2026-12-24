@@ -1,4 +1,5 @@
 use super::{ClusterUiState, CruiseDisplayState, EnergyGaugeLabel, LaneMarking, TpmsInfo};
+use openpilot_ui_core::follow_gap::GapSettings;
 impl Default for ClusterUiState {
     #[expect(
         clippy::too_many_lines,
@@ -15,6 +16,7 @@ impl Default for ClusterUiState {
             cruise_display_state: CruiseDisplayState::Off,
             gear_text: None,
             cruise_gap: None,
+            follow_gap: GapSettings::default(),
             lfa_active: None,
             left_signal: false,
             right_signal: false,

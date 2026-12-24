@@ -300,6 +300,11 @@ pub fn messages(
                 .left_oncoming
                 .apply(&mut data, i.hud.frame, i.speed, left_yellow);
             ccnc_map_cluster::finalize_slots(&mut data);
+            // The trackers above keep running for the next gear change. An
+            // explicit CanfdDebug probe still shows its object.
+            if i.hud.ccnc.display && i.hud.park && i.extras.probe.is_none() {
+                ccnc_map_cluster::hide_vehicles(&mut data);
+            }
             if (i.lane_warnings[0] && !i.hud.blinker[0])
                 || (i.lane_warnings[1] && !i.hud.blinker[1])
             {

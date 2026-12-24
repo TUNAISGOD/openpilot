@@ -102,7 +102,13 @@ impl ModelRenderer {
             return Ok(());
         }
         self.common.header(&input, self.widget.rect)?;
-        let radar = input.valid("radarState")?;
+        let parked = input.parked();
+        if parked {
+            self.lead = None;
+            self.lead_filter = None;
+            self.radar_items.clear();
+        }
+        let radar = !parked && input.valid("radarState")?;
         let leads = self.common.longitudinal && radar;
         let radar_frame = input.messages.topic("radarState")?.receive_frame;
         let mut marking_codes = if input.valid("carState")? && input.alive("carState")? {
@@ -194,3 +200,6 @@ impl Widget for ModelRenderer {
         Ok(RenderResult::None)
     }
 }
+
+#[cfg(test)]
+mod tests;

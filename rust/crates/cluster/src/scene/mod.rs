@@ -49,3 +49,6 @@ pub use types::*;
 pub use vehicle_sources::*;
 pub use vehicle_style::*;
 pub use vehicles::*;
+
+#[cfg(test)]
+mod gap_park_tests;

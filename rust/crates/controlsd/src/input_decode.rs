@@ -99,6 +99,18 @@ pub fn decode_model(state: &State, centering: bool) -> Result<Model, Error> {
         // An unknown phase inhibits centering and mode 2 steering, never requesting a lamp.
         lane_change: phase != Some(log_capnp::LaneChangeState::Off),
         lane_change_starting: phase == Some(log_capnp::LaneChangeState::LaneChangeStarting),
+        lane_changing: matches!(
+            phase,
+            Some(
+                log_capnp::LaneChangeState::LaneChangeStarting
+                    | log_capnp::LaneChangeState::LaneChangeFinishing
+            )
+        ),
+        turn: match meta.get_desire() {
+            Ok(log_capnp::Desire::TurnLeft) => -1,
+            Ok(log_capnp::Desire::TurnRight) => 1,
+            _ => 0,
+        },
         lane_left: side == Some(log_capnp::LaneChangeDirection::Left),
         lane_right: side == Some(log_capnp::LaneChangeDirection::Right),
         assistant_id: meta
@@ -376,6 +388,7 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
     let events = service!(state, "onroadEvents", OnroadEvents);
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
+        now,
         startup,
         parallax_fresh: model
             .parallax
@@ -700,6 +713,10 @@ mod tests {
             // PX centering has no dependency on LanelessCentering, pocket
             // hold or lane change boost being enabled.
             assert_eq!(model.parallax_lane.is_some(), phase == Some(Off));
+            assert_eq!(
+                model.lane_changing,
+                matches!(phase, Some(LaneChangeStarting | LaneChangeFinishing))
+            );
             assert!(model.lane_x.is_empty());
             let px = model.parallax.unwrap();
             assert_eq!(px.acceleration, -0.5);
@@ -714,12 +731,12 @@ mod tests {
     #[test]
     fn the_lead_side_and_a_requested_turn_reach_the_turnoff_hold() {
         use log_capnp::Desire;
-        for (desire, requested) in [
-            (Desire::None, false),
-            (Desire::TurnLeft, true),
-            (Desire::TurnRight, true),
-            (Desire::LaneChangeLeft, true),
-            (Desire::KeepLeft, true),
+        for (desire, requested, turn) in [
+            (Desire::None, false, 0),
+            (Desire::TurnLeft, true, -1),
+            (Desire::TurnRight, true, 1),
+            (Desire::LaneChangeLeft, true, 0),
+            (Desire::KeepLeft, true, 0),
         ] {
             let mut state = State::new(&crate::SERVICES, Default::default()).unwrap();
             let mut msg = capnp::message::Builder::new_default();
@@ -745,8 +762,10 @@ mod tests {
                 .unwrap();
             let model = decode_model(&state, true).unwrap();
             assert_eq!(model.desire_requested, requested, "{desire:?}");
+            assert_eq!(model.turn, turn, "{desire:?}");
             assert_eq!((model.lane_x.len(), model.left_y[0]), (33, -1.25));
             let input = decode_with_model(&state, 1., model).unwrap();
+            assert_eq!(input.now, 1.);
             let lead = &input.radar.lead;
             assert_eq!((lead.status, lead.distance, lead.left), (true, 9., 2.25));
         }

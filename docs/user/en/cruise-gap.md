@@ -210,6 +210,16 @@ Multiply stored values by 0.01 seconds. All four range from 40 to 300 in steps o
 
 Hyundai/Kia configurations can expose all four personalities. Other vehicles can be limited to three. A time gap is not a fixed distance: at 100 km/h, 1.20 seconds is about 33 m before braking-distance and fixed-distance terms are included.
 
+### The reference gap on screen
+
+The white line on the driving screen, the external HUD and Carrot Vision (`ShowPathEnd=1`, the default), and the ring on the CCNC cluster (`CcncClusterDisplay=1`) mark your gap setting. They stay in place without a lead and without cruise, and are hidden in P.
+
+```text
+Reference distance (m) = StopDistanceCarrot / 100 + current speed (m/s) x TFollowGapN / 100
+```
+
+It uses only the settings of the selected level. The speed multiplier, driving mode, deceleration margin and lead-speed terms below are not included, so the distance actually kept can differ. A missing or invalid value falls back to 550 for `StopDistanceCarrot` and 110, 120, 140 and 160 for `TFollowGap1` through `4`.
+
 ### Actual application order
 
 1. Use the base TF of the cruise-gap level selected with the button.
@@ -361,6 +371,14 @@ Relaxes cruise braking that would bring a small overspeed back to the set speed.
 Adjust under Settings > Driving > Cruise & Gap > Carrot Cruise. Changes are read approximately once per second while running. Increase the margin to allow more overspeed before normal braking returns, or select 0% to restore existing control.
 
 A zero SCC acceleration request does not guarantee zero regeneration or braking. Actual regeneration and ride comfort depend on the vehicle; driving validation has not yet been completed.
+
+### Parallax highway lane centering (`ParallaxLaneAssist`)
+
+The default is `1` (on), under Cruise & gap → Carrot cruise. While Parallax steers in Carrot Cruise Mode 2, or in the steering sections of mode 3, lane lines move the car slightly towards the lane centre above 72 km/h. The correction stays within 0.3 m/s² of lateral acceleration.
+
+The setting is read about once per second. Turning it off fades out only the centering correction over up to about 0.5 seconds. Parallax steering and braking conditions stay in effect. Driver steering, a lane change and other hard cutoffs still cancel the correction immediately. A turn signal fades it out over 0.5 seconds, and it does not restart until 3 seconds after the signal ends. It has no effect in Carrot Cruise Mode 0 or 1, or with a model without Parallax.
+
+Regardless of this switch, modes 2 and 3 use standard steering while the driver steers, during a lane change and for up to 6 seconds after a turn while the wheel unwinds. At highway speeds, small steering changes are smoothed. Experimental, not yet verified on the road.
 
 ### Conditions for `CarrotCruiseDecel` and `CarrotCruiseAtcDecel`
 

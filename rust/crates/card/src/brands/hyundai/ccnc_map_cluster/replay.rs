@@ -146,6 +146,7 @@ fn replay_next(
             blinker: [false; 2],
             desire: 0,
             standstill: car.get_standstill(),
+            park: gear == GearShifter::Park,
             ccnc: Default::default(),
         },
         main_mode: false,

@@ -494,4 +494,26 @@ mod cache_tests {
         std::thread::sleep(VALUE_LIFETIME + DIRECTORY_CHECK);
         assert_eq!(params.get("IsOnroad").unwrap().as_deref(), Some(&b"0"[..]));
     }
+
+    #[test]
+    fn the_gap_line_and_its_settings_have_defaults() {
+        for (key, default) in [
+            ("ShowPathEnd", "1"),
+            ("StopDistanceCarrot", "550"),
+            ("TFollowGap1", "110"),
+            ("TFollowGap2", "120"),
+            ("TFollowGap3", "140"),
+            ("TFollowGap4", "160"),
+        ] {
+            assert_eq!(metadata(key).unwrap().default, Some(default), "{key}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let params = Params::open(root.path(), "d").unwrap();
+        assert_eq!(params.get("ShowPathEnd").unwrap(), None);
+        params.put("ShowPathEnd", b"0").unwrap();
+        assert_eq!(
+            params.get("ShowPathEnd").unwrap().as_deref(),
+            Some(&b"0"[..])
+        );
+    }
 }

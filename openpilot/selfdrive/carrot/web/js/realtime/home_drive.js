@@ -217,7 +217,7 @@ window.HomeDrive = (() => {
   const ONROAD_ALERT_SCALE = 1.5;
   const defaultParams = {
     IsMetric: 1,
-    ShowPathEnd: 0,
+    ShowPathEnd: 1,
     ShowLaneInfo: 2,
     ShowPathMode: 0,
     ShowPathColor: 13,
@@ -228,6 +228,11 @@ window.HomeDrive = (() => {
     ShowPlotMode: 0,
     ShowRadarInfo: 0,
     RadarLatFactor: 0,
+    StopDistanceCarrot: 550,
+    TFollowGap1: 110,
+    TFollowGap2: 120,
+    TFollowGap3: 140,
+    TFollowGap4: 160,
   };
 
   function isMetricDisplay() {
@@ -357,6 +362,8 @@ window.HomeDrive = (() => {
       Boolean(carState?.leftBlindspot) ? 1 : 0,
       Boolean(carState?.rightBlindspot) ? 1 : 0,
       finiteNumber(carState?.vEgo, 0).toFixed(2),
+      carState?.gearShifter ?? "-",
+      hudState?.selfdriveState?.personality ?? "-",
       overlayState?.lateralPlan?.laneChangeState ?? "-",
       overlayState?.lateralPlan?.laneChangeDirection ?? "-",
       Boolean(overlayState?.carControl?.longActive) ? 1 : 0,
@@ -373,6 +380,11 @@ window.HomeDrive = (() => {
       paramsState.ShowPathColorCruiseOff,
       paramsState.ShowPathWidth,
       paramsState.ShowPathEnd,
+      paramsState.StopDistanceCarrot,
+      paramsState.TFollowGap1,
+      paramsState.TFollowGap2,
+      paramsState.TFollowGap3,
+      paramsState.TFollowGap4,
       paramsState.ShowLaneInfo,
       paramsState.ShowRadarInfo,
       paramsState.IsMetric,
@@ -1054,6 +1066,11 @@ window.HomeDrive = (() => {
       ShowPlotMode: finiteParamNumber(source.ShowPlotMode, fallback.ShowPlotMode),
       ShowRadarInfo: finiteParamNumber(source.ShowRadarInfo, fallback.ShowRadarInfo),
       RadarLatFactor: finiteParamNumber(source.RadarLatFactor, fallback.RadarLatFactor),
+      StopDistanceCarrot: finiteParamNumber(source.StopDistanceCarrot, fallback.StopDistanceCarrot),
+      TFollowGap1: finiteParamNumber(source.TFollowGap1, fallback.TFollowGap1),
+      TFollowGap2: finiteParamNumber(source.TFollowGap2, fallback.TFollowGap2),
+      TFollowGap3: finiteParamNumber(source.TFollowGap3, fallback.TFollowGap3),
+      TFollowGap4: finiteParamNumber(source.TFollowGap4, fallback.TFollowGap4),
     };
   }
 
@@ -2656,7 +2673,7 @@ window.HomeDrive = (() => {
         );
         roadOverlayAuxRenderer.drawProjectedTfMarker(
           model?.position,
-          hudState?.longitudinalPlan,
+          hudState,
           transform.calibTransform,
           videoWidth,
           videoHeight,

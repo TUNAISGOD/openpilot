@@ -57,6 +57,24 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &next));
     }
     #[test]
+    fn scene_is_rebuilt_when_parked() {
+        let mut cache = SceneCache::default();
+        let mut state = ClusterUiState {
+            gear_text: Some("D".into()),
+            detected_vehicles: vec![crate::models::DetectedVehicle {
+                longitudinal_m: 20.0,
+                ..Default::default()
+            }],
+            ..ClusterUiState::default()
+        };
+        let theme = crate::config::light_theme();
+        assert_eq!(cache.get(&state, false, &theme, None).vehicles.len(), 2);
+        state.gear_text = Some("P".into());
+        assert_eq!(cache.get(&state, false, &theme, None).vehicles.len(), 1);
+        state.gear_text = Some("R".into());
+        assert_eq!(cache.get(&state, false, &theme, None).vehicles.len(), 2);
+    }
+    #[test]
     fn scene_is_rebuilt_when_highlight_changes() {
         let mut cache = SceneCache::default();
         let state = ClusterUiState::default();

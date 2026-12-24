@@ -2,10 +2,11 @@ use crate::models::{
     ClusterUiState, CruiseDisplayState, DetectedVehicle, LaneMarking, ModelPathPoint, RadarPoint,
     RouteOverlay,
 };
+use openpilot_ui_core::follow_gap::GapSettings;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneStateKey {
-    visibility: [bool; 5],
+    visibility: [bool; 6],
     speed_kph: f64,
     steering: f64,
     vision_yaw_rate_rps: Option<f64>,
@@ -38,7 +39,7 @@ pub struct SceneStateKey {
     right_road_edge_confidence: f64,
     cruise_display_state: CruiseDisplayState,
     cruise_gap: Option<i64>,
-    longitudinal_t_follow_s: Option<f64>,
+    follow_gap: GapSettings,
 }
 impl SceneStateKey {
     #[must_use]
@@ -50,6 +51,7 @@ impl SceneStateKey {
                 state.extra_right_lane_visible,
                 state.left_blindspot,
                 state.right_blindspot,
+                state.is_park_gear(),
             ],
             speed_kph: state.speed_kph,
             steering: state.steering,
@@ -83,7 +85,7 @@ impl SceneStateKey {
             right_road_edge_confidence: state.right_road_edge_confidence,
             cruise_display_state: state.cruise_display_state,
             cruise_gap: state.cruise_gap,
-            longitudinal_t_follow_s: state.longitudinal_t_follow_s,
+            follow_gap: state.follow_gap,
         }
     }
     #[must_use]
@@ -95,6 +97,7 @@ impl SceneStateKey {
                 state.extra_right_lane_visible,
                 state.left_blindspot,
                 state.right_blindspot,
+                state.is_park_gear(),
             ]
             && self.speed_kph.eq(&state.speed_kph)
             && self.steering.eq(&state.steering)
@@ -148,14 +151,13 @@ impl SceneStateKey {
                 .eq(&state.right_road_edge_confidence)
             && self.cruise_display_state.eq(&state.cruise_display_state)
             && self.cruise_gap.eq(&state.cruise_gap)
-            && self
-                .longitudinal_t_follow_s
-                .eq(&state.longitudinal_t_follow_s)
+            && self.follow_gap.eq(&state.follow_gap)
     }
 }
 
-pub const SCENE_STATE_FIELDS: [&str; 38] = [
+pub const SCENE_STATE_FIELDS: [&str; 39] = [
     "speed_kph",
+    "gear_text",
     "steering",
     "vision_yaw_rate_rps",
     "camera_view_mode",
@@ -192,5 +194,5 @@ pub const SCENE_STATE_FIELDS: [&str; 38] = [
     "right_road_edge_confidence",
     "cruise_display_state",
     "cruise_gap",
-    "longitudinal_t_follow_s",
+    "follow_gap",
 ];

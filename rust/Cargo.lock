@@ -2372,6 +2372,7 @@ dependencies = [
  "openpilot-msgq",
  "openpilot-params",
  "openpilot-runtime-core",
+ "openpilot-ui-core",
  "rustix",
  "serde",
  "serde_json",

@@ -129,4 +129,6 @@ impl Widget for ModelRenderer {
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests;

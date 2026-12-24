@@ -182,11 +182,25 @@ impl Route {
         });
         Some(Input {
             route_id: self.id,
-            command: self.tracker.update(maneuvers, now, age, f64::from(speed)),
+            command: self.tracker.update(
+                maneuvers,
+                arrival_modifier(ni),
+                now,
+                age,
+                f64::from(speed),
+            ),
             changed_ns: self.changed_ns,
             guidance,
         })
     }
+}
+
+/// The turn the instruction itself still reports at 0 m. Carrot counts the
+/// first maneuver past zero using odometry while this one stays at 0.
+fn arrival_modifier(ni: nav_instruction::Reader<'_>) -> Option<&str> {
+    (ni.get_maneuver_distance() == 0. && ni.get_maneuver_type().ok()?.to_str() == Ok("turn"))
+        .then(|| ni.get_maneuver_modifier().ok()?.to_str().ok())
+        .flatten()
 }
 
 #[derive(Default)]
@@ -207,6 +221,7 @@ impl Tracker {
     fn update<'a>(
         &mut self,
         mut steps: impl Iterator<Item = Maneuver<'a>>,
+        arrival_modifier: Option<&str>,
         now: f64,
         age: f64,
         speed: f64,
@@ -222,11 +237,17 @@ impl Tracker {
         let primary = steps.next().and_then(|m| {
             let cmd = valhalla_type(m.kind, m.modifier)?;
             let raw = f64::from(m.distance);
-            (cmd > 6 && (0. ..=f64::from(MAX_NAVIGATION_DISTANCE_M) + traveled).contains(&raw))
-                .then_some((cmd, raw))
+            let city = matches!(cmd, 10 | 11 | 14 | 15);
+            let signed = raw.is_finite()
+                && raw < 0.
+                && city
+                && m.kind == "turn"
+                && Some(m.modifier) == arrival_modifier;
+            let ahead = 0. ..=f64::from(MAX_NAVIGATION_DISTANCE_M) + traveled;
+            (signed || (cmd > 6 && ahead.contains(&raw))).then_some((cmd, raw, city, signed))
         });
         let upcoming = || navigation_input(steps.filter(|m| m.distance > 0.), traveled as f32);
-        let Some((cmd, raw)) = primary else {
+        let Some((cmd, raw, city, signed)) = primary else {
             *self = Self::default();
             return upcoming();
         };
@@ -238,22 +259,24 @@ impl Tracker {
         }
         let mut command = [0.; NAVIGATION_LEN];
         command[cmd] = 1.;
-        if raw > 0. && raw >= traveled {
+        // Even if the car crossed zero since receipt, a positive distance
+        // confirms the approach for subsequent 0 m reports.
+        if raw > 0. {
             self.approach = (raw <= 60.).then_some((cmd, now));
+        }
+        if raw > 0. && raw >= traveled {
             if raw > 2. {
                 self.arrival = None;
             }
             command[46] = ((raw - traveled) / 100.) as f32;
             return command;
         }
-        let city = matches!(cmd, 10 | 11 | 14 | 15);
         let next = upcoming();
-        let approached = (raw > 0. && raw <= 60.)
-            || self.approach.is_some_and(|(c, t)| {
-                c == cmd
-                    && ((0. ..=5.).contains(&(now - t))
-                        || self.arrival.as_ref().is_some_and(|a| a.command == cmd))
-            });
+        let approached = self.approach.is_some_and(|(c, t)| {
+            c == cmd
+                && ((0. ..=5.).contains(&(now - t))
+                    || self.arrival.as_ref().is_some_and(|a| a.command == cmd))
+        });
         if !approached || (!city && next.iter().any(|&x| x != 0.)) {
             self.arrival = None;
             return next;
@@ -272,23 +295,31 @@ impl Tracker {
             a.moving += moving;
             a.distance += speed * moving;
         }
+        if let Some(a) = self.arrival.as_mut().filter(|_| signed) {
+            // A packet gap can skip metres. Never lose that distance, even
+            // if a subsequent report steps back towards zero.
+            a.distance = a.distance.max(traveled - raw);
+        }
+        // A high-speed straight pass-through never keeps a city turn.
+        if city && speed > 60. / 3.6 {
+            *self = Self::default();
+            return next;
+        }
         // Jetlink discards this vector unless the current map also matches.
         let (distance, seconds) = if matches!(cmd, 10 | 11) {
             (20., 4.)
         } else {
             (35., 6.)
         };
-        if (!city || speed <= 60. / 3.6)
-            && self.arrival.as_ref().is_some_and(|a| {
-                a.distance <= distance
-                    && a.moving <= seconds
-                    && (0. ..=60.).contains(&(now - a.start))
-            })
-        {
-            command
-        } else {
-            next
+        if self.arrival.as_ref().is_some_and(|a| {
+            a.distance <= distance && a.moving <= seconds && (0. ..=60.).contains(&(now - a.start))
+        }) {
+            return command;
         }
+        if signed {
+            *self = Self::default();
+        }
+        next
     }
 }
 
@@ -490,6 +521,7 @@ mod tests {
                     modifier: "right",
                 }]
                 .into_iter(),
+                None,
                 t,
                 0.,
                 speed,
@@ -503,5 +535,95 @@ mod tests {
         assert_eq!(run(4., 2., 10.)[10], 1.);
         assert_eq!(run(4.1, 0., 18.)[10], 0.);
         assert_eq!(run(6.2, 0., 10.)[10], 0.);
+    }
+
+    fn turn(modifier: &str, distance: f32) -> Maneuver<'_> {
+        Maneuver {
+            distance,
+            kind: "turn",
+            modifier,
+        }
+    }
+
+    #[test]
+    fn signed_city_arrivals_keep_the_current_turn_within_the_existing_limits() {
+        for (side, cmd, next, next_cmd, limit) in [
+            ("left", 15, "right", 10, 35.),
+            ("right", 10, "left", 15, 20.),
+        ] {
+            let mut tracker = Tracker::default();
+            let mut report = |t, distance| {
+                let steps = [turn(side, distance), turn(next, 80.)];
+                tracker.update(steps.into_iter(), Some(side), t, 0.0125, 8.)
+            };
+            assert_eq!(report(1., -0.1)[next_cmd], 1.); // no approach yet
+            assert_eq!(report(1.05, 0.3)[cmd], 1.);
+            let crossing = report(1.1, -0.07);
+            assert_eq!((crossing[cmd], crossing[46]), (1., 0.));
+            assert_eq!(report(2.1, -15.26)[cmd], 1.);
+            assert_eq!(report(3.1, -limit)[next_cmd], 1.);
+            assert_eq!(report(3.15, -0.2)[next_cmd], 1.);
+        }
+    }
+
+    #[test]
+    fn a_negative_distance_cannot_start_or_revive_a_turn() {
+        for (modifier, speed, now) in [
+            (None, 8., 1.05),
+            (Some("right"), 8., 1.05),
+            (Some("left"), 18., 1.05),
+            (Some("left"), 8., 7.),
+        ] {
+            let mut tracker = Tracker::default();
+            let mut report = |distance, modifier, now, speed| {
+                tracker.update(
+                    [turn("left", distance)].into_iter(),
+                    modifier,
+                    now,
+                    0.,
+                    speed,
+                )
+            };
+            assert_eq!(report(0.3, None, 1., 8.)[15], 1.);
+            assert_eq!(report(-0.1, modifier, now, speed), [0.; NAVIGATION_LEN]);
+            let later = report(-0.1, Some("left"), now + 0.05, 8.);
+            assert_eq!(later, [0.; NAVIGATION_LEN]);
+        }
+    }
+
+    #[test]
+    fn a_turn_counted_past_zero_stays_current_until_the_next_guidance_point() {
+        // carrot-man's odometry takes the first step below zero; the raw
+        // instruction distance stays at 0 until the app announces the next one.
+        let report = |now, raw, distance| {
+            packet(now, |e| {
+                let mut n = e.init_nav_instruction_carrot();
+                n.set_carrot_route_owner(identity("A"));
+                n.set_maneuver_type("turn");
+                n.set_maneuver_modifier("right");
+                n.set_maneuver_distance(raw);
+                let mut list = n.init_all_maneuvers(2);
+                for (i, side, distance) in [(0, "right", distance), (1, "left", 90.)] {
+                    let mut step = list.reborrow().get(i);
+                    step.set_type("turn");
+                    step.set_modifier(side);
+                    step.set_distance(distance);
+                }
+            })
+        };
+        let (mut state, mut route, _) = start("A");
+        for (now, raw, distance, cmd) in [
+            (10.2, 5., 1.2, 10),
+            (10.4, 0., -0.4, 10),
+            (11.4, 0., -8.4, 10),
+            (11.6, 30., -10., 15), // no longer the same arrival
+            (11.8, 0., -11.6, 15),
+        ] {
+            state
+                .update(now, &[carrot(now, "A"), report(now, raw, distance)])
+                .unwrap();
+            let command = route.read(&state, now, 8.).unwrap().command;
+            assert_eq!(command[cmd], 1., "{now} {distance}");
+        }
     }
 }

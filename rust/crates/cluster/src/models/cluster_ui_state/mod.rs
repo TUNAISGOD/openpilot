@@ -4,6 +4,7 @@ use super::{
     NaviDashboardState, NaviDebugInfo, NaviLiveState, RadarPoint, RouteOverlay, SteeringOutputKind,
     TpmsInfo, TripReportState,
 };
+use openpilot_ui_core::follow_gap::GapSettings;
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Preserves the flat source UI state contract"
@@ -19,6 +20,8 @@ pub struct ClusterUiState {
     pub cruise_display_state: CruiseDisplayState,
     pub gear_text: Option<String>,
     pub cruise_gap: Option<i64>,
+    #[serde(default)]
+    pub follow_gap: GapSettings,
     pub lfa_active: Option<bool>,
     pub left_signal: bool,
     pub right_signal: bool,
@@ -175,5 +178,14 @@ pub struct ClusterUiState {
     pub recorded_cutin_active: bool,
     pub recorded_cutin_sound: bool,
     pub alert: Option<ClusterAlert>,
+}
+impl ClusterUiState {
+    /// Parked: the scene drops the other vehicles and the following gap.
+    #[must_use]
+    pub fn is_park_gear(&self) -> bool {
+        self.gear_text
+            .as_deref()
+            .is_some_and(|gear| gear.trim().eq_ignore_ascii_case("P"))
+    }
 }
 mod defaults;

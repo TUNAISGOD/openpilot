@@ -69,6 +69,35 @@ pub fn model_path_world_x(state: &ClusterUiState, lane_width: f64, forward: f64)
     )
 }
 
+/// Center of the unobstructed path at `forward`: the model path, held at its
+/// last point beyond its end, or the road centerline when there is no model path.
+#[must_use]
+pub fn path_center_x(state: &ClusterUiState, lane_width: f64, forward: f64) -> f64 {
+    let scale = longitudinal_render_distance_scale(state);
+    let lateral = model_path_end_m(state, lane_width, &[])
+        .and(state.model_path.last())
+        .and_then(|end| {
+            let relative = render_relative_forward_m_from_scene(forward, scale);
+            model_path_lateral_at_forward(state, relative.min(end.forward_m))
+        });
+    match lateral {
+        Some(lateral) => {
+            road_world_x(
+                clamp(state.ego_lane_offset, -1.25, 1.25),
+                EGO_FORWARD_M,
+                state.steering,
+                lane_width,
+            ) + lateral
+        }
+        None => road_world_x(
+            planned_path_lane_offset(state, forward),
+            forward,
+            state.steering,
+            lane_width,
+        ),
+    }
+}
+
 #[must_use]
 pub fn model_path_end_m(
     state: &ClusterUiState,
@@ -289,14 +318,8 @@ pub fn planned_path_strips(
         }
     }
     let started = Instant::now();
-    let marker = if blockers.is_empty() {
-        Vec::new()
-    } else {
-        model_path_centerline(state, lane_width, &[])
-    };
     strips.extend(super::follow::follow_distance_marker_strips(
-        state,
-        if marker.is_empty() { &points } else { &marker },
+        state, lane_width,
     ));
     record(profile, "scene.build.planned_path.follow_distance", started);
     strips

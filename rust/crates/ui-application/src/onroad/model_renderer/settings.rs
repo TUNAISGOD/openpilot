@@ -1,4 +1,5 @@
 use crate::{params::Read, Error};
+use openpilot_ui_core::follow_gap::GapSettings;
 use serde::Serialize;
 #[derive(Serialize)]
 pub struct Settings {
@@ -11,6 +12,7 @@ pub struct Settings {
     pub lane_color: i32,
     pub cruise_off_color: i32,
     pub tire_trajectory: i32,
+    pub follow_gap: GapSettings,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -24,6 +26,7 @@ impl Default for Settings {
             lane_color: 14,
             cruise_off_color: 14,
             tire_trajectory: 0,
+            follow_gap: GapSettings::default(),
         }
     }
 }
@@ -40,6 +43,8 @@ impl Settings {
         self.lane_color = params.integer("ShowPathColorLane")?;
         self.cruise_off_color = params.integer("ShowPathColorCruiseOff")?;
         self.tire_trajectory = params.integer("CarrotTireTrajectory")?;
+        // Only a reference line: a malformed value falls back instead of failing.
+        self.follow_gap = GapSettings::read(|key| params.float(key).ok());
         self.next_refresh = now + 1.;
         Ok(())
     }

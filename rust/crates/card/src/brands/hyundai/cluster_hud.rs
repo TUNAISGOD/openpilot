@@ -37,6 +37,8 @@ pub struct HudInput {
     pub blinker: [bool; 2],
     pub desire: u16,
     pub standstill: bool,
+    /// Hides the lead and the target ring while CcncClusterDisplay is on.
+    pub park: bool,
     /// CcncClusterDisplay / CcncTrafficBackground inputs (carrot PR580).
     pub ccnc: CcncInput,
 }
@@ -49,6 +51,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
         _ => false,
     };
     let ccnc = &i.ccnc;
+    let parked = ccnc.display && i.park;
     // Steering pauses at standstill; keep the steering/lane-change icons as if
     // it were active.
     let lat_icon = i.active || (i.enabled && i.lat_enabled && i.standstill);
@@ -93,7 +96,7 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             ("DISTANCE", i.gap),
             (
                 "DISTANCE_LEAD",
-                if i.lead_visible {
+                if i.lead_visible && !parked {
                     if i.enabled {
                         2.
                     } else if i.main_enabled || ccnc.display {
@@ -205,25 +208,22 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
         ],
     );
     if ccnc.display {
-        // Blue when engaged, white otherwise; the ring marks the gap
-        // openpilot keeps while engaged, else the stock value stays.
+        // The ring marks the driver's gap with or without a lead: blue when
+        // engaged, white otherwise. Hidden in Park, where the stock distance
+        // stays.
+        let gap = ccnc
+            .reference_gap
+            .filter(|gap| !parked && gap.is_finite() && *gap > 0.);
         data.insert(
             "TARGET".into(),
-            if i.lead_visible {
-                if i.enabled {
-                    1.
-                } else {
-                    3.
-                }
-            } else {
-                0.
+            match gap {
+                Some(_) if i.enabled => 1.,
+                Some(_) => 3.,
+                None => 0.,
             },
         );
-        if i.enabled && ccnc.desired_distance > 0. {
-            data.insert(
-                "TARGET_DISTANCE".into(),
-                ccnc.desired_distance.clamp(0.1, 204.5),
-            );
+        if let Some(gap) = gap {
+            data.insert("TARGET_DISTANCE".into(), gap.clamp(0.1, 204.5));
         }
     } else {
         data.insert(

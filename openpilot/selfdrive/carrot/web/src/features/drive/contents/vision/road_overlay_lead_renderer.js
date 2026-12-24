@@ -1,3 +1,4 @@
+import { isParkGear } from "./follow_gap.js";
 import { createRoadOverlayLeadModel } from "./road_overlay_lead_model.js";
 
 const LEAD_HOLD_MS = 1500;
@@ -306,12 +307,18 @@ export function createRoadOverlayLeadRenderer(options = {}) {
   }
 
   function draw(sourceModel, overlayState, hudState, calibTransform, videoWidth, videoHeight, stageWidth, stageHeight, transform) {
-    const radarState = overlayState?.radarState || {};
+    // Parked, no other vehicle is drawn, including the held lead box.
+    const parked = isParkGear(hudState?.carState);
+    const radarState = (!parked && overlayState?.radarState) || {};
     const modelPath = sourceModel?.position || null;
     const leadState = model.resolveLeadState(overlayState, hudState);
     const roadCameraState = overlayState?.roadCameraState || null;
     const leadTwoState = model.resolveLeadTwo(radarState, hudState?.longitudinalPlan || {});
     syncRenderState(videoWidth, videoHeight, sourceModel?.frameId, roadCameraState?.frameId);
+    if (parked) {
+      temporal.resetLeadSlot(0);
+      holdState.box = null;
+    }
 
     const leadOneBox = projection.projectLeadBox(
       radarState?.leadOne,

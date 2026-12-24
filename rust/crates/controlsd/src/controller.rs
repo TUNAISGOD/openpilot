@@ -8,6 +8,7 @@ use crate::{
     lateral::{Lateral, Log},
     longitudinal::Longitudinal,
     parallax_centering::LaneAssist,
+    parallax_steering::Steering,
     parameters::Parameters,
     suspend::Suspend,
     Error,
@@ -176,6 +177,8 @@ pub struct Controls {
     pub lateral_started: bool,
     handoff: Handoff,
     parallax_centering: LaneAssist,
+    /// When an admitted PX request steers (see `parallax_steering.rs`).
+    parallax_steering: Steering,
     pub lane_lines: bool,
     /// carrot PR580 `lat_err_frames`: angle error above 3 deg in a row.
     pub lat_err_frames: u32,
@@ -252,6 +255,7 @@ impl Controls {
             lateral_started: false,
             handoff: Handoff::default(),
             parallax_centering: LaneAssist::default(),
+            parallax_steering: Steering::default(),
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
@@ -381,11 +385,22 @@ impl Controls {
                 && !self.handoff.blocked()
                 && noo_allowed(input, *noo)
         });
+        // PX steering yields around the driver's hands, lane changes and the
+        // unwinding after a turn. Its longitudinal proposal is unaffected.
+        let steering = self
+            .parallax_steering
+            .select(input, lateral, parallax, noo, self.curvature);
+        let lane_assist = steering.is_some() && lane_assist_on(params);
         // Apply the PX assist once, after selecting the current NOO readout.
         // Neither the cached model nor the longitudinal proposal is modified.
-        let (desired_curvature, direct_curvature) =
-            self.parallax_centering
-                .steering_targets(input, lateral, parallax, noo, self.curvature);
+        let (desired_curvature, direct_curvature) = self.parallax_centering.steering_targets(
+            input,
+            lateral,
+            steering,
+            noo,
+            self.curvature,
+            lane_assist,
+        );
         let finite_target = desired_curvature.is_finite();
         let waiting_for_plan =
             (requested || (lane.use_lane_lines && meb)) && self.handoff.waiting_for_plan(input);
@@ -398,7 +413,12 @@ impl Controls {
         } else if let Some(curvature) = direct_curvature {
             // Still passes through the same curvature rate, acceleration,
             // actuator and handoff limits as an ordinary lateral target.
-            (curvature, None)
+            let aim = match steering {
+                Some(_) => crate::parallax_steering::target(input, curvature, self.desired, 0.01),
+                // A revoked NOO map holds the measured curvature.
+                None => curvature,
+            };
+            (aim, None)
         } else if waiting_for_plan {
             // The new model reaches controlsd before the asynchronous MPC.
             // Use only the current prediction, with normal rate limiting.
@@ -648,6 +668,12 @@ impl Controls {
     }
 }
 
+/// `ParallaxLaneAssist`: on unless the driver switched it off.
+fn lane_assist_on(params: &mut impl Parameters) -> bool {
+    let value = params.string("ParallaxLaneAssist").ok().flatten();
+    value.as_deref() != Some("0")
+}
+
 fn parallax_allowed(input: &Inputs, px: crate::inputs::Parallax) -> bool {
     let car = &input.car;
     let m = &input.model;
@@ -749,6 +775,21 @@ fn policy_allowed(input: &Inputs) -> bool {
 mod tests {
     use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Grid8Profile, Inputs};
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn lane_assist_is_off_only_at_zero() {
+        let root = std::env::temp_dir().join(format!("lane-assist-{}", std::process::id()));
+        let mut params = openpilot_params::Params::open(&root, "d").unwrap();
+        let missing = super::lane_assist_on(&mut params);
+        let values = [&b"0"[..], b"1", b"", b"\xff"].map(|value| {
+            params.put("ParallaxLaneAssist", value).unwrap();
+            super::lane_assist_on(&mut params)
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(missing);
+        assert_eq!(values, [false, true, true, true]);
+    }
 
     #[test]
     fn parallax_cannot_cross_a_driver_override_or_model_handoff() {

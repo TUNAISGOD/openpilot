@@ -104,7 +104,8 @@ pub struct CcncInput {
     pub hdp_icon: bool,
     pub traffic_background: bool,
     pub traffic_state: i16,
-    pub desired_distance: f64,
+    /// The driver's gap at this speed (m), with or without a lead.
+    pub reference_gap: Option<f64>,
     pub alert_type: String,
     pub visual_alert: bool,
     pub lat_hud: u8,

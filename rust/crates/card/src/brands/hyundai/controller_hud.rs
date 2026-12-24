@@ -3,10 +3,12 @@ use super::{
     controller_settings::Settings, lead, state::State, Error,
 };
 use openpilot_cereal::car_capnp::{car_control, car_state};
+use openpilot_ui_core::follow_gap::GapSettings;
 
 pub fn input(
     input: (car_control::Reader<'_>, &State, &Model),
     context: (&Settings, &Command, u32, i32, (bool, bool, bool)),
+    follow_gap: &GapSettings,
 ) -> Result<HudInput, Error> {
     let (cc, state, model) = input;
     let (settings, command, frame, lane_check, (cluster_display, traffic_background, hdp_icon)) =
@@ -51,12 +53,16 @@ pub fn input(
         blinker: [cs.get_left_blinker(), cs.get_right_blinker()],
         desire: model.desire,
         standstill: cs.get_standstill(),
+        park: cs.get_gear_shifter()? == car_state::GearShifter::Park,
         ccnc: super::ccnc_display::CcncInput {
             display: cluster_display,
             hdp_icon,
             traffic_background,
             traffic_state: hud.get_traffic_state(),
-            desired_distance: f64::from(hud.get_desired_distance()),
+            reference_gap: follow_gap.reference_gap_m(
+                f64::from(cs.get_v_ego()),
+                Some(i64::from(hud.get_lead_distance_bars())).filter(|bars| *bars > 0),
+            ),
             visual_alert: hud.get_visual_alert()? != car_control::h_u_d_control::VisualAlert::None,
             alert_type: hud
                 .get_alert_type()

@@ -191,6 +191,11 @@ class RealtimeBroker:
       "ShowRadarInfo",
       "RadarLatFactor",
       "CustomSR",
+      "StopDistanceCarrot",
+      "TFollowGap1",
+      "TFollowGap2",
+      "TFollowGap3",
+      "TFollowGap4",
     )
     snapshot: dict[str, object] = {}
     for name in names:

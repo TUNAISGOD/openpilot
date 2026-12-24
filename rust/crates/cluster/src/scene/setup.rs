@@ -41,7 +41,14 @@ pub(super) fn setup(input: &ClusterUiState, theme: &ClusterTheme) -> SceneSetup 
         4.6,
     );
     let scale = longitudinal_render_distance_scale(input);
-    let (state, raw_corner_active) = display_state(input, width);
+    // Parked, only the ego car is drawn. Cleared here so that boxes, points,
+    // path blockers and the road span all follow.
+    let parked = input.is_park_gear().then(|| ClusterUiState {
+        detected_vehicles: Vec::new(),
+        radar_points: Vec::new(),
+        ..input.clone()
+    });
+    let (state, raw_corner_active) = display_state(parked.as_ref().unwrap_or(input), width);
     let anchor = ego_anchor_x_m(&state, width);
     let camera = scene_camera(&state, width, anchor);
     let radar_points = radar_vehicle_points(&state, width);

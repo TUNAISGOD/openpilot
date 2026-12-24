@@ -16,6 +16,7 @@ use super::{
 };
 use openpilot_can::Frame;
 use openpilot_cereal::car_capnp::{car_control, car_state};
+use openpilot_ui_core::follow_gap::GapSettings;
 use std::collections::BTreeMap;
 
 pub fn messages(
@@ -172,6 +173,14 @@ pub fn messages(
                 super::parameters::setting_int(&state.settings, "CcncTrafficBackground")? > 0,
                 super::parameters::setting_int(&state.settings, "CcncHdpIcon")? > 0,
             );
+            if c.ccnc_keys.0 {
+                // Only a displayed distance: an unreadable value keeps its default.
+                c.follow_gap = GapSettings::read(|key| {
+                    super::parameters::setting_int(&state.settings, key)
+                        .ok()
+                        .map(f64::from)
+                });
+            }
             c.front_radar_side = u8::try_from(
                 super::parameters::setting_int(&state.settings, "CcncFrontRadarSide")?.clamp(0, 2),
             )
@@ -213,6 +222,7 @@ pub fn messages(
             hud: controller_hud::input(
                 (cc, state, model),
                 (&c.settings, command, c.frame, c.lane_check, c.ccnc_keys),
+                &c.follow_gap,
             )?,
             main_mode: state.main_mode,
             acc_mode: state.acc_mode,

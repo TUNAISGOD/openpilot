@@ -106,6 +106,8 @@ impl LaneAssist {
         self.accel = 0.;
     }
 
+    /// `on` is the driver's switch (`ParallaxLaneAssist`). Off, the
+    /// correction fades out and the selected steering stays.
     pub(crate) fn steering_targets(
         &mut self,
         input: &Inputs,
@@ -113,6 +115,7 @@ impl LaneAssist {
         admitted: Option<Parallax>,
         noo: Option<Noo>,
         measured: f64,
+        on: bool,
     ) -> (f64, Option<f64>) {
         let m = &input.model;
         let car = &input.car;
@@ -160,7 +163,7 @@ impl LaneAssist {
             self.channel = Some(channel);
         }
         if new_frame {
-            self.update(lane, car.speed);
+            self.update(lane, car.speed, on);
             if !car.blinker {
                 self.hold = self.hold.saturating_sub(1);
             }
@@ -171,10 +174,11 @@ impl LaneAssist {
         (base, direct.map(|k| (k + delta).clamp(-0.2, 0.2)))
     }
 
-    fn update(&mut self, lane: Lane, speed: f64) {
+    fn update(&mut self, lane: Lane, speed: f64, on: bool) {
         let mut target = 0.;
         let error = lane.offset + lane.heading * speed * 2.5;
-        if self.hold == 0
+        if on
+            && self.hold == 0
             && speed > MIN_SPEED
             && error.is_finite()
             && lane.offset.abs() <= 1.5
@@ -254,10 +258,10 @@ mod tests {
         let px = i.model.parallax;
         let noo = i.model.noo;
         let raw = i.model.steering_targets(px, noo, 0.);
-        let corrected = a.steering_targets(i, true, px, noo, 0.);
+        let corrected = a.steering_targets(i, true, px, noo, 0., true);
         assert_eq!(raw.0, corrected.0);
         for _ in 1..5 {
-            assert_eq!(a.steering_targets(i, true, px, noo, 0.), corrected);
+            assert_eq!(a.steering_targets(i, true, px, noo, 0., true), corrected);
         }
         (corrected.1.unwrap_or_default() - raw.1.unwrap_or_default()) * i.car.speed.powi(2)
     }
@@ -347,6 +351,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_off_fades_the_correction_but_not_the_steering() {
+        let mut i = sample();
+        let mut a = LaneAssist::default();
+        for _ in 0..100 {
+            tick(&mut a, &mut i);
+        }
+        let px = i.model.parallax;
+        let mut off = |i: &mut Inputs, on| {
+            i.model.frame_id += 1;
+            i.model_time += 50_000_000;
+            let k = a.steering_targets(i, true, px, None, 0., on).1.unwrap();
+            (k, a.weight)
+        };
+        let mut last = 0.001 + 0.15 / 900.;
+        for frame in 1..=10 {
+            let (k, weight) = off(&mut i, false);
+            assert!((weight - (1. - f64::from(frame) / 10.)).abs() < 1e-9);
+            assert!((0.001..last).contains(&k));
+            last = k;
+        }
+        for _ in 0..100 {
+            assert_eq!(off(&mut i, false), (0.001, 0.));
+        }
+        // Back on, it fades in again over two seconds.
+        assert_eq!(off(&mut i, true).1, 1. / 40.);
+        // Every hard cutoff still ends it at once, on or off.
+        i.car.steering_pressed = true;
+        assert_eq!(off(&mut i, false), (0.001, 0.));
+    }
+
+    #[test]
     fn loss_of_authority_clears_even_the_current_cached_frame() {
         for veto in 0..=7 {
             let mut i = sample();
@@ -364,7 +399,7 @@ mod tests {
                 _ => {}
             }
             assert_eq!(
-                a.steering_targets(&i, veto != 7, px, None, 0.),
+                a.steering_targets(&i, veto != 7, px, None, 0., true),
                 i.model.steering_targets(px, None, 0.)
             );
             assert_eq!((a.accel, a.weight), (0., 0.));
@@ -390,7 +425,7 @@ mod tests {
         assert_eq!(px.unwrap().curvature, 0.001);
         assert_eq!(i.model.noo.unwrap().steering, Some(0.004));
         assert_eq!(
-            a.steering_targets(&i, true, px, None, 0.),
+            a.steering_targets(&i, true, px, None, 0., true),
             (0., Some(0.001))
         );
         assert!(tick(&mut a, &mut i) > 0.);
@@ -400,7 +435,7 @@ mod tests {
         i.model.noo_map = Some(NooValidity::default());
         assert_eq!(tick(&mut a, &mut i), 0.);
         assert_eq!(
-            a.steering_targets(&i, true, None, None, -0.008),
+            a.steering_targets(&i, true, None, None, -0.008, true),
             (-0.008, Some(-0.008))
         );
     }

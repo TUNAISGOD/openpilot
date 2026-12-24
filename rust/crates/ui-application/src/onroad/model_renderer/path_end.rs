@@ -11,12 +11,14 @@ impl ModelRenderer {
         if line.is_empty() {
             return Ok(());
         }
-        let lead_one = if input.valid("radarState")? {
+        let parked = input.parked();
+        let radar = !parked && input.valid("radarState")?;
+        let lead_one = if radar {
             Some(input.radar.get_lead_one()?)
         } else {
             None
         };
-        let lead_two = if input.valid("radarState")? {
+        let lead_two = if radar {
             Some(input.radar.get_lead_two()?)
         } else {
             None
@@ -34,7 +36,7 @@ impl ModelRenderer {
         let mut y = f64::from(line[idx].0[1]);
         let mut z = f64::from(line[idx].0[2]);
         let vision = input.model.get_leads_v3()?;
-        c.vision_distance = if !vision.is_empty() && vision.get(0).get_prob() > 0.5 {
+        c.vision_distance = if !parked && !vision.is_empty() && vision.get(0).get_prob() > 0.5 {
             let xs = vision.get(0).get_x()?;
             if xs.is_empty() {
                 return Err(Error::Contract("vision lead position missing"));
@@ -79,7 +81,18 @@ impl ModelRenderer {
             c.path_width = integer(c.filtered_width)?;
         }
         c.t_follow = f64::from(input.longitudinal.get_t_follow());
-        c.follow_distance = f64::from(input.longitudinal.get_desired_distance());
+        // The driver's gap for the current speed, not the planner's
+        // `desiredDistance`, which is zero without a lead and moves with the
+        // lead's speed.
+        let gap = input.selfdrive.get_personality().ok();
+        c.follow_distance = if parked {
+            0.
+        } else {
+            self.settings
+                .follow_gap
+                .reference_gap_m(c.speed, gap.map(|gap| i64::from(u16::from(gap)) + 1))
+                .unwrap_or(0.)
+        };
         let point = line[index(line, c.follow_distance)].0;
         c.follow_left = projection.point(SamplePoint([
             c.follow_distance,

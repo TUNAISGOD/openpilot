@@ -9,7 +9,7 @@ use std::{
 use tokio::sync::watch;
 
 const SERVICES: [&str; 3] = ["selfdriveState", "navInstructionCarrot", "navRoute"];
-const PARAMS: [&str; 15] = [
+const PARAMS: [&str; 20] = [
     "IsMetric",
     "LongitudinalPersonality",
     "ShowDateTime",
@@ -25,6 +25,11 @@ const PARAMS: [&str; 15] = [
     "ShowRadarInfo",
     "RadarLatFactor",
     "CustomSR",
+    "StopDistanceCarrot",
+    "TFollowGap1",
+    "TFollowGap2",
+    "TFollowGap3",
+    "TFollowGap4",
 ];
 pub(super) struct Broker {
     sm: SubMaster,
