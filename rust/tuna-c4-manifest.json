@@ -1,8 +1,8 @@
 {
   "agnos_version": "20.8-carrot-bt1",
   "archive": {
-    "sha256": "dff610e1cc8aca36f5e0f20c8d082f5ad23508995c438099ba678dd2acb7d642",
-    "size": 262330242
+    "sha256": "3df68bf23eb728efff98458b095ab7310f784f6b618414c5dafc7dc84e70891b",
+    "size": 262354087
   },
   "binaries": {
     "bridge": {
@@ -58,8 +58,8 @@
       "size": 17038768
     },
     "openpilot-carrot-command": {
-      "sha256": "ae0e47d5de9e73528a873eabb3d7c4c66ce7ce369453e1fd7f42071aa1a4146c",
-      "size": 1974888
+      "sha256": "2e1cb0c259ecd903a520405354a3e2e28ba56040f55306b499edcfdc7f3fd96f",
+      "size": 1972656
     },
     "openpilot-carrot-man": {
       "sha256": "5eb936f8d4308f116c267700f65f602255e3be487f1cb41d23305f3c3011444c",
@@ -74,8 +74,8 @@
       "size": 5874976
     },
     "openpilot-carrot-server": {
-      "sha256": "58f2cb0c88bc8d8ed6f1b2f8bb50a72c54130191de146fd01d1a11e5c966ee79",
-      "size": 34977408
+      "sha256": "d177598e0792cc347855864078d17e93b2dc4639863f899f46b5895caf71c33a",
+      "size": 35016704
     },
     "openpilot-carrot-web-watchdog": {
       "sha256": "e3914f8c842ded6287477b70bc9d81949792f8a6e68a382ea5640f28ddb1e99f",
@@ -338,8 +338,8 @@
       "size": 5969360
     },
     "openpilot-vision-test": {
-      "sha256": "8c78a2d681422a72c9bf675499fca4f3ccc7c09682c009d965d8f6e8ebced3e8",
-      "size": 1623752
+      "sha256": "3fe4984b901fe525e120a352a7ce7170eba9858c5e8a500202297123d0c2b4c8",
+      "size": 1621776
     },
     "openpilot-webcam": {
       "sha256": "e06312607b4308ccabf94a4830570304c59cb07f1942d77345f89ce0fae4e3a4",
@@ -469,10 +469,10 @@
       },
       "openpilot-carrot-command": {
         "asset": "tuna-c4-openpilot-carrot-command.xz",
-        "raw_sha256": "ae0e47d5de9e73528a873eabb3d7c4c66ce7ce369453e1fd7f42071aa1a4146c",
-        "raw_size": 1974888,
-        "sha256": "5f14d832e5d1b7377eaa57667eba06252e185b80a284d7ebf5edccfee27f5c52",
-        "size": 496684
+        "raw_sha256": "2e1cb0c259ecd903a520405354a3e2e28ba56040f55306b499edcfdc7f3fd96f",
+        "raw_size": 1972656,
+        "sha256": "5ca200115a355bd40b84bca102b888fa76668aa23f88cf9e40d4fecbec8d1b54",
+        "size": 495852
       },
       "openpilot-carrot-man": {
         "asset": "tuna-c4-openpilot-carrot-man.xz",
@@ -497,10 +497,10 @@
       },
       "openpilot-carrot-server": {
         "asset": "tuna-c4-openpilot-carrot-server.xz",
-        "raw_sha256": "58f2cb0c88bc8d8ed6f1b2f8bb50a72c54130191de146fd01d1a11e5c966ee79",
-        "raw_size": 34977408,
-        "sha256": "7c5c8044ebb4a0230d346a8cbd0f6b1ad83367badcd7a2d9725b172d13fcbfb0",
-        "size": 7554184
+        "raw_sha256": "d177598e0792cc347855864078d17e93b2dc4639863f899f46b5895caf71c33a",
+        "raw_size": 35016704,
+        "sha256": "b56e2c2826bcd35353b49cabc6a840dd51fd090223d429efc52616db3bfe10e9",
+        "size": 7579304
       },
       "openpilot-carrot-web-watchdog": {
         "asset": "tuna-c4-openpilot-carrot-web-watchdog.xz",
@@ -959,10 +959,10 @@
       },
       "openpilot-vision-test": {
         "asset": "tuna-c4-openpilot-vision-test.xz",
-        "raw_sha256": "8c78a2d681422a72c9bf675499fca4f3ccc7c09682c009d965d8f6e8ebced3e8",
-        "raw_size": 1623752,
-        "sha256": "be22b3543370e3b7d238f41a95b493e1b0b709f82afb992d856994131800c5fa",
-        "size": 406076
+        "raw_sha256": "3fe4984b901fe525e120a352a7ce7170eba9858c5e8a500202297123d0c2b4c8",
+        "raw_size": 1621776,
+        "sha256": "0e0445043d64208a28456ff4d297428584f12690da2a7a7da2b723c95511bf00",
+        "size": 406744
       },
       "openpilot-webcam": {
         "asset": "tuna-c4-openpilot-webcam.xz",
@@ -1016,7 +1016,7 @@
     }
   },
   "schema": 1,
-  "source_commit": "e76b19bf1edccb55ca665079c6a0474a63708ed1",
+  "source_commit": "2f2b7a98b10a3ef1fb9e4549c03aa6c7174797e5",
   "target": "aarch64-unknown-linux-gnu",
-  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-e76b19bf1edccb55ca665079c6a0474a63708ed1/tuna-c4.tar.gz"
+  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-2f2b7a98b10a3ef1fb9e4549c03aa6c7174797e5/tuna-c4.tar.gz"
 }
