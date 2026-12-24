@@ -1,8 +1,8 @@
 {
   "agnos_version": "20.8-carrot-bt1",
   "archive": {
-    "sha256": "ad4bf31ffb9bc468d9d281d9f40a89ce6534c1274d934007eb2b2f71851f836d",
-    "size": 262331681
+    "sha256": "dff610e1cc8aca36f5e0f20c8d082f5ad23508995c438099ba678dd2acb7d642",
+    "size": 262330242
   },
   "binaries": {
     "bridge": {
@@ -26,8 +26,8 @@
       "size": 4453552
     },
     "openpilot-agnos-updater": {
-      "sha256": "572f95163641da5bbc9c751587da82492325381a548bb04c558dfbb929f75a1c",
-      "size": 12939400
+      "sha256": "72436319a7888ea1f86d22206d2925e43655723fdaac3e0d55178018da20c90e",
+      "size": 12942752
     },
     "openpilot-athenad": {
       "sha256": "a0be9d7e176613acd70aa2d1bf4fd3220111548112f242d73ffda7012c444268",
@@ -98,12 +98,12 @@
       "size": 1149920
     },
     "openpilot-cluster": {
-      "sha256": "bbcfe9d9dd82636e40d0ad6eca5209d1dfacd13be4ef306d9f96e69296288da7",
-      "size": 22226936
+      "sha256": "f5e6f964d1e966fc8cbd5f6b4b401909a6112287b83909cc3dda292926b35925",
+      "size": 22227896
     },
     "openpilot-cluster-autorun": {
-      "sha256": "4e60daee2e1013bbddec1c050baba4d4a7e7b5722743ed2ef58c7cc0b968a46c",
-      "size": 22161952
+      "sha256": "bc4a69c73a7b55a98cbbfd35fec560bfa1abf60583a9591be4706c19a137b884",
+      "size": 22228840
     },
     "openpilot-controlsd": {
       "sha256": "ad8ca551786e0adbb636d2d199005b3c64eea4dc47cfd2b87c11af6a91b915c7",
@@ -310,8 +310,8 @@
       "size": 6744248
     },
     "openpilot-ui": {
-      "sha256": "1941a12103419078482aa95967d83a0e743ddf93a7b2a509833729236bc35d24",
-      "size": 25778960
+      "sha256": "3b2878b51079e85a3874cd37a812e7c85ce2444ec2f9e1435c5b0f06483df2f5",
+      "size": 25717296
     },
     "openpilot-updated": {
       "sha256": "5b87975a4ad32126f7e7ee0cda42f6938270ddbb176eb45925f32b35379b1748",
@@ -413,10 +413,10 @@
       },
       "openpilot-agnos-updater": {
         "asset": "tuna-c4-openpilot-agnos-updater.xz",
-        "raw_sha256": "572f95163641da5bbc9c751587da82492325381a548bb04c558dfbb929f75a1c",
-        "raw_size": 12939400,
-        "sha256": "483925cf0ceb5a11c0eea08c5d8d4d8442a2b4b4edc7ab33da580c519365e42c",
-        "size": 3244208
+        "raw_sha256": "72436319a7888ea1f86d22206d2925e43655723fdaac3e0d55178018da20c90e",
+        "raw_size": 12942752,
+        "sha256": "dd33f8ab4c86f72e1631d0843e9e0bcec15918cf56b9d14e97c8ca286a02846f",
+        "size": 3244404
       },
       "openpilot-athenad": {
         "asset": "tuna-c4-openpilot-athenad.xz",
@@ -539,17 +539,17 @@
       },
       "openpilot-cluster": {
         "asset": "tuna-c4-openpilot-cluster.xz",
-        "raw_sha256": "bbcfe9d9dd82636e40d0ad6eca5209d1dfacd13be4ef306d9f96e69296288da7",
-        "raw_size": 22226936,
-        "sha256": "3aab096ad430e1c926764ae2ab037fee05fa8ff9f29bc4c88629a1542133e50f",
-        "size": 4924856
+        "raw_sha256": "f5e6f964d1e966fc8cbd5f6b4b401909a6112287b83909cc3dda292926b35925",
+        "raw_size": 22227896,
+        "sha256": "d7270b08726304ca579219495d0f2d4368e4bfffcf01116d6b1ddbb973efee16",
+        "size": 4924216
       },
       "openpilot-cluster-autorun": {
         "asset": "tuna-c4-openpilot-cluster-autorun.xz",
-        "raw_sha256": "4e60daee2e1013bbddec1c050baba4d4a7e7b5722743ed2ef58c7cc0b968a46c",
-        "raw_size": 22161952,
-        "sha256": "b9730ff889d06c744955577f8f562f76ae9049831f705302ff3be7de4d2f059d",
-        "size": 4925460
+        "raw_sha256": "bc4a69c73a7b55a98cbbfd35fec560bfa1abf60583a9591be4706c19a137b884",
+        "raw_size": 22228840,
+        "sha256": "da252049964ae59b04b3fb91e32074f661e7f4c1ca93cf5e4470b892bf844ae5",
+        "size": 4927232
       },
       "openpilot-controlsd": {
         "asset": "tuna-c4-openpilot-controlsd.xz",
@@ -910,10 +910,10 @@
       },
       "openpilot-ui": {
         "asset": "tuna-c4-openpilot-ui.xz",
-        "raw_sha256": "1941a12103419078482aa95967d83a0e743ddf93a7b2a509833729236bc35d24",
-        "raw_size": 25778960,
-        "sha256": "7e668359c0e4a94ae3836363656ab125d28af3746dfc3dbe0921f0ff3058ea25",
-        "size": 5588852
+        "raw_sha256": "3b2878b51079e85a3874cd37a812e7c85ce2444ec2f9e1435c5b0f06483df2f5",
+        "raw_size": 25717296,
+        "sha256": "ad32a4e5e23f92ce768f416a486def213815b32eb1ff39096a112291cac1b4a8",
+        "size": 5585972
       },
       "openpilot-updated": {
         "asset": "tuna-c4-openpilot-updated.xz",
@@ -1016,7 +1016,7 @@
     }
   },
   "schema": 1,
-  "source_commit": "848658b4173d25340bfe24f2ec586d656162659e",
+  "source_commit": "1f186a7b175d2cd9f829bcffc23cf2362a26ac4d",
   "target": "aarch64-unknown-linux-gnu",
-  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-848658b4173d25340bfe24f2ec586d656162659e/tuna-c4.tar.gz"
+  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-1f186a7b175d2cd9f829bcffc23cf2362a26ac4d/tuna-c4.tar.gz"
 }
