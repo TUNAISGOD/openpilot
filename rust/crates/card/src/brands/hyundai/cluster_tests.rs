@@ -161,6 +161,10 @@ fn lead(distance: f64) -> Lead {
 
 /// The last display frames after 0.4 s, and the bytes of every other frame.
 fn run(case: Case) -> (Values, Values, Vec<Frame>) {
+    run_with_plan(case, |_| 0.)
+}
+
+fn run_with_plan(case: Case, desired: fn(u32) -> f32) -> (Values, Values, Vec<Frame>) {
     let root = tempfile::tempdir().unwrap();
     let settings = Params::open(root.path(), "d").unwrap();
     for (key, value) in case.settings {
@@ -239,6 +243,12 @@ fn run(case: Case) -> (Values, Values, Vec<Frame>) {
     let mut others = Vec::new();
     for frame in 0..40 {
         controller.frame = frame;
+        control
+            .get_root::<car_control::Builder<'_>>()
+            .unwrap()
+            .get_hud_control()
+            .unwrap()
+            .set_desired_distance(desired(frame));
         let now = u64::from(frame) * 10_000_000;
         let cc = control
             .get_root_as_reader::<car_control::Reader<'_>>()
@@ -271,6 +281,13 @@ fn run(case: Case) -> (Values, Values, Vec<Frame>) {
         }
     }
     (hud.unwrap(), cars.unwrap(), others)
+}
+
+fn bytes(frames: Vec<Frame>) -> Vec<(u32, u8, Vec<u8>)> {
+    frames
+        .into_iter()
+        .map(|frame| (frame.address, frame.bus, frame.data))
+        .collect()
 }
 
 fn changed(left: &Values, right: &Values) -> Vec<String> {
@@ -313,6 +330,61 @@ fn cars_and_the_target_gap_stay_in_every_gear_but_park() {
             assert_eq!((cars["FF_DETECT"], cars["LF_DETECT"]), (0., 0.));
             assert_ne!(cars["RF_DETECT"], 0.);
         }
+    }
+}
+
+#[test]
+fn only_the_displayed_target_moves_when_the_plan_changes() {
+    for enabled in [false, true] {
+        let case = Case {
+            enabled,
+            main: enabled,
+            ..DRIVING
+        };
+        let color = if enabled { 1. } else { 3. };
+        let (hud, cars, other) = run_with_plan(case, |_| 48.);
+        assert_eq!((hud["TARGET"], hud["TARGET_DISTANCE"]), (color, 48.));
+        // The final 0x161 is at 350 ms. Only one 50 ms step toward the cut-in.
+        let (cut, cut_cars, cut_other) =
+            run_with_plan(case, |frame| if frame < 35 { 48. } else { 12. });
+        assert!((cut["TARGET_DISTANCE"] - 47.2).abs() < 1e-6);
+        assert_eq!(cut["TARGET"], color);
+        assert_eq!(cars, cut_cars);
+        assert_eq!(bytes(other), bytes(cut_other));
+        let (drop, _, _) = run_with_plan(case, |frame| if frame < 25 { 48. } else { 0. });
+        assert_eq!(drop["TARGET_DISTANCE"], 48.);
+        let (alone, _, _) = run_with_plan(
+            Case {
+                leads: false,
+                ..case
+            },
+            |_| 48.,
+        );
+        assert_eq!(alone["TARGET_DISTANCE"], 36.);
+    }
+}
+
+#[test]
+fn disabling_the_display_or_parking_ignores_the_plan() {
+    for case in [
+        PARKED,
+        Case {
+            settings: DISPLAY_OFF,
+            ..DRIVING
+        },
+        Case {
+            settings: DISPLAY_OFF,
+            enabled: true,
+            main: true,
+            ..DRIVING
+        },
+    ] {
+        let (hud, cars, other) = run(case);
+        let (hud_plan, cars_plan, other_plan) = run_with_plan(case, |_| 99.);
+        assert_eq!(
+            (hud, cars, bytes(other)),
+            (hud_plan, cars_plan, bytes(other_plan))
+        );
     }
 }
 
@@ -457,18 +529,15 @@ fn no_other_can_frame_depends_on_the_cluster_display() {
                 main: enabled,
                 ..DRIVING
             };
-            let (_, _, on) = run(case);
-            let (_, _, off) = run(Case {
-                settings: DISPLAY_OFF,
-                ..case
-            });
+            let (_, _, on) = run_with_plan(case, |_| 57.);
+            let (_, _, off) = run_with_plan(
+                Case {
+                    settings: DISPLAY_OFF,
+                    ..case
+                },
+                |_| 57.,
+            );
             assert!(on.iter().any(|frame| frame.address == 0x1a0), "SCC_CONTROL");
-            let bytes = |frames: Vec<Frame>| -> Vec<_> {
-                frames
-                    .into_iter()
-                    .map(|frame| (frame.address, frame.bus, frame.data))
-                    .collect()
-            };
             assert_eq!(bytes(on), bytes(off));
         }
     }

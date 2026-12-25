@@ -12,6 +12,16 @@ impl Projection {
         let car = Data(car);
         let speed = self.movement(car);
         self.dashboard(car, time);
+        // Live and route replay both use the car frame's monotonic clock.
+        // Topics can arrive slightly ahead of the car in a single poll.
+        let fresh = |stamp: f64| (time - stamp).abs() <= 0.5;
+        let desired = self.state.longitudinal_desired_distance_m.filter(|_| {
+            self.gap_lead_time.is_some_and(fresh) && self.gap_plan_time.is_some_and(fresh)
+        });
+        let bars = self.state.cruise_gap.filter(|_| !self.state.is_park_gear());
+        let gap_speed = car.field("vEgo").float().unwrap_or(f64::NAN);
+        let target = self.state.follow_gap.target(gap_speed, bars, desired);
+        self.state.display_gap_m = self.gap_marker.update(time, target);
         self.state.left_signal = car.flag("leftBlinker", false);
         self.state.right_signal = car.flag("rightBlinker", false);
         self.state.left_blindspot = car.flag("leftBlindspot", false);

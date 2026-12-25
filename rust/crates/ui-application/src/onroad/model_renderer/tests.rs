@@ -108,6 +108,12 @@ const GEARS: [GearShifter; 3] = [
 /// The large screen after one frame of `drive`.
 fn render(drive: Drive) -> (ModelRenderer, Recorder) {
     let rig = Rig::new(true);
+    let mut renderer = renderer_for(&rig);
+    let draw = render_into(&rig, &mut renderer, drive);
+    (renderer, draw)
+}
+
+fn renderer_for(rig: &Rig) -> ModelRenderer {
     let mut renderer = ModelRenderer::new(rig.context.clone()).unwrap();
     renderer.widget.rect = Rect {
         x: 0.,
@@ -116,6 +122,10 @@ fn render(drive: Drive) -> (ModelRenderer, Recorder) {
         height: 1080.,
     };
     renderer.set_transform([[1080., 1000., 0.], [540., 0., 1000.], [1., 0., 0.]]);
+    renderer
+}
+
+fn render_into(rig: &Rig, renderer: &mut ModelRenderer, drive: Drive) -> Recorder {
     rig.publish(&drive);
     let mut draw = Recorder::default();
     let frame = Frame {
@@ -134,7 +144,7 @@ fn render(drive: Drive) -> (ModelRenderer, Recorder) {
         show_touches: false,
     };
     renderer.render_model(&frame, &mut draw).unwrap();
-    (renderer, draw)
+    draw
 }
 /// Label and screen width of the following-gap line. A 2 m line drawn at
 /// distance `d` spans `2 * 1000 / d` pixels.
@@ -155,6 +165,15 @@ fn assert_gap(drive: Drive, label: &str, gap: f32) {
 }
 
 #[test]
+fn gap_line_moves_continuously_on_a_curve_or_slope_and_holds_the_end() {
+    use super::{path_end::marker_position, points::ModelPoint};
+    let line = [ModelPoint([12., 1., -2.]), ModelPoint([20., 5., 0.])];
+    assert_eq!(marker_position(&line, 4.), [1., -2.]);
+    assert_eq!(marker_position(&line, 14.), [2., -1.5]);
+    assert_eq!(marker_position(&line, 26.), [5., 0.]);
+}
+
+#[test]
 fn the_reference_gap_is_drawn_without_a_lead_in_any_cruise_state() {
     for enabled in [false, true] {
         for gear in GEARS {
@@ -170,7 +189,7 @@ fn the_reference_gap_is_drawn_without_a_lead_in_any_cruise_state() {
 }
 
 #[test]
-fn a_lead_does_not_move_the_reference_gap() {
+fn a_lead_uses_the_planner_gap_independent_of_lead_position() {
     for lead in [(12., 20.), (36., 28.), (60., 5.)] {
         assert_gap(
             Drive {
@@ -179,10 +198,61 @@ fn a_lead_does_not_move_the_reference_gap() {
                 lead: Some(lead),
                 ..Default::default()
             },
-            "36 m",
-            36.,
+            "17 m",
+            17.3,
         );
     }
+    assert_gap(
+        Drive {
+            desired_distance: 70.,
+            ..Default::default()
+        },
+        "36 m",
+        36.,
+    );
+    assert_gap(
+        Drive {
+            desired_distance: 24.,
+            lead: Some((15., 10.)),
+            ..Default::default()
+        },
+        "24 m",
+        24.,
+    );
+}
+
+#[test]
+fn line_and_label_follow_the_same_filtered_gap_and_reset_in_park() {
+    let rig = Rig::new(true);
+    let mut renderer = renderer_for(&rig);
+    let drive = Drive {
+        lead: Some((60., 22.)),
+        desired_distance: 50.,
+        ..Default::default()
+    };
+    render_into(&rig, &mut renderer, drive);
+    let cut = Drive {
+        lead: Some((13., 20.)),
+        desired_distance: 15.,
+        ..drive
+    };
+    let draw = render_into(&rig, &mut renderer, cut);
+    let (label, width) = follow_line(&draw).unwrap();
+    assert_eq!(label, "49 m");
+    assert!((width - 2000. / 49.2).abs() < 0.01);
+    let lost = render_into(&rig, &mut renderer, Drive { lead: None, ..cut });
+    assert_eq!(follow_line(&lost), Some((label, width)));
+    let parked = render_into(
+        &rig,
+        &mut renderer,
+        Drive {
+            gear: GearShifter::Park,
+            ..cut
+        },
+    );
+    assert_eq!(follow_line(&parked), None);
+    let again = render_into(&rig, &mut renderer, cut);
+    assert_eq!(follow_line(&again).unwrap().0, "15 m");
 }
 
 #[test]

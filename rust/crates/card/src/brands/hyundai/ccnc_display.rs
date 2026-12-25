@@ -4,6 +4,7 @@
 //! the items gated on them. Evidence and per-value cluster tests are in
 //! carrot's comments; the values below are copied unchanged.
 use super::{wire::Values, Error};
+use openpilot_ui_core::follow_gap::{GapSmoother, GapTarget};
 
 /// 0x161 LANELINE_*: draws nothing on the IONIQ 5 PE cluster (not a DBC value).
 pub const LANE_LINE_UNSEEN: f64 = 14.;
@@ -104,8 +105,9 @@ pub struct CcncInput {
     pub hdp_icon: bool,
     pub traffic_background: bool,
     pub traffic_state: i16,
-    /// The driver's gap at this speed (m), with or without a lead.
-    pub reference_gap: Option<f64>,
+    /// Only consumed by the 0x161 display frame.
+    pub gap_target: Option<GapTarget>,
+    pub now_s: f64,
     pub alert_type: String,
     pub visual_alert: bool,
     pub lat_hud: u8,
@@ -130,6 +132,7 @@ impl CcncInput {
 /// The state carrot keeps on `create_ccnc_messages` and its helpers.
 #[derive(Debug, Default)]
 pub struct CcncDisplay {
+    pub(super) gap_marker: GapSmoother,
     lane_unseen: [(bool, Option<u32>); 2],
     traffic_last: i16,
     green_until: u32,

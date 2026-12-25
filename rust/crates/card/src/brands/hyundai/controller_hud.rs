@@ -9,6 +9,7 @@ pub fn input(
     input: (car_control::Reader<'_>, &State, &Model),
     context: (&Settings, &Command, u32, i32, (bool, bool, bool)),
     follow_gap: &GapSettings,
+    monotonic_ns: u64,
 ) -> Result<HudInput, Error> {
     let (cc, state, model) = input;
     let (settings, command, frame, lane_check, (cluster_display, traffic_background, hdp_icon)) =
@@ -59,9 +60,11 @@ pub fn input(
             hdp_icon,
             traffic_background,
             traffic_state: hud.get_traffic_state(),
-            reference_gap: follow_gap.reference_gap_m(
+            now_s: std::time::Duration::from_nanos(monotonic_ns).as_secs_f64(),
+            gap_target: follow_gap.target(
                 f64::from(cs.get_v_ego()),
                 Some(i64::from(hud.get_lead_distance_bars())).filter(|bars| *bars > 0),
+                display.map(|_| f64::from(hud.get_desired_distance())),
             ),
             visual_alert: hud.get_visual_alert()? != car_control::h_u_d_control::VisualAlert::None,
             alert_type: hud

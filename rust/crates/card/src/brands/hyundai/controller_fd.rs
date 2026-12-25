@@ -223,6 +223,7 @@ pub fn messages(
                 (cc, state, model),
                 (&c.settings, command, c.frame, c.lane_check, c.ccnc_keys),
                 &c.follow_gap,
+                display.monotonic_ns,
             )?,
             main_mode: state.main_mode,
             acc_mode: state.acc_mode,

@@ -40,6 +40,7 @@ pub struct SceneStateKey {
     cruise_display_state: CruiseDisplayState,
     cruise_gap: Option<i64>,
     follow_gap: GapSettings,
+    display_gap_m: Option<f64>,
 }
 impl SceneStateKey {
     #[must_use]
@@ -86,6 +87,7 @@ impl SceneStateKey {
             cruise_display_state: state.cruise_display_state,
             cruise_gap: state.cruise_gap,
             follow_gap: state.follow_gap,
+            display_gap_m: super::cruise_follow_distance_marker_m(state),
         }
     }
     #[must_use]
@@ -152,10 +154,13 @@ impl SceneStateKey {
             && self.cruise_display_state.eq(&state.cruise_display_state)
             && self.cruise_gap.eq(&state.cruise_gap)
             && self.follow_gap.eq(&state.follow_gap)
+            && self
+                .display_gap_m
+                .eq(&super::cruise_follow_distance_marker_m(state))
     }
 }
 
-pub const SCENE_STATE_FIELDS: [&str; 39] = [
+pub const SCENE_STATE_FIELDS: [&str; 41] = [
     "speed_kph",
     "gear_text",
     "steering",
@@ -195,4 +200,6 @@ pub const SCENE_STATE_FIELDS: [&str; 39] = [
     "cruise_display_state",
     "cruise_gap",
     "follow_gap",
+    "display_gap_m",
+    "longitudinal_desired_distance_m",
 ];

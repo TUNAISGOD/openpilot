@@ -255,6 +255,7 @@ impl Navigation {
 #[cfg(test)]
 mod ev4_tests {
     use super::{Input, Navigation, Output, Values};
+    use crate::brands::hyundai::wire::values;
 
     fn input<'a>(segment: Option<&'a Values>, segment_ts: u64, hda_ts: u64) -> Input<'a> {
         Input {
@@ -345,6 +346,80 @@ mod ev4_tests {
             navigation.update_route(&next).expect("padding");
             assert_eq!(navigation.curve.route_state, state, "tucson {tucson}");
             assert_eq!(navigation.curve.route_active, active, "tucson {tucson}");
+        }
+    }
+
+    #[test]
+    fn tucson_padding_neither_clears_nor_renews_exit_intent() {
+        let route = segment([0, 0, 0x41, 0, 0, 0, 0, 0]);
+        let padding = segment([0xff; 8]);
+        let empty = segment([0; 8]);
+        let hda = values(&[("LinkClass", 1.), ("Frwinfo", 2.)]);
+        let start = 1_000_000_000;
+        let end = start + super::curve::ROUTE_TIMEOUT_NS as u64;
+        for (last, stamp) in [(&empty, end), (&padding, end + 1)] {
+            let mut nav = Navigation::with(false, false, 3., 1, false);
+            nav.tucson = true;
+            let mut first = input(Some(&route), start, start);
+            first.hda = Some(&hda);
+            first.blinkers = [false, true];
+            nav.update_events(&first, &mut Output::default(), false)
+                .unwrap();
+            nav.update_route(&input(Some(&padding), end, end)).unwrap();
+            assert_eq!(nav.curve.segment_timestamp, start);
+            assert_eq!(nav.curve.blinker_latch, Some((2, start)));
+            nav.update_route(&input(Some(last), stamp, stamp)).unwrap();
+            assert_eq!(nav.curve.route_state, 3);
+            assert!(nav.curve.blinker_latch.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_or_future_curve_inputs_cannot_seed_or_block_a_fresh_exit() {
+        let route = segment([0, 0, 0x41, 0, 0, 0, 0, 0]);
+        let hda = values(&[("LinkClass", 1.), ("Frwinfo", 2.)]);
+        let ramp = values(&[
+            ("PROSHORT_PROFILE_TYPE", 1.),
+            ("PROSHORT_PATH_INDEX", 9.),
+            ("PROSHORT_OFFSET", 110.),
+            ("PROSHORT_VALUE_0", 531.),
+        ]);
+        let taper = values(&[
+            ("PROSHORT_PROFILE_TYPE", 16.),
+            ("PROSHORT_PATH_INDEX", 8.),
+            ("PROSHORT_OFFSET", 100.),
+            ("PROSHORT_VALUE_0", 1.),
+        ]);
+        let stub = values(&[
+            ("STUB_PATH_INDEX", 8.),
+            ("STUB_OFFSET", 100.),
+            ("STUB_BRANCH_TYPE", 73.),
+            ("STUB_TURN_ANGLE", 30.),
+        ]);
+        let now = 4_000_000_000;
+        let oldest = now - super::curve::ROUTE_TIMEOUT_NS as u64;
+        let mut nav = Navigation::with(false, false, 3., 1, false);
+        let mut frame = input(Some(&route), now, now);
+        frame.hda = Some(&hda);
+        frame.blinkers = [false, true];
+        frame.ramp = Some(&ramp);
+        frame.ramp_4b0 = Some(&ramp);
+        frame.ramp_4b0_size = 8;
+        frame.proshort = Some(&taper);
+        frame.proshort_4b7 = Some(&taper);
+        frame.proshort_4b7_size = 8;
+        frame.stub = Some(&stub);
+        for stamp in [oldest - 1, now + 1, oldest] {
+            frame.ramp_timestamp = stamp;
+            frame.ramp_4b0_timestamp = stamp;
+            frame.proshort_timestamp = stamp;
+            frame.proshort_4b7_timestamp = stamp;
+            frame.stub_timestamp = stamp;
+            let mut out = Output::default();
+            nav.update_events(&frame, &mut out, false).unwrap();
+            assert_eq!(out.curve.is_ramp, stamp == oldest);
+            assert_eq!(nav.curve.ramp_curves.is_empty(), stamp != oldest);
+            assert_eq!(nav.curve.junctions.is_empty(), stamp != oldest);
         }
     }
 

@@ -29,9 +29,8 @@ const MS_TO_KPH: f64 = 3.6;
 /// off: the stock navigation sends the ramp curve 6-10 s after the driver
 /// signals (2026-12-12 drive), by which time the lever has self-cancelled.
 pub const BLINKER_LATCH_NS: u64 = 12_000_000_000;
-/// Without a turn signal the ramp curve may only pull the target down to
-/// this speed, so a through car on a controlled-access road loses at most
-/// the margin above it. The signal (or its latch) lifts the floor.
+/// On a ramp link, keep this floor until the driver signals the exit side.
+/// A mainline approach always requires the signal or its same-route latch.
 pub const PRE_ARM_FLOOR_KPH: f64 = 80.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -322,9 +321,12 @@ impl CurveState {
         self.curves.clear();
         self.ramp_curves.clear();
         self.junctions.clear();
+        self.blinker_latch = None;
     }
 
     pub fn apply_segment(&mut self, segment: &Segment, timestamp: u64) {
+        // A gap between ticks can hide an expiry even if the path ID is reused.
+        self.expire_route(timestamp);
         self.segment_timestamp = timestamp;
         let mut route = segment.route;
         let path_index = segment.path;
@@ -685,11 +687,14 @@ impl CurveState {
             // The driver signalled the exit side now or within the latch window.
             let ramp_armed =
                 ramp_ready && signalled_side != 0 && signalled_side == expected_exit_side;
-            // No signal at all but a known exit side: start early with a
-            // bounded target, the signal then lifts the floor.
+            // A nearby exit and its curve are also broadcast to through traffic.
+            // Without a signal, require the ramp link itself.
             let hazard = left_blinker && right_blinker;
-            let ramp_pre_armed =
-                ramp_ready && !hazard && signalled_side == 0 && expected_exit_side != 0;
+            let ramp_pre_armed = ramp_ready
+                && link_class == 2
+                && !hazard
+                && signalled_side == 0
+                && expected_exit_side != 0;
             if ramp_armed {
                 candidates_raw.extend(self.ramp_curves.iter().map(|&c| (c, true, 0.0)));
             } else if ramp_pre_armed {
@@ -808,41 +813,47 @@ mod tests {
         assert_eq!(state.ramp_curves.len(), 1);
     }
 
-    #[test]
-    fn ramp_curve_arms_only_with_matching_single_blinker_and_exit_side() {
-        let mut state = CurveState::default();
-        state.apply_segment(
-            &Segment {
-                route: 1,
-                path: 8,
-                road: 1,
-            },
-            100,
-        );
+    const MAIN: Segment = Segment {
+        route: 1,
+        path: 8,
+        road: 1,
+    };
+
+    fn right_exit(state: &mut CurveState, stamp: u64) {
+        state.apply_segment(&MAIN, stamp);
         let reset_ts = state.route_reset_timestamp;
         let stub = map(&[
-            ("STUB_OFFSET", 250.0),
+            ("STUB_OFFSET", 100.0),
             ("STUB_PATH_INDEX", 8.0),
             ("STUB_BRANCH_TYPE", f64::from(STUB_EXIT_BRANCH_TYPE)),
             ("STUB_TURN_ANGLE", 30.0), // positive => right (side=2)
         ]);
-        state.consume_stub(&stub, 200, reset_ts, 0.0);
+        state.consume_stub(&stub, stamp, reset_ts, 0.0);
         let ramp = map(&[
             ("PROSHORT_PROFILE_TYPE", 1.0),
-            ("PROSHORT_OFFSET", 260.0),
+            ("PROSHORT_OFFSET", 110.0),
             ("PROSHORT_PATH_INDEX", 9.0),
             ("PROSHORT_DISTANCE", 5.0),
             ("PROSHORT_VALUE_0", 531.0),
         ]);
-        state.consume_ramp(&ramp, 200, reset_ts, 0.0, false);
+        state.consume_ramp(&ramp, stamp, reset_ts, 0.0, false);
+    }
+
+    #[test]
+    fn ramp_curve_arms_only_with_matching_single_blinker_and_exit_side() {
+        let mut state = CurveState::default();
+        right_exit(&mut state, 200);
         let hda = map(&[("LinkClass", 1.0), ("Frwinfo", 2.0)]);
 
-        // No blinker, exit side known -> pre-armed, but never below the floor.
+        // Even the bounded ramp candidate would slow through traffic at 110 km/h.
+        assert!(state.config.preview_speed(110.0, PRE_ARM_FLOOR_KPH) < 110.0);
         let out_none = state.update_outputs(0.0, Some(&hda), 300, 400, [false, false]);
-        assert!(out_none.is_ramp);
-        assert!(out_none.speed >= PRE_ARM_FLOOR_KPH);
+        assert!(!out_none.is_ramp);
+        assert_eq!(out_none.speed, 0.0);
+        assert_eq!(out_none.target_speed, 0.0);
         assert_eq!(out_none.junction_type, 1);
         assert_eq!(out_none.junction_side, 2);
+        assert_eq!(out_none.junction_distance, 100.0);
 
         // Hazards -> ramp not armed
         let out_haz = state.update_outputs(0.0, Some(&hda), 300, 400, [true, true]);
@@ -870,48 +881,43 @@ mod tests {
     }
 
     #[test]
-    fn exit_signal_stays_armed_for_the_latch_window_then_falls_back_to_the_floor() {
+    fn only_a_ramp_link_allows_the_bounded_target_without_a_signal() {
         let mut state = CurveState::default();
-        state.apply_segment(
-            &Segment {
-                route: 1,
-                path: 8,
-                road: 1,
-            },
-            100,
-        );
-        let reset_ts = state.route_reset_timestamp;
-        let stub = map(&[
-            ("STUB_OFFSET", 250.0),
-            ("STUB_PATH_INDEX", 8.0),
-            ("STUB_BRANCH_TYPE", f64::from(STUB_EXIT_BRANCH_TYPE)),
-            ("STUB_TURN_ANGLE", 30.0),
-        ]);
-        state.consume_stub(&stub, 200, reset_ts, 0.0);
-        let ramp = map(&[
-            ("PROSHORT_PROFILE_TYPE", 1.0),
-            ("PROSHORT_OFFSET", 260.0),
-            ("PROSHORT_PATH_INDEX", 9.0),
-            ("PROSHORT_DISTANCE", 5.0),
-            ("PROSHORT_VALUE_0", 531.0),
-        ]);
-        state.consume_ramp(&ramp, 200, reset_ts, 0.0, false);
+        right_exit(&mut state, 200);
+        state.config.speed_factor = 0.9;
+        let at = |state: &mut CurveState, link, blinkers| {
+            let hda = map(&[("LinkClass", link), ("Frwinfo", 2.0)]);
+            state.update_outputs(0.0, Some(&hda), 300, 400, blinkers)
+        };
+        let ramp = at(&mut state, 2., [false; 2]);
+        assert!(ramp.is_ramp);
+        assert_eq!(ramp.target_speed, PRE_ARM_FLOOR_KPH);
+        assert!(!at(&mut state, 1., [false; 2]).is_ramp);
+        assert!(!at(&mut state, 3., [false; 2]).road_allowed);
+        assert!(!at(&mut state, 2., [true, false]).is_ramp);
+        assert!(!at(&mut state, 2., [true; 2]).is_ramp);
+        let signalled = at(&mut state, 2., [false, true]);
+        assert!(signalled.is_ramp && signalled.target_speed < PRE_ARM_FLOOR_KPH);
+    }
+
+    #[test]
+    fn exit_signal_lasts_twelve_seconds_only_on_a_continuous_route() {
+        let mut state = CurveState::default();
+        let base = 1_000_000_000;
+        right_exit(&mut state, base);
         let hda = map(&[("LinkClass", 1.0), ("Frwinfo", 2.0)]);
         let at = |state: &mut CurveState, ns: u64, blinkers: [bool; 2]| {
             state.update_outputs(0.0, Some(&hda), ns, ns, blinkers)
         };
-        let base = 1_000_000_000;
-        assert!(at(&mut state, base, [false, true]).speed < PRE_ARM_FLOOR_KPH);
-        // Signal off for 9 s (the 2026-12-12 case): still the real curve speed.
-        let latched = at(&mut state, base + 9_000_000_000, [false, false]);
-        assert!(latched.is_ramp && latched.speed < PRE_ARM_FLOOR_KPH);
-        // Past the window: back to the bounded pre-arm.
-        let expired = at(
-            &mut state,
-            base + BLINKER_LATCH_NS + 1_000_000_000,
-            [false, false],
-        );
-        assert!(expired.is_ramp && expired.speed >= PRE_ARM_FLOOR_KPH);
+        let initial = at(&mut state, base, [false, true]);
+        assert!(initial.is_ramp && initial.speed < PRE_ARM_FLOOR_KPH);
+        for second in 1..=12 {
+            let now = base + second * 1_000_000_000;
+            state.apply_segment(&MAIN, now);
+            let latched = at(&mut state, now, [false; 2]);
+            assert!(latched.is_ramp && latched.speed == initial.speed);
+        }
+        assert!(!at(&mut state, base + BLINKER_LATCH_NS + 1, [false; 2]).is_ramp);
         // A wrong-side signal latches the wrong side: no ramp at all.
         let wrong = at(&mut state, base + 30_000_000_000, [true, false]);
         assert!(!wrong.is_ramp);
@@ -920,6 +926,46 @@ mod tests {
         // Hazard lights clear the latch.
         at(&mut state, base + 40_000_000_000, [false, true]);
         at(&mut state, base + 41_000_000_000, [true, true]);
+        assert!(state.blinker_latch.is_none());
+    }
+
+    #[test]
+    fn a_reselected_exit_cannot_inherit_an_old_signal() {
+        let hda = map(&[("LinkClass", 1.0), ("Frwinfo", 2.0)]);
+        for (route, path) in [(2, 8), (3, 8), (0, 8), (1, 9), (1, 0), (1, 63)] {
+            let mut state = CurveState::default();
+            right_exit(&mut state, 100);
+            state.update_outputs(0., Some(&hda), 100, 100, [false, true]);
+            assert!(state.blinker_latch.is_some());
+            state.apply_segment(
+                &Segment {
+                    route,
+                    path,
+                    ..MAIN
+                },
+                200,
+            );
+            assert!(state.blinker_latch.is_none());
+            right_exit(&mut state, 300);
+            let out = state.update_outputs(0., Some(&hda), 300, 300, [false; 2]);
+            assert_eq!(out.junction_side, 2);
+            assert!(!out.is_ramp, "route {route}, path {path}");
+        }
+    }
+
+    #[test]
+    fn a_gap_before_a_new_segment_expires_the_latch_even_if_the_path_is_reused() {
+        let mut state = CurveState::default();
+        let hda = map(&[("LinkClass", 1.0), ("Frwinfo", 2.0)]);
+        right_exit(&mut state, 100);
+        state.update_outputs(0., Some(&hda), 100, 100, [false, true]);
+        let now = 100 + ROUTE_TIMEOUT_NS as u64 + 1;
+        right_exit(&mut state, now);
+        assert!(
+            !state
+                .update_outputs(0., Some(&hda), now, now, [false; 2])
+                .is_ramp
+        );
         assert!(state.blinker_latch.is_none());
     }
 

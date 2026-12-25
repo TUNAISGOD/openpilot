@@ -17,6 +17,7 @@ pub(crate) use change::animate;
 pub use lanes::Snapshot as LaneSnapshot;
 use num_traits::ToPrimitive;
 use openpilot_cereal::log_capnp::event;
+use openpilot_ui_core::follow_gap::GapSmoother;
 pub(crate) use value::Data;
 
 pub struct Projection {
@@ -36,6 +37,9 @@ pub struct Projection {
     model_detections: Vec<DetectedVehicle>,
     model_detection_time: f64,
     radar: radar::Radar,
+    gap_marker: GapSmoother,
+    gap_lead_time: Option<f64>,
+    gap_plan_time: Option<f64>,
 }
 
 impl Default for Projection {
@@ -57,6 +61,9 @@ impl Default for Projection {
             model_detections: Vec::new(),
             model_detection_time: -999.0,
             radar: radar::Radar::default(),
+            gap_marker: GapSmoother::default(),
+            gap_lead_time: None,
+            gap_plan_time: None,
         }
     }
 }
@@ -123,10 +130,18 @@ impl Projection {
                 self.selfdrive(value);
                 self.radar.sound(value, time);
             }
-            "radarState" => self.radar.update(value, time, self.state.speed_kph),
+            "radarState" => {
+                let tracking = value.field("leadOne").flag("status", false)
+                    || value.field("leadTwo").flag("status", false);
+                self.gap_lead_time = (valid && tracking).then_some(time);
+                self.radar.update(value, time, self.state.speed_kph);
+            }
             "liveTracks" => self.radar.tracks(value, time, self.state.speed_kph),
             "carControl" => self.state.lfa_active = value.field("latActive").boolean(),
-            "longitudinalPlan" => self.longitudinal(value, valid),
+            "longitudinalPlan" => {
+                self.gap_plan_time = valid.then_some(time);
+                self.longitudinal(value, valid);
+            }
             "lateralPlan" => self.lateral(value),
             "cameraOdometry" => self.odometry(value, valid),
             "liveCalibration" => self.calibration(value, valid),

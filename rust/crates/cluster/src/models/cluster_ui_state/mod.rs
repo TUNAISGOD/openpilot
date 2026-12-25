@@ -22,6 +22,9 @@ pub struct ClusterUiState {
     pub cruise_gap: Option<i64>,
     #[serde(default)]
     pub follow_gap: GapSettings,
+    /// Rendered marker only. Keep `longitudinal_desired_distance_m` as received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_gap_m: Option<f64>,
     pub lfa_active: Option<bool>,
     pub left_signal: bool,
     pub right_signal: bool,

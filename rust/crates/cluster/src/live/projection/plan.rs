@@ -51,13 +51,8 @@ impl Projection {
         {
             self.state.longitudinal_t_follow_s = Some(value);
         }
-        if let Some(value) = plan
-            .field("desiredDistance")
-            .float()
-            .filter(|value| (0.0..=250.0).contains(value))
-        {
-            self.state.longitudinal_desired_distance_m = Some(value);
-        }
+        // A bad sample must clear the previous distance, even with a live lead.
+        self.state.longitudinal_desired_distance_m = plan.field("desiredDistance").float();
         if let Some(value) = plan
             .field("vTargetNow")
             .float()

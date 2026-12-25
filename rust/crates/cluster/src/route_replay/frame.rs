@@ -107,6 +107,7 @@ impl Frame {
             disk_used_percent,
             longitudinal_t_follow_s,
             longitudinal_desired_distance_m,
+            display_gap_m,
             longitudinal_v_target_kph,
             longitudinal_jerk_target_mps3,
             lateral_plan_solver_cost

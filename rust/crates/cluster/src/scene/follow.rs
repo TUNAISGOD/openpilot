@@ -1,16 +1,25 @@
 use super::{lines::render_scene_forward_m, path::path_center_x, Color, MeshStrip, Vec3};
 use crate::{config::PATH_HEIGHT_M, models::ClusterUiState};
 
-/// The gap for the current speed, with or without a lead and in any cruise
-/// state. A parked car keeps no gap.
+/// Use the projected marker for both live frames and replays. A standalone
+/// scene without filter history starts at its current target.
 #[must_use]
 pub fn cruise_follow_distance_marker_m(state: &ClusterUiState) -> Option<f64> {
     if state.is_park_gear() {
         return None;
     }
-    state
-        .follow_gap
-        .reference_gap_m(state.speed_kph / 3.6, state.cruise_gap)
+    state.display_gap_m.or_else(|| {
+        let desired = state.longitudinal_desired_distance_m.filter(|_| {
+            state
+                .detected_vehicles
+                .iter()
+                .any(|v| v.primary && v.source == "radarState")
+        });
+        state
+            .follow_gap
+            .target(state.speed_kph / 3.6, state.cruise_gap, desired)
+            .map(|target| target.distance_m)
+    })
 }
 
 fn marker_strip(
@@ -35,7 +44,7 @@ fn marker_strip(
     MeshStrip::new(left, right, color)
 }
 
-/// Drawn at the reference gap even where a lead cuts the path short of it.
+/// Drawn at the displayed gap even where a lead cuts the path short of it.
 #[must_use]
 pub fn follow_distance_marker_strips(state: &ClusterUiState, lane_width: f64) -> Vec<MeshStrip> {
     let Some(distance) = cruise_follow_distance_marker_m(state) else {

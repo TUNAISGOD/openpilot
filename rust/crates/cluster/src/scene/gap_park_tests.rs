@@ -1,4 +1,4 @@
-//! The fixed following-gap marker, and other vehicles hidden only in Park.
+//! The dynamic following-gap marker, and other vehicles hidden only in Park.
 use super::{lines::render_scene_forward_m, ClusterScene, SceneBuilder, SceneStateKey};
 use crate::{
     config::light_theme,
@@ -135,7 +135,7 @@ fn the_marker_follows_the_gap_settings_alone() {
     assert_eq!(marker(&unknown), None);
 }
 #[test]
-fn a_lead_does_not_move_the_marker() {
+fn lead_geometry_alone_does_not_move_the_marker() {
     let alone = ClusterUiState {
         model_path: path(100.0, 3.0),
         ..driving()
@@ -149,6 +149,91 @@ fn a_lead_does_not_move_the_marker() {
         };
         assert_eq!(marker(&state), expected, "lead at {distance_m} m");
     }
+}
+
+#[test]
+fn marker_and_cache_follow_the_displayed_gap() {
+    let mut state = ClusterUiState {
+        longitudinal_desired_distance_m: Some(17.),
+        ..driving()
+    };
+    assert_marker_at(&state, 36.);
+    state.detected_vehicles = vec![lead(12., 1.)];
+    assert_marker_at(&state, 17.);
+    let first = SceneStateKey::from_state(&state);
+    state.display_gap_m = Some(28.);
+    assert_marker_at(&state, 28.);
+    assert!(!first.matches(&state));
+    let moving = SceneStateKey::from_state(&state);
+    state.display_gap_m = Some(27.2);
+    assert!(!moving.matches(&state));
+    state.gear_text = Some("P".into());
+    assert_eq!(marker(&state), None);
+}
+
+#[test]
+fn projected_car_frames_smooth_lead_changes_and_forget_stale_plans() {
+    use capnp::message::Builder;
+    use openpilot_cereal::{car_capnp::car_state, log_capnp::event};
+    let mut projection = crate::live::Projection::default();
+    projection.state.follow_gap = SETTINGS;
+    let mut car = Builder::new_default();
+    let mut cs = car.init_root::<car_state::Builder<'_>>();
+    cs.set_v_ego(20.);
+    cs.set_pcm_cruise_gap(3);
+    cs.set_gear_shifter(car_state::GearShifter::Drive);
+    let mut radar = Builder::new_default();
+    let mut event = radar.init_root::<event::Builder<'_>>();
+    event.set_valid(true);
+    event
+        .reborrow()
+        .init_radar_state()
+        .init_lead_two()
+        .set_status(true);
+    projection.apply(event.into_reader()).unwrap();
+    let mut plan = Builder::new_default();
+    let mut event = plan.init_root::<event::Builder<'_>>();
+    event.set_valid(true);
+    event
+        .reborrow()
+        .init_longitudinal_plan()
+        .set_desired_distance(50.);
+    projection.apply(event.reborrow_as_reader()).unwrap();
+    let first = projection.car_frame(cs.reborrow_as_reader().into(), 0.);
+    assert_marker_at(&first, 50.);
+    event
+        .reborrow()
+        .init_longitudinal_plan()
+        .set_desired_distance(15.);
+    projection.apply(event.reborrow_as_reader()).unwrap();
+    let cut = projection.car_frame(cs.reborrow_as_reader().into(), 0.05);
+    assert_marker_at(&cut, 49.2);
+    assert_eq!(cut.longitudinal_desired_distance_m, Some(15.));
+    event
+        .reborrow()
+        .init_longitudinal_plan()
+        .set_desired_distance(f32::NAN);
+    projection.apply(event.reborrow_as_reader()).unwrap();
+    let lost = projection.car_frame(cs.reborrow_as_reader().into(), 0.1);
+    assert_eq!(lost.longitudinal_desired_distance_m, None);
+    assert_marker_at(&lost, 49.2);
+    cs.set_gear_shifter(car_state::GearShifter::Park);
+    assert_eq!(
+        marker(&projection.car_frame(cs.reborrow_as_reader().into(), 0.15)),
+        None
+    );
+    cs.set_gear_shifter(car_state::GearShifter::Neutral);
+    assert_marker_at(
+        &projection.car_frame(cs.reborrow_as_reader().into(), 0.2),
+        36.,
+    );
+    event
+        .reborrow()
+        .init_longitudinal_plan()
+        .set_desired_distance(90.);
+    projection.apply(event.into_reader()).unwrap();
+    // Both lead and plan are from t=0. Neither may seed a later drive.
+    assert_marker_at(&projection.car_frame(cs.into_reader().into(), 1.), 36.);
 }
 
 #[test]
@@ -190,7 +275,7 @@ fn only_park_hides_the_other_cars() {
             ..state.clone()
         });
         assert_eq!(alone.vehicles.len(), 1, "the ego car");
-        for gear in ["D", "1", "4", "8", "N", "R"] {
+        for gear in ["D", "1", "2", "3", "4", "5", "6", "7", "8", "N", "R"] {
             let scene = build(&ClusterUiState {
                 gear_text: Some(gear.into()),
                 ..state.clone()

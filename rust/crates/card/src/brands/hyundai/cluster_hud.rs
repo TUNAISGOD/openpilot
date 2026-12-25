@@ -207,13 +207,13 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
             ("FCA_ALT_ICON", 0.),
         ],
     );
+    // Advance only when 0x161 is sent (nominally 20 Hz). Clear any pending
+    // motion while hidden. In Park the camera's distance stays untouched.
+    let gap = display.gap_marker.update(
+        ccnc.now_s,
+        ccnc.gap_target.filter(|_| ccnc.display && !parked),
+    );
     if ccnc.display {
-        // The ring marks the driver's gap with or without a lead: blue when
-        // engaged, white otherwise. Hidden in Park, where the stock distance
-        // stays.
-        let gap = ccnc
-            .reference_gap
-            .filter(|gap| !parked && gap.is_finite() && *gap > 0.);
         data.insert(
             "TARGET".into(),
             match gap {

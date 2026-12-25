@@ -51,7 +51,14 @@ impl Navigation {
         let curve_reset = self
             .route_reset_timestamp
             .max(self.curve.route_reset_timestamp);
-        if let Some(proshort) = input.proshort {
+        // Check cached inputs before advancing a decoder's last-seen timestamp.
+        // Accepted points continue to be tracked by distance on the same route.
+        let fresh = |stamp: u64| {
+            stamp > 0
+                && (0..=super::curve::ROUTE_TIMEOUT_NS)
+                    .contains(&(i128::from(input.last_update) - i128::from(stamp)))
+        };
+        if let Some(proshort) = input.proshort.filter(|_| fresh(input.proshort_timestamp)) {
             self.curve.consume_proshort(
                 proshort,
                 input.proshort_timestamp,
@@ -60,7 +67,11 @@ impl Navigation {
                 false,
             );
         }
-        if !self.wrapped && !self.ev4 && input.proshort_4b7_size == 8 {
+        if !self.wrapped
+            && !self.ev4
+            && input.proshort_4b7_size == 8
+            && fresh(input.proshort_4b7_timestamp)
+        {
             if let Some(proshort) = input.proshort_4b7 {
                 self.curve.consume_proshort(
                     proshort,
@@ -71,7 +82,7 @@ impl Navigation {
                 );
             }
         }
-        if let Some(ramp) = input.ramp {
+        if let Some(ramp) = input.ramp.filter(|_| fresh(input.ramp_timestamp)) {
             self.curve.consume_ramp(
                 ramp,
                 input.ramp_timestamp,
@@ -80,7 +91,8 @@ impl Navigation {
                 false,
             );
         }
-        if !self.wrapped && !self.ev4 && input.ramp_4b0_size == 8 {
+        if !self.wrapped && !self.ev4 && input.ramp_4b0_size == 8 && fresh(input.ramp_4b0_timestamp)
+        {
             if let Some(ramp) = input.ramp_4b0 {
                 self.curve.consume_ramp(
                     ramp,
@@ -91,7 +103,7 @@ impl Navigation {
                 );
             }
         }
-        if let Some(stub) = input.stub {
+        if let Some(stub) = input.stub.filter(|_| fresh(input.stub_timestamp)) {
             self.curve
                 .consume_stub(stub, input.stub_timestamp, curve_reset, self.total_distance);
         }

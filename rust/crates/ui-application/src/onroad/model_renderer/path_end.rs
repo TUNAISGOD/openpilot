@@ -1,10 +1,26 @@
 use super::{
     input::Input,
     math::{clip, index, integer},
-    points::SamplePoint,
+    points::{ModelPoint, SamplePoint},
     ModelRenderer,
 };
 use crate::Error;
+
+/// Interpolate the marker across the non-uniform model samples. A short
+/// path holds its last lateral position and height at the requested distance.
+pub(super) fn marker_position(line: &[ModelPoint], distance: f64) -> [f64; 2] {
+    let i = index(line, distance);
+    let [x, y, z] = line[i].0.map(f64::from);
+    if let Some(next) = line.get(i + 1) {
+        let [nx, ny, nz] = next.0.map(f64::from);
+        if nx > x {
+            let fraction = ((distance - x) / (nx - x)).clamp(0., 1.);
+            return [y + (ny - y) * fraction, z + (nz - z) * fraction];
+        }
+    }
+    [y, z]
+}
+
 impl ModelRenderer {
     pub(super) fn update_path_end(&mut self, input: &Input<'_>) -> Result<(), Error> {
         let line = &self.common.path.raw;
@@ -81,28 +97,33 @@ impl ModelRenderer {
             c.path_width = integer(c.filtered_width)?;
         }
         c.t_follow = f64::from(input.longitudinal.get_t_follow());
-        // The driver's gap for the current speed, not the planner's
-        // `desiredDistance`, which is zero without a lead and moves with the
-        // lead's speed.
-        let gap = input.selfdrive.get_personality().ok();
-        c.follow_distance = if parked {
-            0.
-        } else {
-            self.settings
-                .follow_gap
-                .reference_gap_m(c.speed, gap.map(|gap| i64::from(u16::from(gap)) + 1))
-                .unwrap_or(0.)
-        };
-        let point = line[index(line, c.follow_distance)].0;
+        let bars = input
+            .selfdrive
+            .get_personality()
+            .ok()
+            .map(|gap| i64::from(u16::from(gap)) + 1)
+            .filter(|_| !parked);
+        let has_lead = c.lead_status || lead_two.is_some_and(|lead| lead.get_status());
+        let desired = (has_lead
+            && input.alive("radarState")?
+            && input.alive("longitudinalPlan")?
+            && input.valid("longitudinalPlan")?)
+        .then(|| f64::from(input.longitudinal.get_desired_distance()));
+        let target = self.settings.follow_gap.target(c.speed, bars, desired);
+        c.follow_distance = self
+            .gap_marker
+            .update((self.context.now_monotonic)(), target)
+            .unwrap_or(0.);
+        let [lateral, height] = marker_position(line, c.follow_distance);
         c.follow_left = projection.point(SamplePoint([
             c.follow_distance,
-            f64::from(point[1]) - 1.,
-            f64::from(point[2]) + 1.22,
+            lateral - 1.,
+            height + 1.22,
         ]));
         c.follow_right = projection.point(SamplePoint([
             c.follow_distance,
-            f64::from(point[1]) + 1.,
-            f64::from(point[2]) + 1.22,
+            lateral + 1.,
+            height + 1.22,
         ]));
         if let (Some(one), Some(two)) = (lead_one, lead_two) {
             if two.get_radar() && f64::from(two.get_d_rel()) > f64::from(one.get_d_rel()) + 3. {

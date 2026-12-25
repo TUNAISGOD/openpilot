@@ -370,6 +370,7 @@ window.HomeDrive = (() => {
       longPlan?.xState ?? "-",
       longPlan?.trafficState ?? "-",
       longPlan?.longitudinalPlanSource ?? "-",
+      longPlan?.desiredDistance ?? "-",
       showLaneInfo,
       pathStyle?.mode ?? 0,
       pathStyle?.colorIndex ?? 0,
@@ -1792,6 +1793,7 @@ window.HomeDrive = (() => {
     resetLeadEmaSlot(1);
     resetLeadTwoEma();
     roadOverlayLeadRenderer?.reset();
+    roadOverlayAuxRenderer?.resetGap();
   }
 
   function resetVisualTemporalState() {
@@ -2095,6 +2097,7 @@ window.HomeDrive = (() => {
 
   const roadOverlayAuxRenderer = window.DriveVisionRoadOverlayAuxRenderer?.create?.({
     getParams: () => paramsState,
+    nowMs: getLeadTemporalNowMs,
     pathZOffset: PATH_Z_OFFSET,
     geometry: {
       buildVerticalRibbon: roadOverlayProjection.buildVerticalRibbon,
@@ -2677,6 +2680,7 @@ window.HomeDrive = (() => {
           transform.calibTransform,
           videoWidth,
           videoHeight,
+          overlayState?.radarState,
         );
       }
       endGeometryFrame();

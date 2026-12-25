@@ -1,4 +1,4 @@
-import { referenceGapM } from "./follow_gap.js";
+import { createGapMarker } from "./follow_gap.js";
 
 function finiteNumber(value, fallback = 0) {
   const number = Number(value);
@@ -16,6 +16,8 @@ function hasNearbyAssistLead(lead, speedMps) {
 
 export function createRoadOverlayAuxRenderer(options = {}) {
   const getParams = typeof options.getParams === "function" ? options.getParams : () => ({});
+  const nowMs = options.nowMs ?? (() => performance.now());
+  const gapMarker = createGapMarker();
   const pathZOffset = finiteNumber(options.pathZOffset, 1.22);
   const geometry = options.geometry || {};
   const ui = options.ui || {};
@@ -73,11 +75,11 @@ export function createRoadOverlayAuxRenderer(options = {}) {
     else if (rightAssistWarn) drawRibbon(1.7, greenFill, greenStroke);
   }
 
-  function drawProjectedTfMarker(modelPath, hudState, calibTransform, videoWidth, videoHeight) {
+  function drawProjectedTfMarker(modelPath, hudState, calibTransform, videoWidth, videoHeight, radar = hudState?.radarState) {
     const params = getParams();
     if (finiteNumber(params.ShowPathEnd, 0) <= 0) return;
 
-    const tfDistance = referenceGapM(hudState, params);
+    const tfDistance = gapMarker.update(hudState, params, radar, nowMs() / 1000);
     if (tfDistance <= 0) return;
 
     const xs = Array.isArray(modelPath?.x) ? modelPath.x : [];
@@ -111,7 +113,7 @@ export function createRoadOverlayAuxRenderer(options = {}) {
     });
   }
 
-  return Object.freeze({ drawBlindspotBarriers, drawProjectedTfMarker });
+  return Object.freeze({ drawBlindspotBarriers, drawProjectedTfMarker, resetGap: gapMarker.reset });
 }
 
 export const DriveVisionRoadOverlayAuxRenderer = Object.freeze({

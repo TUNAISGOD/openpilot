@@ -17,6 +17,7 @@ impl Default for ClusterUiState {
             gear_text: None,
             cruise_gap: None,
             follow_gap: GapSettings::default(),
+            display_gap_m: None,
             lfa_active: None,
             left_signal: false,
             right_signal: false,
