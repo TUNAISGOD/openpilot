@@ -4,6 +4,7 @@ use super::{
     context::Context,
     pull_progress::{observe, scaled, JETSON},
 };
+use crate::git_config::hotspot;
 use openpilot_jetlink::{jetson_pick, park::r2};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -22,8 +23,6 @@ use tokio::{
 
 const ROOT: &str = "/data/jetson-pull";
 const SPEC: &str = "tools/jetlink/nx4_ccnc/jetson-release.json";
-const IPHONE_HOTSPOT_PROFILE: &str = "/data/tailscale/iphone-hotspot/profile";
-const IPHONE_HOTSPOT_PROXY: &str = "socks5h://172.20.10.1:9876";
 // The original unsigned set is immutable even when SPEC advances to a signed release.
 const V1: &str =
     include_str!("../../../../../tools/jetlink/nx4_ccnc/pull_update/initial-release.json");
@@ -357,45 +356,20 @@ fn download_percent(bytes: u64, total: u64) -> u64 {
     5 + scaled(bytes, total, DOWNLOADED - 6)
 }
 
-fn iphone_profile_active(profile: uuid::Uuid, connections: &str) -> bool {
-    connections.lines().any(|line| {
-        line.split_once(':').is_some_and(|(uuid, device)| {
-            device == "wlan0" && uuid::Uuid::try_parse(uuid).is_ok_and(|uuid| uuid == profile)
-        })
-    })
-}
-
-async fn iphone_hotspot_active() -> bool {
-    let Ok(profile) = tokio::fs::read_to_string(IPHONE_HOTSPOT_PROFILE).await else {
-        return false;
-    };
-    let Ok(profile) = uuid::Uuid::try_parse(profile.trim()) else {
-        return false;
-    };
-    let mut nmcli = Command::new("/usr/bin/nmcli");
-    nmcli.kill_on_drop(true).args([
-        "-w",
-        "2",
-        "-t",
-        "-f",
-        "UUID,DEVICE",
-        "connection",
-        "show",
-        "--active",
-    ]);
-    let Ok(Ok(output)) = timeout(Duration::from_secs(3), nmcli.output()).await else {
-        return false;
-    };
-    output.status.success()
-        && std::str::from_utf8(&output.stdout)
-            .is_ok_and(|connections| iphone_profile_active(profile, connections))
-}
-
-fn asset_curl(iphone_hotspot: bool) -> Command {
+fn asset_curl(proxy: bool) -> Command {
     let mut curl = Command::new("/usr/bin/curl");
     curl.arg("-q");
-    if iphone_hotspot {
-        curl.args(["--proxy", IPHONE_HOTSPOT_PROXY, "--noproxy", ""]);
+    if proxy {
+        curl.args([
+            "--proxy",
+            hotspot::PROXY,
+            "--noproxy",
+            "",
+            "--connect-timeout",
+            "20",
+        ]);
+    } else {
+        curl.args(["--noproxy", "*"]);
     }
     curl
 }
@@ -440,6 +414,7 @@ async fn asset(
     let started = Instant::now();
     let mut stalls = 0;
     let mut restarted = false;
+    let mut retry_direct = false;
     // A failed run can still have received the last byte.
     while existing < a.size {
         let resume = existing > 0;
@@ -449,7 +424,11 @@ async fn asset(
             ctx.pull_progress(JETSON, "downloading", percent, Some(counts));
         };
         progress(existing);
-        let mut curl = asset_curl(iphone_hotspot_active().await);
+        let proxy = !retry_direct
+            && tokio::task::spawn_blocking(hotspot::available)
+                .await
+                .unwrap_or(false);
+        let mut curl = asset_curl(proxy);
         curl.args([
             "-fsSL",
             "--proto",
@@ -474,6 +453,9 @@ async fn asset(
             break;
         }
         let code = status.code();
+        // Retry a refused connection or SOCKS handshake directly once. A
+        // normal ten-minute slice (28) should still use a reachable proxy.
+        retry_direct = proxy && matches!(code, Some(7 | 97));
         let before = existing;
         existing = partial_size(&tmp, a.size).await?;
         let detail = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
@@ -1260,21 +1242,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn iphone_hotspot_proxy_requires_the_registered_wifi_profile() {
-        let profile = uuid::Uuid::try_parse("11111111-2222-4333-8444-555555555555").unwrap();
-        let hotspot = format!("{profile}:wlan0\n");
-        let other_wifi = format!("{profile}:eth0\n66666666-2222-4333-8444-555555555555:wlan0\n");
-        assert!(iphone_profile_active(profile, &hotspot));
-        assert!(!iphone_profile_active(profile, &other_wifi));
-        assert!(!iphone_profile_active(profile, ""));
-
-        let through_proxy = asset_curl(iphone_profile_active(profile, &hotspot));
+    fn asset_curl_forces_the_selected_route_even_with_proxy_environment_variables() {
         assert_eq!(
-            through_proxy.as_std().get_args().collect::<Vec<_>>(),
-            ["-q", "--proxy", IPHONE_HOTSPOT_PROXY, "--noproxy", ""]
+            asset_curl(true).as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-q",
+                "--proxy",
+                hotspot::PROXY,
+                "--noproxy",
+                "",
+                "--connect-timeout",
+                "20"
+            ]
         );
-        let direct = asset_curl(iphone_profile_active(profile, &other_wifi));
-        assert_eq!(direct.as_std().get_args().collect::<Vec<_>>(), ["-q"]);
+        assert_eq!(
+            asset_curl(false).as_std().get_args().collect::<Vec<_>>(),
+            ["-q", "--noproxy", "*"]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

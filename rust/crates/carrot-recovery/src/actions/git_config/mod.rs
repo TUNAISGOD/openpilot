@@ -1,5 +1,7 @@
 //! Source: openpilot/selfdrive/carrot/server/services/git_config.py and the native #225 repair helper.
 mod commands;
+#[path = "../../../../carrot-server/src/git_config/hotspot.rs"]
+mod hotspot;
 #[path = "../../../../carrot-server/src/git_config/repair.rs"]
 mod repair;
 #[path = "../../../../carrot-server/src/git_config/shallow.rs"]

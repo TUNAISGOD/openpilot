@@ -1,5 +1,6 @@
 //! Source: openpilot/selfdrive/carrot/server/services/git_config.py (#225).
 mod commands;
+pub(crate) mod hotspot;
 mod repair;
 mod shallow;
 mod sync;

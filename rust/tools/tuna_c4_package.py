@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 try:
     import lzma
@@ -28,6 +30,9 @@ TARGET = "aarch64-unknown-linux-gnu"
 DEVICE = "comma4-agnos"
 AGNOS_VERSION = "20.8-carrot-bt1"
 SOURCE_REPOSITORY = "https://github.com/TUNAISGOD/openpilot.git"
+HOTSPOT_PROFILE = Path("/data/tailscale/iphone-hotspot/profile")
+HOTSPOT_ADDRESS = ("172.20.10.1", 9876)
+HOTSPOT_PROXY = f"socks5h://{HOTSPOT_ADDRESS[0]}:{HOTSPOT_ADDRESS[1]}"
 BUILD_ARGS = "rust/ci/runtime/build-args.json"
 INPUTS = "device-inputs/MANIFEST"
 HELPER = "rust/tools/device_stage_update.sh"
@@ -42,11 +47,68 @@ class PackageError(ValueError):
     pass
 
 
+def hotspot_available():
+    """Check the registered network before contacting the phone, on every transfer."""
+    try:
+        if not HOTSPOT_PROFILE.is_file():
+            return False
+        profile = HOTSPOT_PROFILE.read_text(encoding="ascii").strip()
+        registered = str(uuid.UUID(profile))
+        if registered != profile.lower():
+            return False
+        active = subprocess.run(
+            ["/usr/bin/nmcli", "-w", "2", "-t", "-f", "UUID,DEVICE", "connection", "show", "--active"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        connections = active.stdout.decode("ascii").splitlines()
+        if not any(name.lower() == registered and device == "wlan0"
+                   for name, _, device in (line.partition(":") for line in connections)):
+            return False
+        with socket.create_connection(HOTSPOT_ADDRESS, timeout=0.5):
+            return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def proxy_failed(stderr):
+    for line in stderr.splitlines():
+        if line.startswith(b"fatal: unable to access '"):
+            reason = line.rpartition(b"': ")[2]
+        elif line.startswith(b"error: RPC failed; "):
+            reason = line[len(b"error: RPC failed; "):]
+        else:
+            continue
+        if reason.lower().removeprefix(b"curl 97 ").startswith((
+                b"failed to connect to ", b"connection to proxy closed", b"recv failure:", b"send failure:",
+                b"curl 7 ", b"curl 56 ", b"failed to receive socks", b"cannot complete socks5",
+                b"can't complete socks5", b"unable to receive initial socks5", b"proxy handshake error",
+                b"received invalid version in initial socks5", b"socks5 proxy handshake failed", b"proxy handshake failed")):
+            return True
+    return False
+
+
 def git(root, *args, check=True, timeout=None):
-    return subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(root), *args],
-        stdout=subprocess.PIPE, check=check, timeout=timeout,
-    )
+    cmd = ["git", "--no-replace-objects", "-C", str(root), *args]
+    if args[0] != "fetch":
+        return subprocess.run(cmd, stdout=subprocess.PIPE, check=check, timeout=timeout)
+    if hotspot_available():
+        # A URL-specific Git setting wins over http.proxy. Override both for
+        # this child only, and keep the original fetch arguments on retry.
+        proxied = ["git", "-c", f"http.proxy={HOTSPOT_PROXY}", "-c",
+                   f"http.https://github.com.proxy={HOTSPOT_PROXY}", *cmd[1:]]
+        start = time.monotonic()
+        result = subprocess.run(proxied, env=dict(os.environ, NO_PROXY="", no_proxy=""),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        if not result.returncode or not proxy_failed(result.stderr):
+            if result.stderr:
+                print(result.stderr.decode(errors="replace"), end="", file=sys.stderr)
+            if check:
+                result.check_returncode()
+            return result
+        if timeout is not None:
+            timeout = max(0, timeout - (time.monotonic() - start))
+    return subprocess.run(cmd, env=dict(os.environ, NO_PROXY="*", no_proxy="*"),
+                          stdout=subprocess.PIPE, check=check, timeout=timeout)
 
 
 def blob(root, commit, path):

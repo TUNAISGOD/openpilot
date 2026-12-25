@@ -46,6 +46,135 @@ def write_bundle(path, entries):
                 archive.addfile(entry, io.BytesIO(payload))
 
 
+class HotspotTest(unittest.TestCase):
+    profile = "abc11111-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "profile"
+        patcher = mock.patch.object(package, "HOTSPOT_PROFILE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_never_probe_without_the_registered_wlan0(self):
+        with mock.patch.object(subprocess, "run") as nmcli, mock.patch.object(package.socket, "create_connection") as probe:
+            self.assertFalse(package.hotspot_available())
+            for value in (b"", b"bad-uuid", b"\xff", (self.profile + "\n" + self.profile).encode()):
+                self.path.write_bytes(value)
+                self.assertFalse(package.hotspot_available())
+            nmcli.assert_not_called()
+            self.path.write_text(self.profile + "\n")
+            for active in ("", f"{self.profile}:eth0\n", f"{self.profile}:wlan0:extra\n",
+                           f"{self.profile}:wlan1\n66666666-2222-4333-8444-555555555555:wlan0\n"):
+                nmcli.return_value = subprocess.CompletedProcess([], 0, active.encode())
+                self.assertFalse(package.hotspot_available())
+            for error in (FileNotFoundError(), subprocess.TimeoutExpired("nmcli", 3), subprocess.CalledProcessError(1, [])):
+                nmcli.side_effect = error
+                self.assertFalse(package.hotspot_available())
+            probe.assert_not_called()
+
+    def test_probe_is_bounded_and_a_stopped_app_means_direct(self):
+        self.path.write_text(self.profile.upper() + "\n")
+        active = subprocess.CompletedProcess([], 0, f"other:eth0\n{self.profile}:wlan0\n".encode())
+        with mock.patch.object(subprocess, "run", return_value=active) as nmcli, \
+                mock.patch.object(package.socket, "create_connection") as probe:
+            self.assertTrue(package.hotspot_available())
+            self.assertEqual(nmcli.call_args.args[0], [
+                "/usr/bin/nmcli", "-w", "2", "-t", "-f", "UUID,DEVICE", "connection", "show", "--active",
+            ])
+            self.assertEqual(nmcli.call_args.kwargs["timeout"], 3)
+            probe.assert_called_once_with(("172.20.10.1", 9876), timeout=0.5)
+            for error in (ConnectionRefusedError(), TimeoutError()):
+                probe.side_effect = error
+                self.assertFalse(package.hotspot_available())
+
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.path.unlink()
+            package.git(self.root, "fetch", "origin")
+            self.assertNotIn("-c", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"]["no_proxy"], "*")
+            installer.download_release(self.root / "a", 3, "https://example.invalid/a")
+            self.assertNotIn("--proxy", run.call_args.args[0])
+            self.assertIn("*", run.call_args.args[0])
+
+    def test_source_fetch_retries_proxy_errors_only_and_keeps_environment_local(self):
+        failure = b"fatal: unable to access 'https://github.com/a/b': Failed to receive SOCKS response, proxy closed connection"
+        args = ["fetch", "--no-tags", "--no-write-fetch-head", "--depth=1", package.SOURCE_REPOSITORY, "a"*40]
+        with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "github.com"}), \
+                mock.patch.object(package, "hotspot_available", return_value=True) as available, \
+                mock.patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 128, b"", failure), subprocess.CompletedProcess([], 0),
+                ]) as run:
+            package.git(self.root, *args, timeout=60)
+            available.assert_called_once()
+            proxied, direct = run.call_args_list
+            self.assertEqual(proxied.args[0][1:5], [
+                "-c", "http.proxy=socks5h://172.20.10.1:9876", "-c", f"http.https://github.com.proxy={package.HOTSPOT_PROXY}",
+            ])
+            self.assertEqual(proxied.args[0][5:], direct.args[0][1:])
+            self.assertEqual(direct.args[0][-len(args):], args)
+            self.assertNotIn("-c", direct.args[0])
+            for key in ("NO_PROXY", "no_proxy"):
+                self.assertEqual(proxied.kwargs["env"][key], "")
+                self.assertEqual(direct.kwargs["env"][key], "*")
+            self.assertEqual(os.environ["NO_PROXY"], "*")
+            self.assertEqual(os.environ["no_proxy"], "github.com")
+        for error in (b"fatal: Authentication failed", b"fatal: cannot lock ref 'SOCKS5'",
+                      b"error: RPC failed; curl 97 User was rejected by the SOCKS5 server",
+                      b"fatal: unable to access 'https://x/': SSL certificate problem: expired"):
+            with mock.patch.object(package, "hotspot_available", return_value=True), \
+                    mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 128, b"", error)) as run, \
+                    mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+                package.git(self.root, *args)
+            run.assert_called_once()
+
+    def test_socks_failure_resumes_same_file_directly_with_size_and_https_bounds(self):
+        for asset, code in ((package.ARCHIVE, 97), ("openpilot-card.xz", 7), ("part.xz", 18)):
+            archive = self.root / asset
+            url = "https://example.invalid/" + asset
+
+            def transfer(cmd, **kwargs):
+                self.assertEqual(cmd[0:2], ["curl", "-q"])
+                self.assertEqual(cmd[-2:], [str(archive), url])
+                for key, value in (("--max-filesize", "6"), ("--proto", "=https"), ("--proto-redir", "=https")):
+                    self.assertEqual(cmd[cmd.index(key) + 1], value)
+                if "--proxy" in cmd:
+                    self.assertEqual(cmd[2:6], ["--proxy", "socks5h://172.20.10.1:9876", "--noproxy", ""])
+                    archive.write_bytes(b"abc")
+                    return subprocess.CompletedProcess(cmd, code)
+                self.assertEqual(cmd[2:4], ["--noproxy", "*"])
+                self.assertEqual(cmd[cmd.index("-C") + 1], "-")
+                self.assertEqual(archive.read_bytes(), b"abc")
+                archive.write_bytes(b"abcdef")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(installer, "hotspot_available", side_effect=[True, False]), \
+                    mock.patch.object(subprocess, "run", side_effect=transfer) as run, mock.patch("time.sleep") as sleep:
+                installer.download_release(archive, 6, url)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(archive.read_bytes(), b"abcdef")
+                sleep.assert_not_called()
+
+    def test_short_read_keeps_a_reachable_proxy_and_complete_cache_skips_probe(self):
+        archive = self.root / "delta.xz"
+        archive.write_bytes(b"abc")
+        with mock.patch.object(installer, "hotspot_available", return_value=True) as available, \
+                mock.patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 18), subprocess.CompletedProcess([], 0),
+                ]) as run, mock.patch("time.sleep"):
+            installer.download_release(archive, 6, "https://example.invalid/delta.xz")
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                self.assertIn(package.HOTSPOT_PROXY, call.args[0])
+                self.assertIn("-C", call.args[0])
+            available.reset_mock()
+            archive.write_bytes(b"abcdef")
+            installer.download_release(archive, 6, "https://example.invalid/delta.xz")
+            available.assert_not_called()
+
+
 @unittest.skipUnless(os.name == "posix", "Linux fixture")
 class TUNAReleaseTest(unittest.TestCase):
     def setUp(self):
@@ -602,7 +731,12 @@ sys.exit(tuna_c4_install.main())
         package.git(checkout, "remote", "add", "origin", (self.workspace / "unrelated").as_uri())
         package.git(checkout, "config", f"url.{self.root.as_uri()}.insteadOf", package.SOURCE_REPOSITORY)
         self.assertNotEqual(package.git(checkout, "cat-file", "-e", self.source, check=False).returncode, 0)
-        self.assertEqual(package.check_manifest(checkout, self.release, self.data, fetch_source=True), self.manifest)
+        config = checkout / ".git/config"
+        before = config.read_bytes()
+        with mock.patch.object(package, "hotspot_available", return_value=True) as available:
+            self.assertEqual(package.check_manifest(checkout, self.release, self.data, fetch_source=True), self.manifest)
+        available.assert_called_once()
+        self.assertEqual(config.read_bytes(), before)
         self.assertEqual(package.git(checkout, "rev-parse", "HEAD").stdout.strip().decode(), self.release)
         self.assertEqual(package.git(checkout, "rev-parse", "--abbrev-ref", "@{upstream}").stdout.strip(), b"tuna/TUNA-RUST")
 

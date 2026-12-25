@@ -7,7 +7,7 @@ use super::{
     pull_progress::COMMA,
     runner::{Completed, Failure},
 };
-use crate::{json_fields::set, Value};
+use crate::{git_config::hotspot, json_fields::set, Value};
 
 /// Shown for the comma: its update was neither checked nor staged.
 pub(super) const SKIPPED: &str = "skipped";
@@ -53,13 +53,9 @@ pub(super) fn unreachable(output: &str) -> bool {
         let line = line
             .strip_prefix("Git configuration repair failed: ")
             .unwrap_or(line);
-        let reason = if line.starts_with("fatal: unable to access '") {
-            line.rsplit_once("': ").map(|(_, reason)| reason)
-        } else {
-            line.strip_prefix("error: RPC failed; ")
-        };
-        if let Some(reason) = reason {
-            return UNREACHED.iter().any(|text| reason.contains(text));
+        if let Some(reason) = hotspot::http_reason(line) {
+            return hotspot::proxy_failure(reason)
+                || UNREACHED.iter().any(|text| reason.contains(text));
         }
         // The limits in git_config for the two commands that use the network.
         let command = ["ls-remote", "fetch"]
@@ -151,6 +147,9 @@ mod tests {
     fn only_an_unreached_server_is_offline() {
         for reason in [
             "Could not resolve host: github.com",
+            "Failed to receive SOCKS response, proxy closed connection",
+            "cannot complete SOCKS5 connection to github.com. (5)",
+            "Failed to connect to 172.20.10.1 port 9876 after 0 ms",
             "Failed to connect to github.com port 443 after 21 ms: Couldn't connect to server",
             "Failed to connect to github.com port 443 after 3 ms: Could not connect to server",
             "Failed to connect to github.com port 443: Connection refused",
@@ -173,6 +172,7 @@ mod tests {
             "Command '['git', 'ls-remote', '--heads', 'tuna']' timed out after 30.0 seconds",
             "Command '['git', 'fetch', '--no-tags', '--', 'tuna', 'refs/heads/TUNA-RUST']' timed out after 180 seconds",
             "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds\nfatal: early EOF",
+            "error: RPC failed; curl 97 cannot complete SOCKS5 connection to github.com. (1)",
             "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
             "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\nfatal: Could not read from remote repository.",
             "ssh: connect to host github.com port 22: Network is unreachable\nfatal: Could not read from remote repository.",
@@ -203,6 +203,11 @@ mod tests {
             "fatal: unable to access 'https://github.com/a/b.git/': SSL certificate problem: certificate is not yet valid",
             "fatal: unable to access 'https://github.com/a/b.git/': server certificate verification failed. CAfile: none CRLfile: none",
             "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve proxy: proxy.invalid",
+            "fatal: unable to access 'https://github.com/a/b.git/': No authentication method was acceptable.",
+            "error: RPC failed; curl 97 User was rejected by the SOCKS5 server",
+            "fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 407",
+            "fatal: cannot lock ref 'refs/remotes/origin/SOCKS5': reference already exists",
+            "Remote branch tuna/curl 97 cannot complete SOCKS5 connection is unavailable.",
             // The words are in the URL or a branch name, not in the reason.
             "fatal: unable to access 'https://x/Connection refused/Could not resolve host: /': The requested URL returned error: 404",
             "Remote branch tuna/Connection timed out is unavailable.",

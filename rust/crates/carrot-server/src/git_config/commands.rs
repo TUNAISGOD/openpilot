@@ -1,6 +1,6 @@
 use super::{text, Failure, Repository};
 use crate::{Error, Value};
-use openpilot_process_supervision::{CaptureError, CapturedCommand};
+use openpilot_process_supervision::CaptureError;
 use std::{os::unix::process::ExitStatusExt, path::Path, time::Duration};
 
 #[derive(Clone, Copy)]
@@ -63,16 +63,7 @@ pub(super) fn run(
     args: &[&str],
     deadline: Deadline,
 ) -> Result<Completed, Failure> {
-    let request = CapturedCommand {
-        launcher: repository.launcher.into(),
-        cwd: repository.directory.into(),
-        argv: std::iter::once("git")
-            .chain(args.iter().copied())
-            .map(Into::into)
-            .collect(),
-    };
-    let output = request
-        .capture(Duration::from_secs(deadline.seconds()), repository.lock)
+    let output = super::hotspot::capture(repository, args, Duration::from_secs(deadline.seconds()))
         .map_err(|error| match error {
             CaptureError::Timeout { .. } => {
                 let command = Value::Array(

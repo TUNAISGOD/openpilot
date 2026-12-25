@@ -16,9 +16,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agnos_runtime import CODEC, codec_ok, install_codec
 from tuna_c4_package import (
-    AGNOS_VERSION, ARCHIVE, HELPER, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
+    AGNOS_VERSION, ARCHIVE, HELPER, HOTSPOT_PROXY, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
     blob, check_elf, check_manifest, copy_hash, describe, digest, git,
-    incremental_parts, unpack_package, unpack_part,
+    hotspot_available, incremental_parts, unpack_package, unpack_part,
 )
 
 BIN = "rust/bin"
@@ -192,12 +192,15 @@ def download_release(archive, size, url):
     deadline = time.monotonic() + 55
     retries = 12
     restarted = False
+    retry_direct = False
     while True:
         existing = partial_size(archive, size)
         if existing == size:
             return  # unpack_package still checks the full digest.
+        proxy = not retry_direct and hotspot_available()
+        route = ["--proxy", HOTSPOT_PROXY, "--noproxy", ""] if proxy else ["--noproxy", "*"]
         cmd = [
-            "curl", "-q", "--fail", "--silent", "--show-error", "--location",
+            "curl", "-q", *route, "--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https",
             "--speed-time", "60", "--speed-limit", "10240",
             "--connect-timeout", "20", "--max-time", "600",
@@ -211,11 +214,20 @@ def download_release(archive, size, url):
         code = result.returncode
         if code == 0:
             return
+        # Resume a broken proxy transfer directly, even if a long transfer
+        # used up the initial Wi-Fi startup window. Still bound the retries.
+        retry_direct = proxy and code in (5, 7, 97)
+        if proxy and code in (18, 28, 52, 55, 56):
+            # A short read or a slow origin need not mean the proxy stopped.
+            retry_direct = not hotspot_available()
+        if retry_direct and retries:
+            retries -= 1
+            continue
         if existing and code in (33, 36) and not restarted:
             archive.unlink(missing_ok=True)
             restarted = True
             continue
-        if code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92) or not retries or time.monotonic() + 4 > deadline:
+        if code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 97) or not retries or time.monotonic() + 4 > deadline:
             raise subprocess.CalledProcessError(code, cmd, output=result.stdout)
         retries -= 1
         time.sleep(4)

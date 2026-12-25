@@ -1,4 +1,5 @@
 use super::{read::Context, Failure};
+use crate::git_config::hotspot;
 use openpilot_process_supervision::{CapturedChild, CapturedCommand};
 use std::{
     io::Read,
@@ -98,11 +99,18 @@ pub(super) async fn run(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(i32, String), Failure> {
-    let argv = std::iter::once("git")
-        .chain(args.iter().copied())
-        .map(Into::into)
-        .collect();
-    run_program(context, argv, timeout).await
+    let proxy = hotspot::network(args) && tokio::task::spawn_blocking(hotspot::available).await?;
+    let start = std::time::Instant::now();
+    let result = run_program(context, hotspot::git_argv(args, proxy), timeout).await?;
+    if proxy && result.0 != 0 && hotspot::retry_direct(&result.1) {
+        return run_program(
+            context,
+            hotspot::git_argv(args, false),
+            timeout.saturating_sub(start.elapsed()),
+        )
+        .await;
+    }
+    Ok(result)
 }
 
 pub(super) async fn stage_update(
