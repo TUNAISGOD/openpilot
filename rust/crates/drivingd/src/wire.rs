@@ -156,6 +156,7 @@ pub fn desire_input(
             stock_atc_pass: continuation && navigation.get_stock_atc_pass(),
             stock_atc_idle: continuation && navigation.get_stock_atc_idle(),
             stock_route_epoch: route.get_start_mono_time(),
+            lane_change_banned: car.get_navi_tunnel() || car.get_navi_roundabout(),
             atc_type: navigation.get_atc_type()?.to_str()?.to_owned(),
             command_index: navigation.get_carrot_cmd_index().into(),
             command: navigation.get_carrot_cmd()?.to_str()?.to_owned(),

@@ -4,6 +4,7 @@ use super::{
     turn::turn_mapping,
     CarrotServ, TickInput,
 };
+use crate::curve::{HOLD_BUDGET_RATIO, HOLD_MIN_LAT};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -596,8 +597,6 @@ fn hold_vision_limit(candidates: &mut [(f64, &str)], ego_kph: f64) {
     }
 }
 
-const HOLD_MIN_LAT: f64 = 1.0;
-const HOLD_BUDGET_RATIO: f64 = 1.4;
 const HOLD_MAX_LAT: f64 = 2.5;
 
 impl CarrotServ {

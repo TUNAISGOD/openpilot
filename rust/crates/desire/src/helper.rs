@@ -47,6 +47,9 @@ pub struct DesireHelper {
     pub atc_type: String,
     pub atc_active: u8,
     pub auto_lane_change_enable: bool,
+    /// A new right pocket was the reason ATC could enter PreLaneChange.
+    #[serde(skip)]
+    opening_on_entry: bool,
     pub next_lane_change: bool,
     pub keep_pulse_timer: f64,
     pub config: Config,
@@ -242,6 +245,7 @@ impl Default for DesireHelper {
             atc_type: String::new(),
             atc_active: 0,
             auto_lane_change_enable: false,
+            opening_on_entry: false,
             next_lane_change: false,
             keep_pulse_timer: 0.0,
             config: Config::default(),
@@ -967,6 +971,7 @@ impl DesireHelper {
     ) -> Result<u8, InvalidModel> {
         // An update that fails validation leaves no gates of an older frame.
         self.gates = Gates::default();
+        let was_opening = std::mem::take(&mut self.opening_on_entry);
         // A turn-intent candidate is taken by this update or never.
         let intent = self.turn_intent.take();
         self.turn_intent_take = None;
@@ -985,6 +990,14 @@ impl DesireHelper {
         let car = &input.car;
         let below_speed = car.v_ego < MIN_SPEED;
         let trailer = car.trailer_connected;
+        // Far from the turn we wait silently for a lane. On the very frame
+        // the right pocket opens, sides() can make last_lane false AND let
+        // atc_blinker start the request. Remember the actual approach side.
+        let from_right_edge = self.atc_type == "atc right"
+            && !self.right.edge_available
+            && !self.right.lane_available
+            && self.right.lane_exist_count.counter <= -FAR_LANE_LINE_FRAMES
+            && self.right.lane_width_count.counter < 0;
         self.sides(input);
         if trailer {
             self.left.lane_change_available = false;
@@ -1327,6 +1340,33 @@ impl DesireHelper {
             && !pocket_blindspot;
         let retry_blocked =
             atc_only && side.is_some_and(|side| side.lane_line_info_raw.div_euclid(10) == 2);
+        // Carry only that opening, never admission into an existing lane.
+        // A missed window, obstruction, intent change or cancellation loses it.
+        self.opening_on_entry = atc_only
+            && !input.navigation.stock_atc_turn
+            && !orange_lc_blocked
+            && blinker == 2
+            && self.atc_type == "atc right"
+            && input.navigation.x_turn_info == 2
+            && (POCKET_TURN_MIN_DIST..=POCKET_ENTRY_MAX_M)
+                .contains(&input.navigation.x_dist_to_turn)
+            && vehicle_ready
+            && input.lateral_active
+            && !trailer
+            && !car.steering_pressed
+            && !input.navigation.lane_change_banned
+            && !car.right_blindspot
+            && self.right.bsd_hold_counter == 0
+            && self.right.edge_available
+            && self.right.lane_available_trigger
+            && self.right.lane_change_available
+            && match self.lane_change_state {
+                State::Off => from_right_edge && !self.prev_desire_enabled,
+                State::PreLaneChange => was_opening && self.lane_change_direction == 2,
+                _ => false,
+            };
+        let entry_ready =
+            self.opening_on_entry && self.right.lane_width > 2.5 && self.lane_change_delay == 0.0;
         let mut auto_trigger = false;
         if let Some(side) = side.filter(|_| enabled && !trailer) {
             auto_trigger = if self.carrot_lane_change_count > 0
@@ -1334,7 +1374,7 @@ impl DesireHelper {
             {
                 side.lane_change_available
             } else {
-                self.auto_lane_change_enable
+                (self.auto_lane_change_enable || entry_ready)
                     && side.edge_available
                     && (side.lane_available_trigger || side.lane_appeared)
                     && !side.side_object_detected
@@ -1349,6 +1389,13 @@ impl DesireHelper {
                     "False"
                 }
             );
+            if self.opening_on_entry {
+                self.desire_log.push_str(if entry_ready {
+                    "pocket ready"
+                } else {
+                    "pocket waiting"
+                });
+            }
         } else {
             self.auto_lane_change_enable = false;
             self.next_lane_change = false;
@@ -1719,8 +1766,16 @@ impl DesireHelper {
                             } else {
                                 car.steering_torque < 0.0
                             };
-                        let dir_idx = if self.lane_change_direction == 1 { 0 } else { 1 };
-                        let dir_side = if dir_idx == 0 { &self.left } else { &self.right };
+                        let dir_idx = if self.lane_change_direction == 1 {
+                            0
+                        } else {
+                            1
+                        };
+                        let dir_side = if dir_idx == 0 {
+                            &self.left
+                        } else {
+                            &self.right
+                        };
                         // A yellow boundary (CCNC or camera) only blocks the START of a
                         // change. Once the change is under way the yellow flag is not
                         // checked: the observer flickered yellow mid-change (2026-12-12
@@ -2106,6 +2161,10 @@ impl DesireHelper {
 /// blind spot and side clear. The car's own blind-spot signal counts even when
 /// Metres from the turn point below which the turn phase no longer looks for a pocket.
 const POCKET_TURN_MIN_DIST: f64 = 30.0;
+/// Only carry a simultaneous opening close to a routed right turn.
+const POCKET_ENTRY_MAX_M: f64 = 100.0;
+/// Require a sustained absence of the outer line before a pocket opens.
+const FAR_LANE_LINE_FRAMES: i64 = 20;
 /// Seconds in the next lane after which a change ends even if the model's
 /// lane-change probability stays up (phone models: normal changes finished a
 /// median 1.3 s, 90 % 2.1 s after the crossing; the second lane came 2.2-4.5 s).
@@ -3356,6 +3415,75 @@ mod pocket_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_right_pocket_can_open_on_the_same_frame_as_the_atc_request() {
+        for blocked in [
+            "clear",
+            "bsd",
+            "line",
+            "torque",
+            "banned",
+            "other",
+            "invalid",
+            "ccnc",
+            "camera",
+            "delay",
+            "stock",
+            "malformed",
+        ] {
+            let mut helper = DesireHelper::new(false, None);
+            let mut approach = input(40., "atc right", false);
+            approach.navigation.x_turn_info = if blocked == "other" { 0 } else { 2 };
+            approach.navigation.x_dist_to_turn = 78.;
+            approach.model.road_edges[1] = vec![3.05; N];
+            run(&mut helper, &approach, 40);
+            assert_eq!(helper.lane_change_state, State::Off);
+            // A widening edge, no already painted outer boundary and no
+            // prior BSD activation. Wait for the one-second mean as well.
+            let mut opening = approach.clone();
+            opening.model.lane_lines[3] = vec![4.7; N];
+            opening.model.road_edges[1] = vec![5.2; N];
+            opening.car.right_blindspot = blocked == "bsd";
+            opening.navigation.lane_change_banned = blocked == "banned";
+            opening.navigation.stock_atc_turn = blocked == "stock";
+            if blocked == "ccnc" {
+                helper.config.ccnc_auto_lc_block = true;
+                opening.remote_lane_block[1] = crate::types::RemoteLaneBlock::Yellow;
+            }
+            if blocked == "camera" {
+                opening.car.right_lane_line = 20;
+            }
+            if blocked == "delay" {
+                helper.config.delay_tenths = 15.;
+            }
+            opening.car.can_valid = blocked != "invalid";
+            opening.navigation.noo_line_block[1] = blocked == "line";
+            helper.config.noo_line_guard = 1;
+            helper.config.need_torque = i32::from(blocked == "torque");
+            let mut started = false;
+            for frame in 0..28 {
+                if blocked == "malformed" && frame == 10 {
+                    assert!(helper.opening_on_entry);
+                    let mut malformed = opening.clone();
+                    malformed.model.road_edges[1].clear();
+                    assert!(helper
+                        .update(&malformed, Config::default, |_| None)
+                        .is_err());
+                    assert!(!helper.opening_on_entry);
+                    continue;
+                }
+                step(&mut helper, &opening);
+                if helper.lane_change_state == State::Starting {
+                    assert!(helper.right.lane_width > 2.5);
+                    assert_eq!(helper.desire, 4);
+                    started = true;
+                    break;
+                }
+            }
+            assert_eq!(started, blocked == "clear", "{blocked}");
         }
     }
 

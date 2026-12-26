@@ -241,6 +241,8 @@ pub struct Navigation {
     pub stock_atc_pass: bool,
     pub stock_atc_idle: bool,
     pub stock_route_epoch: u64,
+    /// Stock navigation reports a restricted tunnel or a roundabout.
+    pub lane_change_banned: bool,
     pub atc_type: String,
     pub command_index: i64,
     pub command: String,
