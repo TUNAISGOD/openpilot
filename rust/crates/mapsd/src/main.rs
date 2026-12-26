@@ -40,10 +40,12 @@ use std::{
     time::Duration,
 };
 mod approach;
+mod model_tiles;
 mod stock_diagnostic;
 mod stock_refresh;
 mod vehicle_display;
 mod web_stock;
+use model_tiles::ModelTiles;
 use vehicle_display::VehicleDisplay;
 use web_stock::{Guidance, Target, WebStock};
 
@@ -624,8 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut publisher = PubMaster::for_runtime(&["mapRenderState"])?;
     let mut renderer = MapRenderer::default();
     let mut config = TileConfig::read(&params);
-    let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
-    let mut tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
+    let mut tiles = ModelTiles::new(&config)?;
     let mut web_stock = WebStock::default();
     let mut vehicle_display = VehicleDisplay::default();
     let mut invalid_external_route = false;
@@ -667,8 +668,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if current != config {
                 config = current;
                 panel.set_token(&config);
-                let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(monotonic);
-                tiles = HybridTiles::new(&store_root(), config.connect(), clock)?;
+                tiles = ModelTiles::new(&config)?;
                 // Decoded roads and cached gaps belong to the previous source.
                 renderer = MapRenderer::default();
                 web_stock.set_source(|| config.connect());
@@ -901,6 +901,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    Err(Error::Pending) => {
+                        observation_reason = Some("stock_tile_retry");
+                        None
+                    }
                     Err(error) => {
                         observation_reason = Some("stock_tile_error");
                         retry_tiles(&mut match_retry, &error, &mut renderer, &mut tiles, &config);
@@ -915,7 +919,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .and_then(|path| path.distance(motion))
                     .map(|distance| (candidate, distance));
-                // Stamp the observation, not the end of a blocking tile fetch.
+                // Stamp the observation, not the end of the lookup.
                 send_match(&mut publisher, now, matched);
                 had_match = false;
             }
@@ -972,13 +976,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             Ok(path.ok())
         }) {
-            retry_tiles(
-                &mut approach_retry,
-                &error,
-                &mut renderer,
-                &mut tiles,
-                &config,
-            );
+            if matches!(error, Error::Pending) {
+                observation_reason = Some("stock_tile_retry");
+            } else {
+                retry_tiles(
+                    &mut approach_retry,
+                    &error,
+                    &mut renderer,
+                    &mut tiles,
+                    &config,
+                );
+            }
         }
         let approach_map = approach.verified(hint, now);
         if approach_map.is_some() {
@@ -1092,6 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
         let mut render_failure = None;
+        let mut pending = false;
         if let Some((pose, points)) = render_input {
             match renderer.render(&mut tiles, pose, Some(points)) {
                 Ok(result) if result.valid() => {
@@ -1109,6 +1118,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         "stock_road_position"
                     });
+                }
+                Err(Error::Pending) => {
+                    pending = true;
+                    reason = "tiles";
+                    render_failure = Some("stock_tile_retry");
                 }
                 Err(error) => {
                     reason = "tiles";
@@ -1134,10 +1148,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reason = "slow";
             render_failure = Some("stock_render_timeout");
         }
-        next_render = map_retry.limit_deadline(
-            finished,
-            render_deadline(started, finished, stock_active, map.valid),
-        );
+        next_render = if pending {
+            // A queued tile is neither an empty tile nor a failed request.
+            finished + (elapsed * 10.).max(0.1)
+        } else {
+            map_retry.limit_deadline(
+                finished,
+                render_deadline(started, finished, stock_active, map.valid),
+            )
+        };
         if wanted {
             let logged_reason = if approach_map.is_some() && map.valid {
                 "approach_ready"
@@ -1177,14 +1196,17 @@ fn retry_tiles(
     retry: &mut MapRetry,
     error: &Error,
     renderer: &mut MapRenderer,
-    tiles: &mut HybridTiles<Source>,
+    tiles: &mut ModelTiles,
     config: &TileConfig,
 ) {
     let (delay, rebuild) = retry.fail(error, monotonic());
     eprintln!("mapsd: tiles unavailable, retry in {delay:.0} seconds, rebuild={rebuild}");
     if rebuild {
         *renderer = MapRenderer::default();
-        tiles.reset_remote(config.connect());
+        match ModelTiles::new(config) {
+            Ok(next) => *tiles = next,
+            Err(error) => eprintln!("mapsd: restart vector tile worker: {error}"),
+        }
     }
 }
 

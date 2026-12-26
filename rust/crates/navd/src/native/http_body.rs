@@ -1,7 +1,7 @@
 use crate::route::RequestError;
 use std::io::{self, Read};
 
-pub(super) fn decompress(mut bytes: Vec<u8>, encoding: &str) -> io::Result<Vec<u8>> {
+pub(super) fn decompress(mut bytes: Vec<u8>, encoding: &str, limit: u64) -> io::Result<Vec<u8>> {
     if matches!(encoding, "gzip" | "br") {
         return Ok(bytes);
     }
@@ -23,22 +23,30 @@ pub(super) fn decompress(mut bytes: Vec<u8>, encoding: &str) -> io::Result<Vec<u
         let mut decoded = Vec::new();
         match mode {
             "gzip" | "x-gzip" => {
-                flate2::read::MultiGzDecoder::new(bytes.as_slice()).read_to_end(&mut decoded)?;
+                flate2::read::MultiGzDecoder::new(bytes.as_slice())
+                    .take(limit + 1)
+                    .read_to_end(&mut decoded)?;
             }
             "br" => {
                 brotli_decompressor::Decompressor::new(bytes.as_slice(), 4096)
+                    .take(limit + 1)
                     .read_to_end(&mut decoded)?;
             }
             _ => {
                 if flate2::read::ZlibDecoder::new(bytes.as_slice())
+                    .take(limit + 1)
                     .read_to_end(&mut decoded)
                     .is_err()
                 {
                     decoded.clear();
                     flate2::read::DeflateDecoder::new(bytes.as_slice())
+                        .take(limit + 1)
                         .read_to_end(&mut decoded)?;
                 }
             }
+        }
+        if decoded.len() as u64 > limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
         bytes = decoded;
     }

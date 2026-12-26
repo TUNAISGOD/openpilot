@@ -134,6 +134,7 @@ impl RouteEngine {
     }
 
     fn refresh_token<P: Ports>(&mut self, token: &str, ports: &mut P) -> Result<(), Error> {
+        let token = token.trim();
         if token != self.mapbox_token {
             self.mapbox_token = token.to_owned();
             self.clear_route(ports)?;

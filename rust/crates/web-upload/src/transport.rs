@@ -1,4 +1,5 @@
 use crate::CHUNK_SIZE;
+use openpilot_http_transport::hotspot::upload::UploadAgent;
 use std::time::{Duration, Instant};
 use ureq::unversioned::{
     resolver::DefaultResolver,
@@ -104,7 +105,7 @@ fn completed<T>(
         result
     }
 }
-pub(crate) fn agent(policy: Policy) -> ureq::Agent {
+pub(crate) fn agent(policy: Policy) -> UploadAgent {
     let connect = match policy {
         Policy::Total => None,
         Policy::File => Some(Duration::from_secs(20)),
@@ -131,11 +132,48 @@ pub(crate) fn agent(policy: Policy) -> ureq::Agent {
         deadline: deadline.clone(),
     };
     match policy {
-        Policy::Socket(_) => ureq::Agent::with_parts(config, connector, DefaultResolver::default()),
-        Policy::Total | Policy::File => ureq::Agent::with_parts(
+        Policy::Socket(_) => UploadAgent::direct(ureq::Agent::with_parts(
             config,
             connector,
-            deadline.resolver(matches!(policy, Policy::File)),
-        ),
+            DefaultResolver::default(),
+        )),
+        Policy::Total | Policy::File => {
+            let direct = ureq::Agent::with_parts(
+                config,
+                connector,
+                deadline.resolver(matches!(policy, Policy::File)),
+            );
+            UploadAgent::new(direct, move |inner| Box::new(Timed { inner, policy }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_uploads_keep_their_original_timeouts_and_buffers() {
+        let url = url::Url::parse("https://192.168.1.20/upload").unwrap();
+        for (policy, connect) in [
+            (Policy::Total, None),
+            (Policy::File, Some(Duration::from_secs(20))),
+            (
+                Policy::Socket(Duration::from_secs(12)),
+                Some(Duration::from_secs(12)),
+            ),
+        ] {
+            let clients = agent(policy);
+            let selected = clients.select(&url);
+            assert!(!selected.via_phone);
+            let config = selected.agent.config();
+            assert_eq!(config.max_redirects(), 0);
+            assert_eq!(config.timeouts().connect, connect);
+            assert_eq!(config.input_buffer_size(), CHUNK_SIZE);
+            assert_eq!(config.output_buffer_size(), CHUNK_SIZE + 4096);
+            if !matches!(policy, Policy::Socket(_)) {
+                assert!(config.proxy().is_none());
+            }
+        }
     }
 }

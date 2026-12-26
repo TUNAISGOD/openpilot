@@ -3010,7 +3010,10 @@ dependencies = [
 name = "openpilot-http-transport"
 version = "0.1.0"
 dependencies = [
+ "openpilot-process-supervision",
  "ureq",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4243,6 +4246,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "encoding_rs",
+ "openpilot-http-transport",
  "openpilot-logging",
  "openpilot-runtime-core",
  "rand 0.9.5",

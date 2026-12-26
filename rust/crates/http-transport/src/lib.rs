@@ -5,6 +5,9 @@ use ureq::unversioned::{
     transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport},
 };
 
+#[cfg(feature = "hotspot")]
+pub mod hotspot;
+
 pub fn socket_timeout_agent(config: ureq::config::Config, timeout: Duration) -> ureq::Agent {
     ureq::Agent::with_parts(
         config,

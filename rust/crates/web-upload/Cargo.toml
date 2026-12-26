@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+openpilot-http-transport = { path = "../http-transport", default-features = false, features = ["hotspot"] }
 openpilot-logging = { path = "../logging" }
 openpilot-runtime-core = { path = "../runtime-core" }
 serde = { version = "1", features = ["derive"] }

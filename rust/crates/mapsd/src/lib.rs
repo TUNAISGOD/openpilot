@@ -18,6 +18,8 @@ pub mod vector_tile;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("vector tile pending")]
+    Pending,
     #[error("{0}")]
     Format(&'static str),
     #[error(transparent)]

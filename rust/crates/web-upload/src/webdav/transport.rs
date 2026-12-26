@@ -1,10 +1,11 @@
 use super::{WebDav, WebDavError};
+use openpilot_http_transport::hotspot::upload::UploadAgent;
 use std::{io::Read, time::Duration};
 use ureq::RequestExt;
 pub(super) const STREAM_BUFFER: usize = 64 * 1024;
 
-pub(super) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+pub(super) fn agent() -> UploadAgent {
+    let direct = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
         .max_redirects(0)
@@ -20,7 +21,8 @@ pub(super) fn agent() -> ureq::Agent {
         .output_buffer_size(STREAM_BUFFER)
         .user_agent("openpilot-rust-webdav")
         .build()
-        .new_agent()
+        .new_agent();
+    UploadAgent::new(direct, std::convert::identity)
 }
 
 pub(super) fn component(value: &str) -> Result<(), WebDavError> {
@@ -95,19 +97,27 @@ impl WebDav {
         for (name, value) in extra {
             builder = builder.header(*name, *value);
         }
+        let route = self.agent.select(url);
         let result = match body {
             Body::Stream { reader, .. } => builder
                 .body(ureq::SendBody::from_reader(reader))
                 .map_err(|_| WebDavError::Transport)?
-                .with_agent(&self.agent)
+                .with_agent(route.agent)
                 .run(),
             Body::Empty => builder
                 .body(())
                 .map_err(|_| WebDavError::Transport)?
-                .with_agent(&self.agent)
+                .with_agent(route.agent)
                 .run(),
         };
-        result.map_err(|_| WebDavError::Transport)
+        result.map_err(|_| {
+            if route.via_phone {
+                route.failed();
+                WebDavError::UploadTransport
+            } else {
+                WebDavError::Transport
+            }
+        })
     }
 
     pub(super) fn status(
@@ -147,6 +157,33 @@ impl WebDav {
             Err(error) => {
                 serde_json::json!({"ok":false,"error":error.to_string(),"target":"webdav","storageOnly":true})
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailnet_webdav_uses_direct_transport_and_keeps_method_and_path_checks() {
+        let clients = agent();
+        let selected = clients.select(&url::Url::parse("https://100.64.0.8/dav").unwrap());
+        assert!(!selected.via_phone);
+        let config = selected.agent.config();
+        assert!(config.allow_non_standard_methods());
+        assert!(config.proxy().is_none());
+        assert_eq!(config.max_redirects(), 0);
+        assert_eq!(config.input_buffer_size(), STREAM_BUFFER);
+        assert_eq!(config.output_buffer_size(), STREAM_BUFFER);
+        let timeouts = config.timeouts();
+        assert_eq!(timeouts.connect, Some(Duration::from_secs(10)));
+        assert_eq!(timeouts.send_body, Some(Duration::from_secs(180)));
+        assert_eq!(timeouts.recv_response, Some(Duration::from_secs(20)));
+        assert_eq!(timeouts.recv_body, Some(Duration::from_secs(20)));
+        assert_eq!(timeouts.global, Some(Duration::from_secs(240)));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\nb"] {
+            assert!(matches!(component(bad), Err(WebDavError::Path)));
         }
     }
 }

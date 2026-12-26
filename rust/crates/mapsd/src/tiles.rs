@@ -17,6 +17,9 @@ static NEXT_WRITER: AtomicU64 = AtomicU64::new(0);
 
 /// Refresh a version-less tile after this long.
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Recheck an empty Mapbox tile sooner when next read from disk. A
+/// temporary 404 must not hide newly available roads for a full month.
+const EMPTY_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Bytes kept on disk across versions; oldest files go first.
 pub const STORE_LIMIT: u64 = 1 << 30;
 /// The optional web preview gets a quarter of the model cache's disk budget.
@@ -370,8 +373,13 @@ impl<R: Remote> TileSource for HybridTiles<R> {
         let fresh = match (&local, &remote_version) {
             (None, _) => false,
             (Some(_), None) => true, // offline or no remote: the stored copy is what we have
-            (Some((dir, _, age)), Some(version)) => {
-                *dir == sanitize(version) && (version != "unversioned" || *age < MAX_AGE)
+            (Some((dir, tile, age)), Some(version)) => {
+                let max_age = if tile.as_ref().is_some_and(Vec::is_empty) {
+                    EMPTY_MAX_AGE
+                } else {
+                    MAX_AGE
+                };
+                *dir == sanitize(version) && (version != "unversioned" || *age < max_age)
             }
         };
         if fresh {
@@ -531,6 +539,23 @@ mod tests {
         assert_eq!(tiles.tile(15, 1, 2)?, Some(Vec::new()));
         assert_eq!(tiles.tile(15, 1, 2)?, Some(Vec::new()));
         assert_eq!(*fetches.lock().unwrap(), 1);
+
+        let expired = SystemTime::now() - EMPTY_MAX_AGE - Duration::from_secs(1);
+        for x in [1, 2] {
+            File::open(tiles.path("unversioned", 15, x, 2))?.set_modified(expired)?;
+        }
+        assert_eq!(tiles.tile(15, 2, 2)?.as_deref(), Some(&b"roads"[..]));
+        assert_eq!(*fetches.lock().unwrap(), 1, "normal tiles still fresh");
+        *online.lock().unwrap() = false;
+        assert_eq!(
+            tiles.tile(15, 1, 2)?,
+            Some(Vec::new()),
+            "keep offline fallback"
+        );
+        *online.lock().unwrap() = true;
+        *now.lock().unwrap() += 2.;
+        assert_eq!(tiles.tile(15, 1, 2)?, Some(Vec::new()));
+        assert_eq!(*fetches.lock().unwrap(), 2, "retry stale 404 on reconnect");
 
         tiles.reset_remote(None);
         assert_eq!(tiles.tile(15, 1, 2)?, Some(Vec::new()));

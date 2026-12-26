@@ -85,6 +85,34 @@ fn engine(ports: &mut Fake) -> RouteEngine {
 }
 
 #[test]
+fn whitespace_is_not_a_token_change_and_a_failed_route_can_retry() {
+    let mut ports = Fake::default();
+    ports.memory.insert(
+        "NavDestinationTemporary".into(),
+        r#"{"latitude": 37.0, "longitude": 127.005}"#.into(),
+    );
+    let mut engine = engine(&mut ports);
+    let mut blank = tick(0., false);
+    blank.token = " \r\n".into();
+    engine.update(blank, &mut ports).unwrap();
+    assert!(ports.submitted.is_empty());
+
+    let mut pasted = tick(1., false);
+    pasted.token = "  pk.test\r\n".into();
+    engine.update(pasted, &mut ports).unwrap();
+    assert_eq!(engine.mapbox_token, "pk.test");
+    assert_eq!(ports.submitted.len(), 1);
+    ports.answer = Some(Err(RequestError::Transport("offline".into())));
+    engine.update(tick(2., false), &mut ports).unwrap();
+    assert_eq!(ports.submitted.len(), 1);
+    engine.update(tick(3., false), &mut ports).unwrap();
+    assert_eq!(ports.submitted.len(), 2);
+    ports.answer = Some(Ok(answer()));
+    engine.update(tick(4., false), &mut ports).unwrap();
+    assert_eq!(ports.instructions.last(), Some(&true));
+}
+
+#[test]
 fn the_temporary_destination_wins_and_the_request_runs_off_the_loop() {
     let mut ports = Fake::default();
     ports.params.insert(

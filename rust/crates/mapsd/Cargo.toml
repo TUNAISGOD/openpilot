@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-native = ["dep:ureq", "dep:openpilot-messaging", "dep:openpilot-cereal", "dep:openpilot-params", "dep:signal-hook", "dep:capnp", "dep:rustix", "dep:openpilot-logging"]
+native = ["openpilot-navd/mapbox-http", "dep:ureq", "dep:openpilot-messaging", "dep:openpilot-cereal", "dep:openpilot-params", "dep:signal-hook", "dep:capnp", "dep:rustix", "dep:openpilot-logging"]
 
 [dependencies]
 flate2 = "1"

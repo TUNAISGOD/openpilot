@@ -1,6 +1,6 @@
 use crate::{diagnostics::python_text, Event, EventSink, Transfer, TransferError, UploadResponse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use openpilot_http_transport::socket_timeout_agent;
+use openpilot_http_transport::hotspot::upload::UploadAgent;
 use openpilot_logging::{log_site, record::Level, Value};
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::json;
@@ -110,9 +110,10 @@ struct Response {
     length: String,
 }
 impl HttpTransfer {
-    fn agent(&self) -> ureq::Agent {
+    fn agent(&self) -> UploadAgent {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .proxy(None)
             .max_redirects(0)
             .max_redirects_will_error(false)
             .timeout_connect(Some(self.socket_timeout))
@@ -121,7 +122,7 @@ impl HttpTransfer {
             // Preserve the inherited PUT default from the repository's uv.lock.
             .user_agent("python-requests/2.34.2")
             .build();
-        socket_timeout_agent(config, self.socket_timeout)
+        UploadAgent::socket_timeout(config, self.socket_timeout)
     }
     fn request(
         &self,
@@ -130,7 +131,7 @@ impl HttpTransfer {
         mut headers: BTreeMap<String, String>,
         mut body: Option<&mut Body>,
     ) -> Result<Response, TransferError> {
-        let agent = self.agent();
+        let agents = self.agent();
         for redirects in 0..=30 {
             let mut request = ureq::http::Request::builder()
                 .method(method.clone())
@@ -148,11 +149,15 @@ impl HttpTransfer {
             for (name, value) in &headers {
                 request = request.header(name, value);
             }
+            let route = agents.select(&url);
             let mut response = if let Some(ref mut body) = body {
-                agent.run(request.body(ureq::SendBody::from_reader(&mut **body))?)
+                route
+                    .agent
+                    .run(request.body(ureq::SendBody::from_reader(&mut **body))?)
             } else {
-                agent.run(request.body(())?)
-            }?;
+                route.agent.run(request.body(())?)
+            }
+            .inspect_err(|_| route.failed())?;
             let status = response.status().as_u16();
             let location = response
                 .headers()
@@ -160,7 +165,11 @@ impl HttpTransfer {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
             let mut bytes = Vec::new();
-            response.body_mut().as_reader().read_to_end(&mut bytes)?;
+            response
+                .body_mut()
+                .as_reader()
+                .read_to_end(&mut bytes)
+                .inspect_err(|_| route.failed())?;
             if let Some(location) =
                 location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
             {
@@ -306,5 +315,101 @@ impl Transfer for HttpTransfer {
         events: &mut dyn EventSink,
     ) -> Result<UploadResponse, TransferError> {
         self.do_upload(key, path, events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn transfer() -> HttpTransfer {
+        HttpTransfer {
+            api_host: String::new(),
+            dongle_id: String::new(),
+            key: None,
+            version_header: PathBuf::new(),
+            fake_upload: false,
+            socket_timeout: Duration::from_secs(3),
+        }
+    }
+
+    #[test]
+    fn private_cloud_endpoints_keep_socket_timeouts_without_environment_proxies() {
+        let clients = transfer().agent();
+        for host in [
+            "localhost",
+            "192.168.1.1",
+            "100.85.0.1",
+            "[fd7a:115c:a1e0::42]",
+        ] {
+            let url = url::Url::parse(&format!("https://{host}/logs")).unwrap();
+            let route = clients.select(&url);
+            assert!(!route.via_phone);
+            let config = route.agent.config();
+            assert!(config.proxy().is_none());
+            assert_eq!(config.max_redirects(), 0);
+            assert_eq!(config.timeouts().connect, Some(Duration::from_secs(3)));
+            assert_eq!(config.timeouts().global, None);
+            assert_eq!(config.timeouts().send_body, None);
+            assert_eq!(config.timeouts().recv_body, None);
+        }
+    }
+
+    #[test]
+    fn manual_307_rewinds_the_file_and_strips_cross_origin_credentials() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = url::Url::parse(&format!("http://{}/logs", first.local_addr().unwrap())).unwrap();
+        let destination = second.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for (listener, initial) in [(first, true), (second, false)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.starts_with("put /logs http/1.1\r\n"));
+                assert!(headers.contains("user-agent: python-requests/2.34.2\r\n"));
+                assert_eq!(headers.contains("authorization:"), initial);
+                assert_eq!(headers.contains("cookie:"), initial);
+                let mut body = [0; 9];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"route-log");
+                if initial {
+                    write!(socket, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/logs\r\nContent-Length: 0\r\n\r\n").unwrap();
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        });
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"route-log").unwrap();
+        let mut body = Body::File(file);
+        let response = transfer()
+            .request(
+                url,
+                ureq::http::Method::PUT,
+                BTreeMap::from([
+                    ("authorization".to_owned(), "fixture".to_owned()),
+                    ("cookie".to_owned(), "test=1".to_owned()),
+                ]),
+                Some(&mut body),
+            )
+            .unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(response.length, "9");
+        server.join().unwrap();
     }
 }

@@ -157,6 +157,8 @@ impl FolderUpload<'_> {
                     Body::Stream(&mut stream),
                 );
                 let sent = stream.sent;
+                // Keep the original reader error, but never restart a failed tunnel.
+                let stop = matches!(response, Err(Error::UploadTransport(_)));
                 let response = match stream.error.take() {
                     Some(error) => Err(error),
                     None => response,
@@ -193,6 +195,9 @@ impl FolderUpload<'_> {
                     Err(error) => {
                         observer.check()?;
                         last_error = Some(error);
+                        if stop {
+                            break;
+                        }
                     }
                 }
             }

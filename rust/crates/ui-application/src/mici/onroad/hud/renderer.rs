@@ -37,6 +37,7 @@ type OverlayKey = (
     bool,
     Option<openpilot_mapsd::noo::State>,
     Option<decel::Hint>,
+    Option<panel::DriveMode>,
 );
 pub struct Hud {
     decel: decel::Tracker,
@@ -231,6 +232,14 @@ impl Widget for Hud {
             &self.context.messages.borrow().state,
             (self.context.now_monotonic)(),
         );
+        // A mode change or plan expiry must invalidate the cached panel immediately.
+        let mode = self.context.translations.update(|catalog| {
+            panel::DriveMode::read(
+                &self.context.messages.borrow().state,
+                (self.context.now_monotonic)(),
+                catalog.language(),
+            )
+        });
         let key = (
             state.key.clone(),
             self.traffic.clone(),
@@ -238,6 +247,7 @@ impl Widget for Hud {
             self.critical,
             self.noo.state,
             decel,
+            mode,
         );
         let mut overlay = std::mem::replace(
             &mut self.overlay,
@@ -256,7 +266,7 @@ impl Widget for Hud {
             state.control(frame.index),
             || clock(),
             |draw| {
-                self.panel(draw, &row, decel)?;
+                self.panel(draw, &row, decel, mode)?;
                 let (traffic_drawn, clock_right, wheel_y, wheel_height) =
                     self.draw_wheel(frame, draw)?;
                 let rect = self.state.rect;

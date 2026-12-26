@@ -37,7 +37,7 @@ impl Read for Body<'_> {
     }
 }
 pub(crate) struct Client {
-    agent: ureq::Agent,
+    agent: openpilot_http_transport::hotspot::upload::UploadAgent,
     total: Option<Duration>,
     requests: bool,
     allow_redirects: bool,
@@ -101,13 +101,14 @@ impl Client {
                     builder = builder.header("Content-Length", length);
                 }
             }
+            let route = self.agent.select(&url);
             let total = self
                 .total
                 .map(|duration| duration.saturating_sub(started.elapsed()));
             let response = if matches!(body, Body::Empty) {
                 builder
                     .body(())?
-                    .with_agent(&self.agent)
+                    .with_agent(route.agent)
                     .configure()
                     .timeout_global(total)
                     .build()
@@ -115,7 +116,7 @@ impl Client {
             } else {
                 builder
                     .body(ureq::SendBody::from_reader(&mut body))?
-                    .with_agent(&self.agent)
+                    .with_agent(route.agent)
                     .configure()
                     .timeout_global(total)
                     .build()
@@ -123,6 +124,10 @@ impl Client {
             };
             let mut response = match response {
                 Ok(response) => response,
+                Err(error) if route.via_phone => {
+                    route.failed();
+                    return Err(Error::UploadTransport(error));
+                }
                 Err(ureq::Error::Io(error))
                     if retry_connection
                         && matches!(
@@ -142,7 +147,13 @@ impl Client {
             let status = response.status().as_u16();
             let response_headers = response.headers().clone();
             let mut bytes = Vec::new();
-            response.body_mut().as_reader().read_to_end(&mut bytes)?;
+            if let Err(error) = response.body_mut().as_reader().read_to_end(&mut bytes) {
+                if route.via_phone {
+                    route.failed();
+                    return Err(Error::UploadTransport(ureq::Error::Io(error)));
+                }
+                return Err(error.into());
+            }
             let location = response_headers
                 .get("location")
                 .and_then(|value| value.to_str().ok());

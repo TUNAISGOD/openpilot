@@ -8,7 +8,8 @@ publish = false
 
 [features]
 default = []
-native = ["dep:openpilot-beepd", "dep:openpilot-hardware-info", "dep:openpilot-http-transport", "dep:openpilot-logging", "dep:openpilot-messaging", "dep:openpilot-params", "dep:openpilot-params-typed", "dep:openpilot-registration", "dep:openpilot-uploader", "dep:ureq", "dep:cookie_store", "dep:flate2", "dep:brotli-decompressor", "dep:charset-norm", "dep:rustix", "dep:signal-hook", "dep:crossbeam-channel", "dep:base64"]
+mapbox-http = ["dep:openpilot-http-transport", "openpilot-http-transport/hotspot", "dep:ureq"]
+native = ["mapbox-http", "dep:openpilot-beepd", "dep:openpilot-hardware-info", "dep:openpilot-logging", "dep:openpilot-messaging", "dep:openpilot-params", "dep:openpilot-params-typed", "dep:openpilot-registration", "dep:openpilot-uploader", "ureq/json", "ureq/brotli", "ureq/cookies", "dep:cookie_store", "dep:flate2", "dep:brotli-decompressor", "dep:charset-norm", "dep:rustix", "dep:signal-hook", "dep:crossbeam-channel", "dep:base64"]
 
 [lints]
 workspace = true
@@ -25,14 +26,14 @@ thiserror = "2"
 url = "=2.5.8"
 openpilot-beepd = { path = "../beepd", optional = true }
 openpilot-hardware-info = { path = "../hardware-info", optional = true }
-openpilot-http-transport = { path = "../http-transport", optional = true }
+openpilot-http-transport = { path = "../http-transport", default-features = false, optional = true }
 openpilot-logging = { path = "../logging", optional = true }
 openpilot-messaging = { path = "../messaging", optional = true }
 openpilot-params = { path = "../params", optional = true }
 openpilot-params-typed = { path = "../params-typed", optional = true }
 openpilot-registration = { path = "../registration", optional = true }
 openpilot-uploader = { path = "../uploader", optional = true }
-ureq = { version = "=3.4.2", features = ["json", "gzip", "brotli", "rustls", "cookies"], optional = true }
+ureq = { version = "=3.4.2", features = ["gzip", "rustls"], optional = true }
 cookie_store = { version = "=0.22.1", default-features = false, features = ["preserve_order"], optional = true }
 flate2 = { version = "1", optional = true }
 brotli-decompressor = { version = "=5.0.3", optional = true }

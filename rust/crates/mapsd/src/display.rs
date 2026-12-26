@@ -370,15 +370,14 @@ pub use fetch::Fetcher;
 #[cfg(feature = "native")]
 mod fetch {
     use super::*;
-    use crate::Error;
-    use std::{collections::HashMap, io::Read};
+    use crate::{remote::TileClient, Error};
+    use std::collections::HashMap;
 
-    /// One tile per call, so the model map in the same loop never waits on
-    /// more than one request.
+    /// One tile per call on the panel worker.
     pub struct Fetcher {
         token: String,
         root: PathBuf,
-        agent: ureq::Agent,
+        client: TileClient,
         /// When a tile was last tried; a failed tile waits 60 s.
         tried: HashMap<(Style, u8, u64, u64), f64>,
         offline_until: f64,
@@ -387,16 +386,10 @@ mod fetch {
 
     impl Fetcher {
         pub fn new(token: String, root: PathBuf) -> Self {
-            let agent = ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(5)))
-                .max_redirects(5)
-                .build()
-                .into();
             Self {
-                token,
+                token: token.trim().to_owned(),
                 root,
-                agent,
+                client: TileClient::new(Duration::from_secs(5)),
                 tried: HashMap::new(),
                 offline_until: 0.,
                 written: 0,
@@ -425,6 +418,18 @@ mod fetch {
             view_meters: f64,
             now: f64,
         ) -> bool {
+            self.step_with(style, longitude, latitude, view_meters, now, Self::download)
+        }
+
+        fn step_with(
+            &mut self,
+            style: Style,
+            longitude: f64,
+            latitude: f64,
+            view_meters: f64,
+            now: f64,
+            download: impl FnOnce(&mut Self, Style, u8, u64, u64) -> Result<(), Error>,
+        ) -> bool {
             if self.token.is_empty() || now < self.offline_until {
                 return false;
             }
@@ -440,7 +445,7 @@ mod fetch {
                 return false;
             };
             self.tried.insert((style, zoom, x, y), now);
-            match self.download(style, zoom, x, y) {
+            match download(self, style, zoom, x, y) {
                 Ok(()) => {}
                 Err(error) => {
                     eprintln!("mapsd: panel tile unavailable; retry in 30 seconds: {error}");
@@ -451,14 +456,10 @@ mod fetch {
         }
 
         fn download(&mut self, style: Style, zoom: u8, x: u64, y: u64) -> Result<(), Error> {
-            // The token is a query parameter: keep the URL out of errors and logs.
-            let mut response = self
-                .agent
-                .get(&style.url(zoom, x, y))
-                .query("access_token", &self.token)
-                .call()
-                .map_err(|_| Error::Remote("Mapbox raster tiles unavailable".into()))?;
-            match response.status().as_u16() {
+            let (status, bytes) = self
+                .client
+                .get(&style.url(zoom, x, y), &self.token, 2 << 20)?;
+            match status {
                 200 => {}
                 // Outside the imagery: nothing to draw, nothing to retry soon.
                 404 => return Ok(()),
@@ -467,16 +468,6 @@ mod fetch {
                         "Mapbox raster tiles answered {status}"
                     )))
                 }
-            }
-            let mut bytes = Vec::new();
-            response
-                .body_mut()
-                .as_reader()
-                .take((2 << 20) + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| Error::Remote(e.kind().to_string()))?;
-            if bytes.len() > 2 << 20 {
-                return Err(Error::Remote("raster tile exceeds 2 MB".into()));
             }
             let path = tile_file(&self.root, style, zoom, x, y, &bytes)
                 .ok_or(Error::Remote("raster tile is neither JPEG nor PNG".into()))?;
@@ -498,6 +489,32 @@ mod fetch {
                 trim(&self.root, STORE_LIMIT)?;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_raster_transfer_keeps_the_network_and_per_tile_cooldowns() {
+        let root = std::env::temp_dir().join(format!("mapsd-raster-{}", std::process::id()));
+        for style in [Style::Map, Style::Satellite] {
+            let mut panel = Fetcher::new(" pk.test\r\n".into(), root.clone());
+            assert_eq!(panel.token(), "pk.test");
+            let mut attempts = Vec::new();
+            let mut attempt = |now| {
+                panel.step_with(style, 127., 37., 500., now, |_, _, z, x, y| {
+                    attempts.push((z, x, y));
+                    if attempts.len() == 1 {
+                        return Err(Error::Remote("offline".into()));
+                    }
+                    Ok(())
+                })
+            };
+            assert!(attempt(0.));
+            assert!(!attempt(29.9));
+            assert!(attempt(30.));
+            assert!(attempt(60.));
+            assert_eq!(attempts.len(), 3);
+            assert_ne!(attempts[0], attempts[1]);
+            assert_eq!(attempts[0], attempts[2]);
         }
     }
 }

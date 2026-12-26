@@ -64,6 +64,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Http(#[from] ureq::Error),
+    /// A phone attempt already used its only safe fallback inside the connector.
+    #[error(transparent)]
+    UploadTransport(ureq::Error),
     #[error(transparent)]
     Request(#[from] ureq::http::Error),
     #[error(transparent)]

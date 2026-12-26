@@ -5,6 +5,8 @@ pub mod external;
 pub mod geometry;
 pub mod instructions;
 mod json;
+#[cfg(feature = "mapbox-http")]
+pub use openpilot_http_transport::hotspot as mapbox;
 #[cfg(feature = "native")]
 pub mod native;
 pub mod position;

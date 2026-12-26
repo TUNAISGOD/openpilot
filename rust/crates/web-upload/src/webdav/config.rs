@@ -19,6 +19,9 @@ pub enum WebDavError {
     },
     #[error("WebDAV transport failed")]
     Transport,
+    // Do not reopen a partial upload on another connection. Cleanup still runs.
+    #[error("WebDAV transport failed")]
+    UploadTransport,
     #[error("WebDAV source file is unreadable or changed during upload")]
     File,
     #[error("WebDAV partial upload cleanup failed")]
@@ -37,7 +40,7 @@ struct PrivateConfig {
 pub struct WebDav {
     pub(super) base: url::Url,
     pub(super) authorization: String,
-    pub(super) agent: ureq::Agent,
+    pub(super) agent: openpilot_http_transport::hotspot::upload::UploadAgent,
 }
 
 impl WebDav {

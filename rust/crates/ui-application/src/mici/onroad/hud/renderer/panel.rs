@@ -35,6 +35,63 @@ const ARC_Y_OFFSET: f64 = 1.;
 const CRUISE_CENTER_Y_OFFSET: f64 = 37.; // y(115) + 37 = 152 -> clears arc (116..132) and swirl (185)
 const ORANGE: u32 = color(255, 145, 0, 245);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DriveMode {
+    label: &'static str,
+    tint: u32,
+}
+
+impl DriveMode {
+    pub(super) fn read(
+        sm: &openpilot_messaging::state::State,
+        now: f64,
+        language: &str,
+    ) -> Option<Self> {
+        if !sm.topic("longitudinalPlan").ok()?.fresh(now, 0.5) {
+            return None;
+        }
+        let (ko, en, zh, tint) = match messages::longitudinal_plan(sm).ok()?.get_my_driving_mode() {
+            1 => ("연비", "Eco", "经济", color(0, 255, 0, 255)),
+            2 => ("안전", "Safe", "安全", color(255, 165, 0, 255)),
+            3 => ("일반", "Normal", "普通", WHITE),
+            4 => ("고속", "Sport", "运动", color(255, 0, 0, 255)),
+            _ => return None,
+        };
+        let label = match language.split(['-', '_']).next() {
+            Some("ko") => ko,
+            Some("zh") => zh,
+            _ => en,
+        };
+        Some(Self { label, tint })
+    }
+
+    fn draw(self, draw: &mut dyn Draw, x: f64, y: f64) -> Result<(), Error> {
+        // Under the current speed, below even the 200 px blind-spot overlay.
+        let rect = Rect {
+            x: math::float(x + 38.),
+            y: math::float(y + 97.),
+            width: 84.,
+            height: 26.,
+        };
+        draw.rounded(rect, 0.65, self.tint)?;
+        let size = fit(draw, self.label, 21., 74., 22.);
+        style::text(
+            draw,
+            Text {
+                value: self.label,
+                position: [x + 80., y + 110.],
+                size,
+                font: Font::Display,
+                color: color(0, 0, 0, 255),
+                anchor: Anchor::Center,
+                border: 0.,
+                shadow: 0.,
+                y_offset: 0.,
+            },
+        )
+    }
+}
+
 pub(super) struct SpeedRow {
     cruise_x: f64,
     centers: [Option<(f64, f64)>; 2],
@@ -77,6 +134,27 @@ impl SpeedRow {
 
     fn current_width(&self, left: f64) -> f64 {
         self.cruise_x - compact::CRUISE_WIDTH / 2. - 8. - left
+    }
+
+    fn draw_current(&self, draw: &mut dyn Draw, speed: &str, x: f64, y: f64) -> Result<f64, Error> {
+        let speed_x = x + 18.;
+        let speed_size = fit(draw, speed, 80., self.current_width(speed_x), 82.);
+        let measured = text_layout::measure(draw, Font::Display, speed, speed_size, 0.0);
+        style::text(
+            draw,
+            Text {
+                value: speed,
+                position: [speed_x, (y + 51. - f64::from(measured.y) * 0.5).trunc()],
+                size: speed_size,
+                font: Font::Display,
+                color: WHITE,
+                anchor: Anchor::LeftTop,
+                border: 2.0,
+                shadow: 3.0,
+                y_offset: 0.0,
+            },
+        )?;
+        Ok(f64::from(measured.x))
     }
 
     fn draw_speed_bg(
@@ -234,6 +312,7 @@ impl Hud {
         draw: &mut dyn Draw,
         row: &SpeedRow,
         decel: Option<decel::Hint>,
+        drive_mode: Option<DriveMode>,
     ) -> Result<(), Error> {
         let rect = self.state.rect;
         let width = f64::from(self.speed_bg.width);
@@ -247,29 +326,14 @@ impl Hud {
             format!("{:.0}", self.speed)
         };
         let speed_x = x + 18.;
-        let speed_size = fit(draw, &speed, 80., row.current_width(speed_x), 93.);
-        let measured = text_layout::measure(draw, Font::Display, &speed, speed_size, 0.0);
-        style::text(
-            draw,
-            Text {
-                value: &speed,
-                position: [
-                    speed_x,
-                    (y + height * 0.48 - f64::from(measured.y) * 0.5).trunc(),
-                ],
-                size: speed_size,
-                font: Font::Display,
-                color: WHITE,
-                anchor: Anchor::LeftTop,
-                border: 2.0,
-                shadow: 3.0,
-                y_offset: 0.0,
-            },
-        )?;
+        let speed_width = row.draw_current(draw, &speed, x, y)?;
+        if let Some(mode) = drive_mode {
+            mode.draw(draw, x, y)?;
+        }
         let (mode, tint) = if self.debug_speed {
             ("safe".into(), GREEN)
         } else {
-            common::driving_mode(&self.context)?
+            common::driving_status(&self.context)?
         };
         let mut mode_width = 0.;
         if !mode.is_empty() {
@@ -366,7 +430,7 @@ impl Hud {
         if let Some(status) = navigation.status() {
             let left = (x + width * 0.60 - 26.)
                 .trunc()
-                .max(speed_x + f64::from(measured.x) + 7.);
+                .max(speed_x + speed_width + 7.);
             let span = gap_center[0] - 20. - left;
             draw_navigation(draw, status, [left, gap_center[1] - 3.], span)?;
         }
@@ -422,6 +486,7 @@ mod tests {
         colors: HashMap<String, u32>,
         images: Vec<ImageDraw>,
         scissor_calls: usize,
+        pill: Option<Rect>,
     }
 
     impl Measure for Recorder {
@@ -465,8 +530,9 @@ mod tests {
             b[3] = b[3].max(y + size.y);
             Ok(())
         }
-        fn rounded(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
-            unreachable!()
+        fn rounded(&mut self, rect: Rect, _: f32, _: u32) -> Result<(), Error> {
+            self.pill = Some(rect);
+            Ok(())
         }
         fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
             unreachable!()
@@ -482,6 +548,132 @@ mod tests {
             self.scissor_calls += 1;
             Ok(())
         }
+    }
+
+    // No carState, selfdriveState or carrotMan needed to identify a plan mode.
+    fn plan(mode: i32, valid: bool) -> openpilot_messaging::state::State {
+        let mut packet = capnp::message::Builder::new_default();
+        let mut event = packet.init_root::<openpilot_cereal::log_capnp::event::Builder>();
+        event.set_valid(valid);
+        event.set_log_mono_time(10_000_000_000);
+        event.init_longitudinal_plan().set_my_driving_mode(mode);
+        let mut sm =
+            openpilot_messaging::state::State::new(&["longitudinalPlan"], Default::default())
+                .unwrap();
+        sm.update(10., &[capnp::serialize::write_message_to_words(&packet)])
+            .unwrap();
+        sm
+    }
+
+    #[test]
+    fn plan_modes_match_localized_labels_and_colors() {
+        for (id, ko, en, zh, tint) in [
+            (1, "연비", "Eco", "经济", color(0, 255, 0, 255)),
+            (2, "안전", "Safe", "安全", color(255, 165, 0, 255)),
+            (3, "일반", "Normal", "普通", WHITE),
+            (4, "고속", "Sport", "运动", color(255, 0, 0, 255)),
+        ] {
+            let sm = plan(id, true);
+            for (language, label) in [
+                ("ko", ko),
+                ("ko-KR", ko),
+                ("zh-CHS", zh),
+                ("zh-CHT", zh),
+                ("en", en),
+                ("fr", en),
+            ] {
+                assert_eq!(
+                    DriveMode::read(&sm, 10., language),
+                    Some(DriveMode { label, tint })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_guessed_mode_for_unknown_invalid_or_expired_plans() {
+        for id in [-1, 0, 5, 255] {
+            assert_eq!(DriveMode::read(&plan(id, true), 10., "ko"), None);
+        }
+        assert_eq!(DriveMode::read(&plan(3, false), 10., "ko"), None);
+        let sm = plan(4, true);
+        assert!(DriveMode::read(&sm, 10.5, "ko").is_some());
+        assert_eq!(DriveMode::read(&sm, 10.501, "ko"), None);
+        assert_eq!(DriveMode::read(&sm, 9.99, "ko"), None);
+    }
+
+    #[test]
+    fn mode_pill_clears_alerts_speed_hints_navigation_and_gear() -> Result<(), Error> {
+        for (width, dx, dy) in [(536., 0., 0.), (510., 12., 9.), (460., 0., 0.)] {
+            let rect = Rect {
+                x: dx,
+                y: dy,
+                width: width - compact::RIGHT_GUTTER,
+                height: 240.,
+            };
+            let row = SpeedRow::new(rect, 307., 115.);
+            for scale in [1., 1.16, 1.242] {
+                for lang in ["ko", "zh-CHS", "en"] {
+                    let mut draw = Recorder {
+                        scale,
+                        ..Default::default()
+                    };
+                    let x = f64::from(dx) + 10.;
+                    let y = f64::from(dy) + 115.;
+                    for id in 1..=4 {
+                        let mode = DriveMode::read(&plan(id, true), 10., lang).unwrap();
+                        mode.draw(&mut draw, x, y)?;
+                        let pill = draw.pill.unwrap();
+                        let [l, t, r, b, _] = draw.ink[mode.label];
+                        assert!(
+                            l > pill.x
+                                && t > pill.y
+                                && r < pill.x + pill.width
+                                && b < pill.y + pill.height
+                        );
+                    }
+                    let pill = draw.pill.unwrap();
+                    let right = pill.x + pill.width;
+                    // Blinker gradient ends at 140, blind-spot at 200. Upper HUD
+                    // (clock, Jetson, NOO) ends above the driver inset.
+                    assert!(pill.y > dy + 200. && pill.y + pill.height <= dy + 240.);
+                    assert!(
+                        right < dx + 329. - 3. && f64::from(right) < compact::driver_inset(rect)[0]
+                    );
+                    for speed in ["0", "88", "123"] {
+                        row.draw_current(&mut draw, speed, x, y)?;
+                        assert!(draw.ink[speed][3] < pill.y);
+                    }
+                    row.draw_set(&mut draw, "100", 1.)?;
+                    assert!(draw.ink["100"][0] > right);
+                    for (cell, label) in row.centers.into_iter().zip(["cam", "Vturn"]) {
+                        if let Some((center, span)) = cell {
+                            row.draw_hint(
+                                &mut draw,
+                                center,
+                                span,
+                                &Slot {
+                                    label: label.into(),
+                                    value: "70".into(),
+                                    color_mode: 3,
+                                },
+                            )?;
+                            assert!(draw.ink[label][0] > right && draw.ink["70"][0] > right);
+                        }
+                    }
+                    for label in ["vNAVI", "NAVI"] {
+                        draw_navigation(
+                            &mut draw,
+                            (label, ColorMode::Vehicle),
+                            [x + 158., y + 91.],
+                            98.,
+                        )?;
+                        assert!(draw.ink[label][0] > right);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

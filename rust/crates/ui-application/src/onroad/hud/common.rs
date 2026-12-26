@@ -99,7 +99,7 @@ fn px_status_requires_live_connection_and_matching_active_section() {
     }
 }
 
-pub fn driving_mode(context: &Context) -> Result<(String, u32), crate::Error> {
+pub fn driving_status(context: &Context) -> Result<(String, u32), crate::Error> {
     let messages = context.messages.borrow();
     let car = messages::car_state(&messages.state)?;
     let now = (context.now_monotonic)();
@@ -143,13 +143,8 @@ pub fn driving_mode(context: &Context) -> Result<(String, u32), crate::Error> {
     } else if car.get_carrot_cruise() != 0 {
         return Ok(("CRUISE".into(), GREEN));
     } else {
-        match messages::longitudinal_plan(&messages.state)?.get_my_driving_mode() {
-            1 => ("eco", color(0, 255, 0, 200)),
-            2 => ("safe", color(255, 165, 0, 200)),
-            3 => ("norm", color(255, 255, 255, 200)),
-            4 => ("high", color(255, 0, 0, 200)),
-            _ => ("", color(255, 255, 255, 200)),
-        }
+        // MICI displays the plan's driving mode independently of this status.
+        return Ok((String::new(), 0));
     };
     Ok((context.tr(text), tint))
 }

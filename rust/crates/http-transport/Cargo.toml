@@ -9,5 +9,12 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["ureq/json", "ureq/brotli", "ureq/cookies"]
+hotspot = ["dep:openpilot-process-supervision", "dep:url", "dep:uuid"]
+
 [dependencies]
-ureq = { version = "=3.4.2", features = ["json", "gzip", "brotli", "rustls", "cookies"] }
+openpilot-process-supervision = { path = "../process-supervision", optional = true }
+url = { version = "2", optional = true }
+uuid = { version = "=1.26.1", optional = true }
+ureq = { version = "=3.4.2", features = ["gzip", "rustls"] }

@@ -7,7 +7,8 @@ use crate::{
     tiles::Remote,
     Error,
 };
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
+use openpilot_navd::mapbox::{transport_error, Client};
 use std::{io::Read, time::Duration};
 
 const MAX_TILE_BYTES: u64 = 1 << 20;
@@ -38,16 +39,83 @@ fn read_body(
     Ok(out)
 }
 
+/// One pooled client per worker. Never include a token-bearing URL in errors.
+pub(crate) struct TileClient(Client);
+
+impl TileClient {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .https_only(true)
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .max_redirects(5)
+            .build();
+        Self(Client::new(config.into()))
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        url: &str,
+        token: &str,
+        limit: u64,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        if token.is_empty() {
+            return Err(Error::Remote("missing Mapbox token".into()));
+        }
+        let (status, bytes) = self
+            .0
+            .request(
+                |agent| {
+                    let mut response = agent.get(url).query("access_token", token).call()?;
+                    let status = response.status().as_u16();
+                    let mut bytes = Vec::new();
+                    if status == 200 {
+                        response
+                            .body_mut()
+                            .as_reader()
+                            .take(limit + 1)
+                            .read_to_end(&mut bytes)?;
+                    }
+                    Ok((status, bytes))
+                },
+                transport_error,
+            )
+            .map_err(|_| Error::Remote("Mapbox tiles unavailable".into()))?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::Remote("response exceeds its limit".into()));
+        }
+        Ok((status, bytes))
+    }
+}
+
 pub struct Mapbox {
     token: String,
-    agent: ureq::Agent,
+    client: TileClient,
 }
 
 impl Mapbox {
     pub fn new(token: String) -> Self {
         Self {
             token: token.trim().to_owned(),
-            agent: agent(Duration::from_secs(8)),
+            client: TileClient::new(Duration::from_secs(8)),
+        }
+    }
+
+    fn tile(status: u16, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
+        match status {
+            200 => {
+                let tile = decoded(bytes)?;
+                // Don't pin malformed or blank 200 responses in the 30-day disk cache.
+                if tile.is_empty() || crate::vector_tile::decode_roads(&tile).is_err() {
+                    return Err(Error::Remote("invalid Mapbox vector tile".into()));
+                }
+                Ok(Some(tile))
+            }
+            // Streets v8 uses 404 for an empty tile. It still covers this part of the map.
+            404 => Ok(Some(Vec::new())),
+            status => Err(Error::Remote(format!("Mapbox tiles answered {status}"))),
         }
     }
 }
@@ -59,7 +127,7 @@ fn decoded(data: Vec<u8>) -> Result<Vec<u8>, Error> {
         return Ok(data);
     }
     let mut out = Vec::new();
-    GzDecoder::new(data.as_slice())
+    MultiGzDecoder::new(data.as_slice())
         .take(MAX_TILE_BYTES + 1)
         .read_to_end(&mut out)
         .map_err(|_| Error::Remote("Mapbox tiles unavailable".into()))?;
@@ -71,7 +139,7 @@ fn decoded(data: Vec<u8>) -> Result<Vec<u8>, Error> {
 
 impl Remote for Mapbox {
     fn reconnect(&mut self) {
-        self.agent = agent(Duration::from_secs(8));
+        self.client = TileClient::new(Duration::from_secs(8));
     }
 
     fn version(&mut self) -> Result<Option<String>, Error> {
@@ -79,19 +147,8 @@ impl Remote for Mapbox {
     }
     fn fetch(&mut self, z: u8, x: u64, y: u64) -> Result<Option<Vec<u8>>, Error> {
         let url = format!("https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.mvt");
-        // The token is a query parameter: keep the URL out of errors and logs.
-        let mut response = self
-            .agent
-            .get(&url)
-            .query("access_token", &self.token)
-            .call()
-            .map_err(|_| Error::Remote("Mapbox tiles unavailable".into()))?;
-        match response.status().as_u16() {
-            200 => Ok(Some(decoded(read_body(&mut response, MAX_TILE_BYTES)?)?)),
-            // Streets v8 uses 404 for an empty tile. It still covers this part of the map.
-            404 => Ok(Some(Vec::new())),
-            status => Err(Error::Remote(format!("Mapbox tiles answered {status}"))),
-        }
+        let (status, bytes) = self.client.get(&url, &self.token, MAX_TILE_BYTES)?;
+        Self::tile(status, bytes)
     }
 }
 
@@ -253,6 +310,55 @@ impl HttpRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn pasted_keys_are_trimmed_and_a_blank_key_cannot_issue_a_request() {
+        assert_eq!(Mapbox::new(" \tpk.example\r\n".into()).token, "pk.example");
+        let mut missing = Mapbox::new(" \n".into());
+        assert!(missing.fetch(15, 1, 2).is_err());
+        let mut panel = crate::display::Fetcher::new(" \r\n".into(), Default::default());
+        assert_eq!(panel.token(), "");
+        assert!(!panel.step(crate::display::Style::Satellite, 127., 37., 400., 0.));
+    }
+
+    #[test]
+    fn only_valid_tiles_and_404_gaps_are_cacheable() {
+        for status in [401, 403, 429, 503] {
+            assert!(Mapbox::tile(status, Vec::new()).is_err());
+        }
+        assert_eq!(
+            Mapbox::tile(404, b"not found".to_vec()).unwrap(),
+            Some(vec![])
+        );
+        for bytes in [
+            vec![],
+            b"<html>login".to_vec(),
+            vec![0x1a, 20, 1],
+            vec![0x1f, 0x8b, 0],
+        ] {
+            assert!(Mapbox::tile(200, bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn vector_gzip_members_share_one_decoded_limit() {
+        let gzip = |data: &[u8]| {
+            let mut out = GzEncoder::new(Vec::new(), Compression::fast());
+            out.write_all(data).unwrap();
+            out.finish().unwrap()
+        };
+        let tile = [0x1a, 0x06, 0x0a, 0x04, b'r', b'o', b'a', b'd'];
+        let members = [gzip(&tile[..3]), gzip(&tile[3..])].concat();
+        assert_eq!(Mapbox::tile(200, members).unwrap(), Some(tile.to_vec()));
+        assert_eq!(
+            Mapbox::tile(200, tile.to_vec()).unwrap(),
+            Some(tile.to_vec())
+        );
+        let big = [gzip(&vec![0; MAX_TILE_BYTES as usize]), gzip(&[0])].concat();
+        assert!(decoded(big).is_err());
+    }
 
     #[test]
     fn only_the_requested_archive_bytes_can_be_used() {
