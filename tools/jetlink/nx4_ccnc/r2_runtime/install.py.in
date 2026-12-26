@@ -1,4 +1,4 @@
-"""Signed, parked PX421, first r2, PX429, PX4211, PX4212 or first PX4214 → PX4214 + r2 diagnostics transaction. The receiver owns the lock, lease and recovery."""
+"""Signed, parked PX421, first r2, PX429, PX4211, PX4212 or an earlier PX4214 → PX4214 + r2 stall fixes transaction. The receiver owns the lock, lease and recovery."""
 import hashlib
 import json
 import os
@@ -31,12 +31,14 @@ PX429 = link.TOOLS / 'nx4_grid8_px429_v1'
 PX4211 = link.TOOLS / 'nx4_grid8_px4211_v1'
 PX4212 = link.TOOLS / 'nx4_grid8_px4212_v1'
 PX4214 = link.TOOLS / 'nx4_grid8_px4214_v1'
+PX4214_DIAG2 = link.TOOLS / 'nx4_grid8_px4214_diag2_v1'
 SELECTORS = {OLD: '85b8406933e90c3ea9612aa038f12ead5bc78529978221989b4b3ae56454e4d9',
              FIRST_R2: '11fde45715aad70a7fa187c10cbdf21059b73fcbe9b8fc3afa4f357c9af9f8c6',
              PX429: '5955c95fc375e1ab62bb34173da45cf2e69eafbe35791e5957818ea8433425dc',
              PX4211: '77d9692c64686c95d152ff41805794aa9f2702fdda358fc74dbcb9f9527816e8',
              PX4212: '2a89b87a69a50f25d13ce951ed89e870b97033ec0c179b4ffd980bee45e893dd',
-             PX4214: '201a69bef51e25b6e62b791745d2ae3fb62ead7859c37ed5699c9d8b1287f817'}
+             PX4214: '201a69bef51e25b6e62b791745d2ae3fb62ead7859c37ed5699c9d8b1287f817',
+             PX4214_DIAG2: '5af0ade0082d7e679996dae237136d2b7e385df8ba30bf67943746bf13f1e066'}
 # The receiver extracts this installer under its root-only TemporaryDirectory
 # on CARROT_DATA. It removes that directory after commit or recovery.
 RETIRED = HERE / 'retired'
@@ -47,7 +49,7 @@ def superseded():
   # The PX421 host, camera plan, CCNC cache and LS2 are never listed here.
   split = link.PX421_STORE / link.NOO
   first, *newer = (link.DATA / name for name in ('nx4-grid8-r2', 'nx4-grid8-px429', 'nx4-grid8-px4211', 'nx4-grid8-px4212',
-                                                 'nx4-grid8-px4214'))
+                                                 'nx4-grid8-px4214', 'nx4-grid8-px4214-diag2'))
   require(split == link.DATA / 'nx4-grid8-px421/springbock_noo_v8' and
           link.STORE not in (first, *newer, link.PX421_STORE), 'unknown retirement path')
   link.trusted(link.PX421_STORE)
@@ -89,7 +91,7 @@ def hook(target, addon):
 
 
 def previous_hook(target):
-  return hook(target, PX4214)
+  return hook(target, PX4214_DIAG2)
 
 
 def verify_addon_source(folder):

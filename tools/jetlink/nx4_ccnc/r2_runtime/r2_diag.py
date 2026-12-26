@@ -18,7 +18,8 @@ LOG_INTERVAL_NS = 1_000_000_000
 # (field, from, to). Each stage starts where the previous one ended, so a stall cannot hide between them.
 STAGES = (('decode_us', 'start', 'decoded'), ('submit_us', 'decoded', 'submitted'), ('copy_us', 'submitted', 'copied'),
           ('engine_wall_us', 'copied', 'ran'), ('px_join_us', 'checked', 'joined'), ('finish_us', 'ran', 'finished'),
-          ('px_queue_wait_us', 'submit', 'px_start'), ('px_prep_us', 'px_start', 'px_end'))
+          ('px_queue_wait_us', 'submit', 'px_dequeued'), ('px_gate_us', 'px_dequeued', 'px_start'),
+          ('px_prep_us', 'px_start', 'px_end'))
 
 
 def schedstats(path='/proc/sys/kernel/sched_schedstats'):
@@ -109,6 +110,8 @@ class GpuTimer:
     self.engine, self.cudart = engine, cudart
     self.events = []
     self.graph_launch = None
+    self.px_ready = None
+    self.timed = False
     self.clear()
     if '0' in (os.environ.get('JETLINK_TIMING'), os.environ.get('JETLINK_TIMING_CUDA')):
       return
@@ -117,6 +120,7 @@ class GpuTimer:
         self.events.append(cudart.check(cudart._rt.cudaEventCreateWithFlags(0)))
       self.graph_launch = cudart.graph_launch
       cudart.graph_launch = self.launch
+      self.timed = True
     except Exception:
       self.close()
 
@@ -124,17 +128,33 @@ class GpuTimer:
     self.launched = self.pending = False
     self.value = self.launch_us = None
 
+  def gate_px(self):
+    # Reuse the post-capture hook even with timing disabled or unavailable.
+    # CPU replay engines have no graph launch to intercept.
+    if self.graph_launch is None:
+      self.graph_launch = getattr(self.cudart, 'graph_launch', None)
+      if self.graph_launch is None:
+        return None
+      self.cudart.graph_launch = self.launch
+    self.px_ready = threading.Event()
+    return self.px_ready
+
   def launch(self, graph, stream):
     # TrtEngine.run() calls this through the module. Launch errors propagate unchanged.
     if graph is not self.engine.graph_exec or stream != self.engine.stream:
       return self.graph_launch(graph, stream)
-    self.clear()
-    start = now()
-    started = self.record(0, stream)
-    result = self.graph_launch(graph, stream)
-    self.pending = started and self.record(1, stream)
-    self.launch_us = (now() - start) // 1000
-    self.launched = True
+    if self.timed:  # Keep launch_us even after a failed event has disabled CUDA timestamps.
+      self.clear()
+      start = now()
+      started = self.record(0, stream)
+      result = self.graph_launch(graph, stream)
+      self.pending = started and self.record(1, stream)
+      self.launch_us = (now() - start) // 1000
+      self.launched = True
+    else:
+      result = self.graph_launch(graph, stream)
+    if self.px_ready is not None:
+      self.px_ready.set()
     return result
 
   def record(self, index, stream):
@@ -180,7 +200,7 @@ def text(fields):
 def stages(trace):
   """Integer microseconds of the stages this frame reached. A missing field was not reached."""
   result = {name: (trace[b] - trace[a]) // 1000 for name, a, b in STAGES if a in trace and b in trace}
-  result.update((k, trace[k]) for k in ('px_cpu_us', 'px_thread', 'px_reset_us', 'px_reset_frames') if k in trace)
+  result.update((k, trace[k]) for k in ('px_cpu_us', 'px_thread', 'px_reset_us', 'px_reset_frames', 'px_prev_ticks') if k in trace)
   return result
 
 

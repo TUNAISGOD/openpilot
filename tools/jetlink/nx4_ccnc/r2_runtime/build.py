@@ -63,8 +63,8 @@ def selector(dest, parts):
 
 
 def build(plan, weights, out, serial):
-  if serial <= 7 or out.exists():
-    raise ValueError('Use a new output folder and a serial above the first V4.2.14 release')
+  if serial <= 8 or out.exists():
+    raise ValueError('Use a new output folder and a serial above the r2 diagnostics release')
   tail = weights.read_bytes()
   if (len(tail), hashlib.sha256(tail).hexdigest()) != px4214.WEIGHTS:
     raise ValueError('Unexpected PX4214 weights')

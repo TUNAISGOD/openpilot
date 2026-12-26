@@ -1906,10 +1906,10 @@ mod tests {
         ] {
             check_weighted_release(version, serial, second);
         }
-        // The staged list is the signed serial 8 release.
+        // The staged list is the signed serial 9 release.
         let raw = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
         let release = parse(raw).unwrap();
-        assert_eq!(release.serial, 8);
+        assert_eq!(release.serial, 9);
         assert_eq!(release.files[2].name, "nx4-noo-px421402.tar.gz");
         assert!(signed_r2(&release));
     }

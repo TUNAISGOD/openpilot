@@ -1,15 +1,18 @@
 """CPU only. GC, CUDA event and stage diagnostics of the r2 host, on top of the unchanged test_r2_diag.py."""
+from collections import OrderedDict, deque
 import gc
 import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import sys
 import tempfile
 import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
@@ -18,6 +21,7 @@ import test_r2_diag as v1
 import protocol
 import r2_diag as diag
 import r2_host
+import replay
 with patch.dict(os.environ, JETLINK_TIMING='0'):
   import frame_timing as timing
 
@@ -434,6 +438,295 @@ class Session(v1.R2DiagnosticsTest):
       self.session._nx4_policy = False
       self.session.on_infer(NS(seq=1, payload=memoryview(self._make_req(frame=7))))
     self.assertIn('r2 infer detail', warn.call_args_list[0].args[0])
+
+
+class AsyncCuda(Cuda):
+  """A graph runs independently of Python until the reply event is ready."""
+  duration_ns = 0
+
+  def call(self, name, *args):
+    super().call(name, *args)
+    if name == 'launch':
+      self.launched = diag.now()
+
+  def event_sync(self, event):
+    super().event_sync(event)
+    remaining = self.launched + self.duration_ns - diag.now()
+    if remaining > 0:
+      time.sleep(remaining / 1e9)
+
+
+class Projection(v1.FakeProjection):
+  burn_ns = 0
+
+  def reset(self):
+    self._ticks = 0
+
+  def prepare(self, q):
+    if q.reset:
+      self.reset()
+    self._ticks += 1
+    stop = time.thread_time_ns() + self.burn_ns
+    while time.thread_time_ns() < stop:
+      pass
+
+
+def history_policy():
+  ctx = NS()
+
+  def reset():
+    ctx.frames, ctx.past = {}, {}
+    ctx.side_tokens, ctx.tick_frame = OrderedDict(), OrderedDict()
+    ctx.history = NS(rows=deque())
+    ctx.snap = NS(times=[], stations=[], decisions=[], poses=[], rows=[])
+
+  reset()
+  return NS(runner=NS(context=ctx), reset=reset, prepare=lambda motion, traffic: (0, None))
+
+
+class History(unittest.TestCase):
+  def test_reset_detaches_all_history_and_repeated_resets_pay_down_backlog(self):
+    px = history_policy()
+    ctx = px.runner.context
+    live = r2_host.LiveProjection(None, px)
+    stores = live._stores()
+    for store in stores:
+      if isinstance(store, dict):
+        store.update(dict.fromkeys(range(6006)))
+      else:
+        store.extend(range(6006))
+    live._ticks, live._last, live._turn, live._steer = 6006, (6, 1), 7, .1
+    live._amplitude.fill(1)
+
+    def prepare(motion, traffic):
+      self.assertTrue(all(not store for store in live._stores()))
+      ctx.frames[0] = 'current'
+      return 0, None
+
+    px.prepare = prepare
+    req = NS(reset=True, motion=[0], inputs={'traffic_convention': None})
+    remaining = sum(map(len, stores))
+    for i in range(300):
+      live.prepare(req)
+      remaining = max(0, remaining + int(i > 0) - live.RELEASE_BATCH)
+      self.assertEqual(sum(map(len, live.retired)), remaining)
+      self.assertEqual(ctx.frames, {0: 'current'})
+      self.assertEqual((live._ticks, live._last, live._turn, live._steer, live._amplitude[0]), (1, None, None, 0., 0.))
+    self.assertFalse(live.retired)
+    self.assertFalse(any(stores))
+
+  def test_prepare_error_still_releases_a_slice(self):
+    px = history_policy()
+    live = r2_host.LiveProjection(None, px)
+    old = px.runner.context.frames
+    old.update(dict.fromkeys(range(6006)))
+    px.prepare = Mock(side_effect=ValueError('bad sensor'))
+    with self.assertRaisesRegex(ValueError, 'bad sensor'):
+      live.prepare(NS(reset=True, motion=[0], inputs={'traffic_convention': None}))
+    self.assertEqual(len(old), 6006 - live.RELEASE_BATCH)
+    self.assertFalse(px.runner.context.frames)
+
+
+class Stall(unittest.TestCase):
+  def open(self, cuda=None):
+    self.cuda = cuda or AsyncCuda()
+    self.engine = Engine(self.cuda)
+    self.projection = Projection()
+    self.clear = Mock()
+    self.original = self.cuda.graph_launch
+    timer = diag.GpuTimer(self.engine, self.cuda)
+    self.policy = r2_host.Policy(self.engine, self.projection, self.clear, timer)
+    self.addCleanup(self.policy.close)
+    self.local = NS()
+    cls = r2_host.session_type(v1.ParentSession, protocol, NS(_local=self.local))
+    s = self.s = cls.__new__(cls)
+    loaded = NS(sha256=r2_host.R2.spec['sha256'], policy=self.policy, engine=self.engine)
+    s.host = NS(lock=threading.Lock(), loaded=loaded, frame_stats=Mock())
+    s._nx4_policy = s._parallax_negotiated = True
+    s._ccnc, s._policy, s.frames = object(), None, 0
+    s._usb2 = lambda: True
+    s._send = Mock()
+
+  def request(self, frame=1, *, reset=True, route=0, idle=False):
+    body = bytearray(v1.R2DiagnosticsTest()._make_req())
+    replay.HEADER.pack_into(body, 0, frame, int(reset))
+    eof = 1_000_000_000 + frame * 50_000_000
+    offset = replay.HEADER.size + replay.CAMERA_BYTES
+    struct.pack_into('<6f', body, offset + (replay.BASE + 4) * 4,
+                     frame >> 16, frame & 65535, eof >> 48, (eof >> 32) & 65535, (eof >> 16) & 65535, eof & 65535)
+    if idle:
+      body = body[:8] + bytes(replay.MIN_SIZE - 8)
+    if route:
+      body.extend(bytes(replay.MAP_BYTES))
+      struct.pack_into('<f', body, offset + (replay.ROUTE + 3) * 4, route)
+      body[-1] = 1
+    self.local.row = {}
+    self.s._send.reset_mock()
+    self.s.on_infer(NS(seq=23, payload=memoryview(body)))
+    self.s._send.assert_called_once()
+    kind, seq, self.parts = self.s._send.call_args.args
+    self.assertEqual((kind, seq, len(self.parts[0])), (protocol.Msg.INFER_RESP, 23, 20))
+    return protocol.unpack_infer_resp(self.parts[0])
+
+  def test_captured_timeouts_detach_before_send_without_bulk_release(self):
+    # Replay the captured deadline decisions. The first two resets are inside
+    # prepare(), the third follows a normal camera step with 17,824 ticks.
+    self.open()
+    for frame, gpu, queue, total, ticks in ((91709, 36269, 14364, 52239, 1), (106983, 35074, 14892, 51937, 1),
+                                            (124829, 28271, 30889, 60647, 17824)):
+      px = history_policy()
+      live = self.policy.projection = r2_host.LiveProjection(None, px)
+      live.finish = v1.FakeProjection().finish
+      previous = frame - 1, 1_000_000_000 + (frame - 1) * 50_000_000
+      self.policy.last = (*previous, 0)
+      self.s._policy = self.policy
+      live._last, live._ticks = previous, 6100 if ticks == 1 else ticks - 1
+      old = px.runner.context.frames
+      old.update(dict.fromkeys(range(6006)))
+      sent = []
+      def snapshot(*_, sent=sent, old=old, px=px, live=live):
+        sent.append((len(old), len(px.runner.context.frames), live._ticks))
+
+      self.s._send.side_effect = snapshot
+      self.engine.last_gpu_us = gpu
+      with patch.object(r2_host.time, 'monotonic_ns', side_effect=[1, queue * 1000 + 1, total * 1000 + 1]):
+        self.assertEqual(self.request(frame, reset=ticks == 1), (frame, protocol.Status.INFER_FAILED, gpu, queue, total))
+      self.assertEqual(len(self.parts), 1)
+      self.assertEqual(self.local.row['px_reset_frames'], ticks)
+      self.assertEqual(self.local.row.get('px_prev_ticks'), 6100 if ticks == 1 else None)
+      self.assertEqual(sent, [(6006 - (live.RELEASE_BATCH if ticks == 1 else 0), 0, 0)])
+      self.assertIsNone(self.s._policy)
+      before = len(old)
+      self.assertEqual(self.request(frame + 3)[1], protocol.Status.OK)
+      self.assertEqual(len(old), before - live.RELEASE_BATCH)
+
+  def test_long_gil_holds_overlap_graph_even_on_camera_reset(self):
+    self.open()
+    self.cuda.duration_ns = 28_000_000
+    self.policy.worker.submit(lambda: None).result()
+    host_input = self.engine.host_input
+
+    def pinned(key):
+      if key == 'new_img':
+        time.sleep(.001)  # Give PX the GIL during the first copy, as NumPy can do.
+      return host_input(key)
+
+    self.engine.host_input = pinned
+    self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+    sys.setswitchinterval(.060)  # Model one long uninterrupted DECREF cascade.
+    for frame, ms in ((91709, 25), (106983, 30), (124829, 35)):
+      self.projection.burn_ns = ms * 1_000_000
+      self.projection._ticks = 6100
+      _, status, _, _, total = self.request(frame)
+      self.assertEqual(status, protocol.Status.OK)
+      self.assertLess(total, 45_000)
+      self.assertGreaterEqual(self.policy.trace['px_start'], self.cuda.launched)
+      row = self.local.row
+      self.assertEqual((row['px_prev_ticks'], self.projection._ticks, row['px_thread']), (6100, 1, 'r2-px_0'))
+      self.assertGreaterEqual(row['px_cpu_us'], ms * 1000)
+      self.assertEqual((row['cuda_elapsed_us'], len(self.parts), self.parts[1].nbytes), (27654, 2, 2214 * 4))
+      self.assertTrue(all(row[k] >= 0 for k, *_ in diag.STAGES))
+
+  def test_no_early_release_with_missing_or_disabled_timing(self):
+    for switch in ('JETLINK_TIMING_CUDA', 'JETLINK_TIMING', 'create', 'record'):
+      cuda = AsyncCuda()
+      cuda.fail = switch
+      with patch.dict(os.environ, {switch: '0'}):
+        self.open(cuda)
+        self.cuda.graph_launch(object(), self.engine.stream)
+        self.cuda.graph_launch(self.engine.graph_exec, self.engine.stream + 1)
+        self.assertFalse(self.policy.px_ready.is_set())
+        self.assertEqual(self.request()[1], protocol.Status.OK)
+        self.assertGreaterEqual(self.policy.trace['px_start'], self.cuda.launched)
+        self.assertNotIn('elapsed', cuda.names())
+        self.assertEqual(self.request(2, reset=False)[1], protocol.Status.OK)
+        self.assertEqual('gpu_launch_us' in self.local.row, switch == 'record')
+        self.assertIsNone(self.local.row.get('cuda_elapsed_us'))
+        self.policy.close()
+        self.assertIs(cuda.graph_launch, self.original)
+
+  def test_failure_before_launch_drains_and_rearms(self):
+    self.open()
+    self.assertEqual(self.request()[1], protocol.Status.OK)
+    original = self.engine.host_input
+
+    def fail(key):
+      if key == 'new_img':
+        raise ValueError('copy')
+      return original(key)
+
+    with patch.object(self.engine, 'host_input', fail):
+      self.assertEqual(self.request(2, reset=False)[1], protocol.Status.INFER_FAILED)
+    self.assertEqual(self.projection._ticks, 0)
+    self.assertIsNone(self.s._policy)
+    self.cuda.fail = 'launch'
+    self.assertEqual(self.request(3)[1], protocol.Status.INFER_FAILED)
+    self.cuda.fail = None
+    with patch.object(self.engine, 'run', return_value={'outputs': self.engine.raw}):
+      self.assertEqual(self.request(4)[1], protocol.Status.INFER_FAILED)
+    self.assertEqual(self.request(5, reset=False)[1], protocol.Status.INFER_FAILED)
+    self.assertEqual(self.request(6)[1], protocol.Status.OK)
+    self.assertEqual(self.projection._ticks, 1)
+
+  def test_route_change_then_exact_deadline_and_recovery(self):
+    self.open()
+    self.assertEqual(self.request(1, route=1)[1], protocol.Status.OK)
+    self.assertEqual(self.request(2, reset=False, route=2)[1], protocol.Status.OK)
+    self.assertEqual([c.args[0] for c in self.clear.call_args_list], [self.engine.inputs[n].device_ptr for n in replay.NAV_STATE])
+    self.assertEqual(self.projection._ticks, 2)
+    with patch.object(r2_host.time, 'monotonic_ns', side_effect=[1, 2_000_001, 50_000_001]):
+      self.assertEqual(self.request(3), (3, 3, self.engine.last_gpu_us, 2000, 50000))
+    self.assertEqual(len(self.parts), 1)
+    self.assertEqual((self.local.row['px_prev_ticks'], self.local.row['px_reset_frames'], self.projection._ticks), (2, 1, 0))
+    self.assertEqual(self.request(4, reset=False)[1], protocol.Status.INFER_FAILED)
+    self.assertEqual(self.request(5)[1], protocol.Status.OK)
+
+  def test_only_idle_reset_after_send_collects_old_cycles(self):
+    class Cycle:
+      pass
+
+    self.addCleanup(gc.set_threshold, *gc.get_threshold())
+    gc.set_threshold(80, 2, 1)
+    self.open()
+    self.assertTrue(gc.isenabled())
+    self.assertEqual(gc.get_threshold()[:2], (80, 2))
+    gc.collect()
+    events = []
+
+    def observe(phase, info):
+      if phase == 'start':
+        events.append(info['generation'])
+
+    gc.callbacks.append(observe)
+    self.addCleanup(gc.callbacks.remove, observe)
+    obj = Cycle()
+    obj.cycle = obj
+    ref = weakref.ref(obj)
+    gc.collect(1)
+    del obj
+    host_input = self.engine.host_input
+
+    def pressure(key):
+      if key == 'new_img':
+        [[] for _ in range(2000)]  # 124829: GC overlapped the copy
+      return host_input(key)
+
+    with patch.object(self.engine, 'host_input', pressure), patch.object(
+        self.projection, 'prepare', side_effect=lambda q: [[] for _ in range(2000)]):
+      for frame in (81654, 91709, 106983, 124828, 124829):
+        self.assertEqual(self.request(frame, reset=frame != 124829)[1], protocol.Status.OK)
+    self.assertIn(0, events)
+    self.assertGreater(events.count(1), 1)
+    self.assertNotIn(2, events)
+    self.assertIsNotNone(ref())
+    self.s._send.side_effect = lambda *_: events.append('send')
+    self.assertEqual(self.request(6, idle=True)[1], protocol.Status.OK)
+    self.assertFalse(self.parts[1].any())
+    self.assertIsNone(ref())
+    self.assertEqual(events.count(2), 1)
+    self.assertLess(events.index('send'), events.index(2))
+    self.policy.close()
+    self.assertEqual(gc.get_threshold(), (80, 2, 1))
 
 
 class Startup(unittest.TestCase):

@@ -1,5 +1,7 @@
 """R2-only host adapter. The caller verifies the plan and the standalone PX420 host."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
 import logging
 import os
@@ -17,10 +19,55 @@ from r2_reply import Projection, PREFIX, REPLY, strict_policy
 
 log = logging.getLogger('jetlink.server')
 ERROR_LOG_INTERVAL_NS = 1_000_000_000
+DEFER_FULL_GC = 2**31 - 1
 
 
 def _u32(value):
   return max(0, min(0xFFFF_FFFF, int(value)))
+
+
+class LiveProjection(Projection):
+  """Reset the pinned V4 context immediately, release its detached history in slices."""
+  RELEASE_BATCH = 256
+
+  def __init__(self, math, policy):
+    self.retired = deque()
+    super().__init__(math, policy)
+
+  def _stores(self):
+    ctx = self._px.runner.context
+    bank = ctx.snap
+    return (ctx.frames, ctx.side_tokens, ctx.past, ctx.tick_frame, ctx.history.rows,
+            bank.times, bank.stations, bank.decisions, bank.poses, bank.rows)
+
+  def reset(self):
+    # Keep references across V4Context.reset(). Never reuse a slot or touch
+    # a container still owned by the live context. No USB or TRT buffers here.
+    old = self._stores()
+    super().reset()
+    for store, current in zip(old, self._stores(), strict=True):
+      if store and store is not current:
+        self.retired.append(store)
+
+  def prepare(self, q):
+    try:
+      return super().prepare(q)
+    finally:
+      self._release()
+
+  def _release(self):
+    # At most ten new entries per accepted camera frame. Also drain on
+    # repeated resets, so a short stream cannot build a backlog.
+    remaining = self.RELEASE_BATCH
+    while self.retired and remaining:
+      store = self.retired[0]
+      pop = store.popitem if isinstance(store, dict) else store.pop
+      n = min(remaining, len(store))
+      for _ in range(n):
+        pop()
+      remaining -= n
+      if not store:
+        self.retired.popleft()
 
 
 class Policy:
@@ -37,11 +84,20 @@ class Policy:
     self.gpu = gpu
     self.begin()
     self.reset()
-    diag.GC.install()
+    self.px_ready = gpu.gate_px() if gpu is not None else None
     self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='r2-px')
+    diag.GC.install()
+    # One loaded R2 engine per interpreter. Keep automatic young collections
+    # on all threads, but defer the process-wide full scan across camera resets.
+    self.thresholds = gc.get_threshold()
+    gc.set_threshold(*self.thresholds[:2], DEFER_FULL_GC)
 
   def close(self):
+    if self.thresholds is None:
+      return
     self.worker.shutdown(wait=True)
+    gc.set_threshold(*self.thresholds)
+    self.thresholds = None
     diag.GC.remove()
     if self.gpu is not None:
       self.gpu.close()
@@ -62,7 +118,13 @@ class Policy:
     self.engine.device_state.reset()
 
   def _prepare(self, q, trace):
+    trace['px_dequeued'] = diag.now()
+    if self.px_ready is not None:
+      # Let the five pre-launch clears and the replay submit before PX takes the GIL.
+      self.px_ready.wait()
     trace['px_start'], cpu = diag.now(), diag.cpu_now()
+    if q.reset:
+      trace['px_prev_ticks'] = getattr(self.projection, '_ticks', None)
     try:
       return self.projection.prepare(q)
     finally:
@@ -91,6 +153,8 @@ class Policy:
           for name in replay.NAV_STATE:
             binding = self.engine.inputs[name]
             self.clear_async(binding.device_ptr, binding.nbytes, self.engine.stream)
+      if self.px_ready is not None:
+        self.px_ready.clear()
       trace['submit'] = diag.now()
       pending = self.worker.submit(self._prepare, q, trace)
       trace['submitted'] = diag.now()
@@ -102,6 +166,8 @@ class Policy:
       trace['copied'] = diag.now()
       outputs = self.engine.run()
       trace['ran'] = diag.now()
+      if self.px_ready is not None and not self.px_ready.is_set():
+        raise RuntimeError('Missing r2 graph replay')
       self.engine.device_state.validate()
       raw = outputs['outputs']
       if raw.shape != (1, 22240) or raw.dtype != '<f4' or not np.isfinite(raw).all():
@@ -115,6 +181,8 @@ class Policy:
       return row, queued
     except BaseException:
       if pending is not None:
+        if self.px_ready is not None:
+          self.px_ready.set()  # Copy, pre-launch or launch failed. Never leave the worker waiting.
         pending.exception()  # Drain before resetting state or reusing USB memory.
       self.reset()
       raise
@@ -141,7 +209,7 @@ def warm(engine, spec, camera):
   if (engine.graph_exec is None or state is None or state.stream != engine.stream
       or {a.name: b.name for a, b in state.pairs} != replay.STATE_PAIRS):
     raise ValueError('r2 requires all five device queues on the captured stream')
-  projection = Projection(noo_math, strict_policy(px, split=False)(camera))
+  projection = LiveProjection(noo_math, strict_policy(px, split=False)(camera))
   # Hook only after the graph capture and its first replay.
   policy = Policy(engine, projection, cudart.memset_async, diag.GpuTimer(engine, cudart))
   return Loaded(spec.sha256, spec, engine, None, {}, policy)
@@ -215,6 +283,10 @@ def session_type(parent, protocol, timing=None):
       self.frames += 1
       self.host.frame_stats.record(total, gpu)
       diag.report(timing, policy, start, frame, msg.seq, total)
+      # Only the validated, all-zero, no-camera reset returns queued == 0.
+      # Never infer idle from mode, speed, a camera reset, or a failed frame.
+      if not queued and gc.isenabled() and gc.get_count()[2] >= max(1, policy.thresholds[2]):
+        gc.collect(2)
 
   return R2Session
 
