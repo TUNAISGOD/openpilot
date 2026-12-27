@@ -1,6 +1,6 @@
 //! Upload retries are confined to the connector, before ureq writes HTTP headers
 //! or reads a SendBody. Each manual redirect selects the route again.
-use super::{available, connection, socks::Gateway, PHONE, ROUTES};
+use super::{connection, socks::Gateway, Hotspot, HOTSPOT};
 use crate::{socket_timeout_agent, SocketTimeout};
 use std::{
     fmt,
@@ -105,6 +105,7 @@ fn any_local(addresses: &[SocketAddr]) -> bool {
 pub struct UploadAgent {
     direct: Agent,
     phone: Option<Agent>,
+    hotspot: &'static Hotspot,
 }
 
 impl UploadAgent {
@@ -112,6 +113,7 @@ impl UploadAgent {
         Self {
             direct,
             phone: None,
+            hotspot: &HOTSPOT,
         }
     }
 
@@ -119,14 +121,26 @@ impl UploadAgent {
         direct: Agent,
         wrap: impl Fn(Box<dyn Transport>) -> Box<dyn Transport> + Send + Sync + 'static,
     ) -> Self {
+        Self::on(&HOTSPOT, direct, wrap)
+    }
+
+    pub fn on(
+        hotspot: &'static Hotspot,
+        direct: Agent,
+        wrap: impl Fn(Box<dyn Transport>) -> Box<dyn Transport> + Send + Sync + 'static,
+    ) -> Self {
         let phone = Agent::with_parts(
             direct.config().clone(),
-            PhoneConnector(Box::new(wrap)),
-            Gateway(PHONE),
+            PhoneConnector {
+                wrap: Box::new(wrap),
+                hotspot,
+            },
+            Gateway(hotspot.address),
         );
         Self {
             direct,
             phone: Some(phone),
+            hotspot,
         }
     }
 
@@ -137,7 +151,7 @@ impl UploadAgent {
     }
 
     pub fn select(&self, url: &Url) -> Selected<'_> {
-        self.select_if(url, || ROUTES.use_phone(Instant::now(), available))
+        self.select_if(url, || self.hotspot.active())
     }
 
     fn select_if(&self, url: &Url, active: impl FnOnce() -> bool) -> Selected<'_> {
@@ -148,6 +162,7 @@ impl UploadAgent {
         Selected {
             agent: phone.unwrap_or(&self.direct),
             via_phone: phone.is_some(),
+            hotspot: self.hotspot,
         }
     }
 }
@@ -155,12 +170,14 @@ impl UploadAgent {
 pub struct Selected<'a> {
     pub agent: &'a Agent,
     pub via_phone: bool,
+    hotspot: &'static Hotspot,
 }
 impl Selected<'_> {
-    /// A dropped tunnel affects subsequent requests only. Never replay the body.
+    /// Call after a failed request. Later requests leave the phone only if its
+    /// proxy is gone. Never replays the body.
     pub fn failed(&self) {
         if self.via_phone {
-            ROUTES.failed();
+            self.hotspot.still_active();
         }
     }
 }
@@ -169,11 +186,14 @@ pub fn direct(
     details: &ConnectionDetails<'_>,
     deadline: Option<Instant>,
 ) -> Result<Option<Box<dyn Transport>>, Error> {
-    connection::connect(details, deadline, None, false)
+    connection::connect(details, deadline, None, None)
 }
 
 type Wrapper = dyn Fn(Box<dyn Transport>) -> Box<dyn Transport> + Send + Sync;
-struct PhoneConnector(Box<Wrapper>);
+struct PhoneConnector {
+    wrap: Box<Wrapper>,
+    hotspot: &'static Hotspot,
+}
 impl fmt::Debug for PhoneConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PhoneConnector")
@@ -188,17 +208,28 @@ impl Connector for PhoneConnector {
         _: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
         let deadline = Instant::now().checked_add(*details.timeout.after);
-        let transport = match connection::connect(details, deadline, None, true) {
+        let mut greeted = false;
+        let phone = connection::connect(details, deadline, None, Some(&mut greeted));
+        let transport = match phone {
             Ok(transport) => transport,
-            Err(_) => {
-                ROUTES.failed();
+            Err(error) => {
+                // The proxy answered, so the remote side failed. Direct traffic can be
+                // blocked on the hotspot and would only use up the caller's deadline.
+                // Without time left, the caller's `failed` checks the proxy instead.
+                if greeted
+                    && (connection::remaining(deadline, details.timeout).is_err()
+                        || self.hotspot.still_active())
+                {
+                    return Err(error);
+                }
+                self.hotspot.routes.failed();
                 let timeout = connection::remaining(deadline, details.timeout)?;
                 let addresses =
                     DefaultResolver::default().resolve(details.uri, details.config, timeout)?;
-                connection::connect(details, deadline, Some(addresses), false)?
+                connection::connect(details, deadline, Some(addresses), None)?
             }
         };
-        Ok(transport.map(&self.0))
+        Ok(transport.map(&self.wrap))
     }
 }
 

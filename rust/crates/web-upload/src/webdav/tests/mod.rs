@@ -1,6 +1,6 @@
 use super::{
     transport::{agent, STREAM_BUFFER},
-    WebDav,
+    WebDav, WebDavError,
 };
 use crate::{Error, Observer, Progress, Value};
 use std::{

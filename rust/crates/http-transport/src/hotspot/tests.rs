@@ -75,6 +75,24 @@ fn decisions_expire_and_a_failure_immediately_suppresses_the_phone() {
     assert!(routes.use_phone(Instant::now() + TTL, || true));
 }
 
+#[test]
+fn a_recheck_is_shared_and_never_revives_a_suppressed_proxy() {
+    let routes = Routes::default();
+    let failed = Instant::now();
+    assert!(routes.recheck(failed, || true));
+    assert!(routes.recheck(failed, || panic!("workers share one check")));
+    // A later failure asks again, and a dead proxy moves every worker.
+    assert!(!routes.recheck(Instant::now(), || false));
+    assert!(!routes.use_phone(Instant::now(), || panic!("dead proxy probed")));
+    assert!(!routes.recheck(Instant::now(), || panic!("suppressed proxy probed")));
+    let Some(expired) = Instant::now().checked_sub(TTL) else {
+        return;
+    };
+    routes.0.lock().unwrap().as_mut().unwrap().at = expired;
+    assert!(routes.recheck(Instant::now(), || true));
+    assert!(routes.use_phone(Instant::now(), || panic!("redundant probe")));
+}
+
 fn client() -> Client {
     let config = ureq::Agent::config_builder()
         .proxy(None)

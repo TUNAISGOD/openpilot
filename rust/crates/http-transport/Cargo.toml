@@ -12,6 +12,8 @@ workspace = true
 [features]
 default = ["ureq/json", "ureq/brotli", "ureq/cookies"]
 hotspot = ["dep:openpilot-process-supervision", "dep:url", "dep:uuid"]
+# Tests only: a loopback gateway in place of the registered iPhone hotspot.
+fixture = ["hotspot"]
 
 [dependencies]
 openpilot-process-supervision = { path = "../process-supervision", optional = true }

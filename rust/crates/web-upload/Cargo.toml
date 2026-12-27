@@ -25,4 +25,5 @@ rustix = { version = "1", features = ["fs", "process"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 [dev-dependencies]
+openpilot-http-transport = { path = "../http-transport", default-features = false, features = ["fixture"] }
 tempfile = "3"

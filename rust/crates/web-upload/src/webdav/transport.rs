@@ -1,4 +1,5 @@
 use super::{WebDav, WebDavError};
+use crate::transport::upload_agent;
 use openpilot_http_transport::hotspot::upload::UploadAgent;
 use std::{io::Read, time::Duration};
 use ureq::RequestExt;
@@ -22,7 +23,7 @@ pub(super) fn agent() -> UploadAgent {
         .user_agent("openpilot-rust-webdav")
         .build()
         .new_agent();
-    UploadAgent::new(direct, std::convert::identity)
+    upload_agent(direct, std::convert::identity)
 }
 
 pub(super) fn component(value: &str) -> Result<(), WebDavError> {

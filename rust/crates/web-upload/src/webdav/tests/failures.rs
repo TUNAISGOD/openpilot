@@ -42,6 +42,30 @@ fn interrupted_put_is_cleaned_and_retried_from_start() {
 }
 
 #[test]
+fn a_put_cut_on_the_phone_is_cleaned_up_there_but_not_repeated() {
+    let fixture = crate::hotspot_tests::Fixture::new(&[1024 * 1024]);
+    let client = WebDav {
+        base: url::Url::parse(&format!("{}/openpilot/", fixture.base)).unwrap(),
+        authorization: "Basic Zml4dHVyZQ==".into(),
+        agent: agent(),
+    };
+    let root = tempfile::tempdir().unwrap();
+    file(root.path(), "qcamera.ts", &vec![5; 6 * 1024 * 1024]);
+    let path = root.path().join("qcamera.ts");
+    let error = client
+        .put(&["qcamera.ts"], &path, &mut Observer::default())
+        .unwrap_err();
+    assert!(matches!(error, Error::WebDav(WebDavError::UploadTransport)));
+    assert_eq!(fixture.tunnels(), 2);
+    assert_eq!(fixture.hotspot.cached(), Some(true));
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]
+        .0
+        .starts_with("DELETE /openpilot/.qcamera.ts.upload-"));
+}
+
+#[test]
 fn canceled_put_leaves_no_partial_or_final_file() {
     let fixture = Fixture::new(State::default());
     let root = tempfile::tempdir().unwrap();

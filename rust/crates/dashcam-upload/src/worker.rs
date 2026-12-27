@@ -1,5 +1,5 @@
 use crate::{
-    metadata, pin,
+    failure_log, metadata, pin,
     state::{Clock, Finish, Progress},
     Error,
 };
@@ -300,25 +300,40 @@ pub fn run() -> Result<(), Error> {
         }
     });
     let mut logger = openpilot_logging::producer::Factory::for_runtime()?.logger();
+    let mut failure = failure_log::Report::default();
     let result = launch
         .prepare(&mut logger)
         .and_then(|(settings, segments, selection)| {
-            crate::engine::run(settings, segments, selection, canceled, output.clone())
+            failure.start(&settings, segments.len());
+            crate::engine::run(
+                settings,
+                segments,
+                selection,
+                canceled,
+                output.clone(),
+                &mut failure,
+            )
         });
+    // Write before reporting: the manager may stop this process after Finish.
     match result {
-        Ok(patch) => output.emit(Event::Finish { patch }),
+        Ok(patch) => {
+            if !patch.ok {
+                failure.write(&patch);
+            }
+            output.emit(Event::Finish { patch })
+        }
         Err(error) => {
+            let patch = Finish {
+                ok: false,
+                result: Some(serde_json::json!({"ok":false,"error":error.to_string()})),
+                error: Some(error.to_string()),
+                status: None,
+            };
+            failure.write(&patch);
             output.emit(Event::Append {
                 text: format!("FAILED: {error}"),
             })?;
-            output.emit(Event::Finish {
-                patch: Finish {
-                    ok: false,
-                    result: Some(serde_json::json!({"ok":false,"error":error.to_string()})),
-                    error: Some(error.to_string()),
-                    status: None,
-                },
-            })
+            output.emit(Event::Finish { patch })
         }
     }
 }

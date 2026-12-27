@@ -3,7 +3,7 @@ mod upload;
 use context::{Context, Transfer};
 
 use crate::{
-    catalog, metadata, report,
+    catalog, failure_log, metadata, report,
     state::{Finish, Progress},
     worker::{self, Event, Output, Selection, Settings},
     Error,
@@ -59,6 +59,7 @@ pub(crate) fn run(
     selection: Selection,
     canceled: Arc<AtomicBool>,
     output: Output,
+    failure: &mut failure_log::Report,
 ) -> Result<Finish, Error> {
     let webdav = settings
         .private_upload
@@ -82,6 +83,7 @@ pub(crate) fn run(
         settings.token =
             openpilot_web_upload::create_session(&settings.base_url, &fields, SessionMode::Async)?;
     }
+    failure.secret(&settings.token);
     let remote = if webdav.is_some() {
         format!("routes/{directory}/")
     } else {

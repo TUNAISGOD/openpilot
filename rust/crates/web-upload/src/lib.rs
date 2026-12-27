@@ -7,6 +7,8 @@ mod api;
 mod compatibility;
 mod connection;
 mod folder;
+#[cfg(test)]
+mod hotspot_tests;
 mod http;
 mod multipart;
 mod response;
@@ -64,7 +66,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Http(#[from] ureq::Error),
-    /// A phone attempt already used its only safe fallback inside the connector.
+    /// Failed on the phone route, after any safe fallback inside the connector.
+    /// The body may have been sent: only an idempotent request may be repeated.
     #[error(transparent)]
     UploadTransport(ureq::Error),
     #[error(transparent)]

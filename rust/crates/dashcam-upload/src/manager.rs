@@ -1,6 +1,6 @@
 use crate::{
     catalog::{self, Scope},
-    pin,
+    failure_log, pin,
     state::{Job, Jobs},
     worker::{self, Event, Launch, Packet, Request, Settings},
     Error,
@@ -40,6 +40,13 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Error> {
     mutex
         .lock()
         .map_err(|error| Error::Runtime(error.to_string()))
+}
+/// End a job that has no result from its worker, which logs its own failures.
+fn fail_running(job: &mut Job, error: &str) {
+    if job.status == "running" {
+        job.fail_running(error, worker::clock());
+        failure_log::write_job(job);
+    }
 }
 fn receive(jobs: &Mutex<Jobs>, id: &str, packet: Packet) -> Result<(), Error> {
     let mut jobs = lock(jobs)?;
@@ -179,12 +186,12 @@ impl Manager {
                 })();
                 if let Ok(mut jobs) = jobs.lock() {
                     if let Some(job) = jobs.get_mut(&job_id) {
-                        job.fail_running(
+                        fail_running(
+                            job,
                             &result.err().map_or_else(
                                 || "upload task ended without a final state".into(),
                                 |error| error.to_string(),
                             ),
-                            worker::clock(),
                         );
                     }
                     jobs.prune();
@@ -199,7 +206,7 @@ impl Manager {
         })();
         if let Err(error) = spawn {
             if let Some(job) = lock(&self.jobs)?.get_mut(&id) {
-                job.fail_running(&error.to_string(), worker::clock());
+                fail_running(job, &error.to_string());
             }
             return Err(error);
         }
@@ -236,7 +243,8 @@ impl Manager {
         jobs.expire(now, worker::clock());
         let mut running = lock(&self.running)?;
         for id in before {
-            if jobs.get_mut(&id).is_some_and(|job| job.status != "running") {
+            if let Some(job) = jobs.get_mut(&id).filter(|job| job.status != "running") {
+                failure_log::write_job(job);
                 running.remove(&id);
             }
         }

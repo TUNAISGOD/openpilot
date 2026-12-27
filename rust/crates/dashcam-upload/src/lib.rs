@@ -1,5 +1,6 @@
 pub mod catalog;
 mod engine;
+mod failure_log;
 pub mod manager;
 pub mod metadata;
 mod pin;

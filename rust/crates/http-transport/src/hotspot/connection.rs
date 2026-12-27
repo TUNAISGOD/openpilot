@@ -1,5 +1,5 @@
 //! The DNS, TCP, SOCKS and TLS stages share one connection deadline.
-use super::socks::Socks5h;
+use super::socks;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,7 +15,8 @@ pub(super) fn connect(
     details: &ConnectionDetails<'_>,
     deadline: Option<Instant>,
     direct_addrs: Option<ureq::unversioned::resolver::ResolvedSocketAddrs>,
-    phone: bool,
+    // Set for the phone gateway, to report whether the proxy itself answered.
+    phone: Option<&mut bool>,
 ) -> Result<Option<Box<dyn Transport>>, ureq::Error> {
     let timeout = remaining(deadline, details.timeout)?;
     let mut details = ConnectionDetails {
@@ -29,7 +30,7 @@ pub(super) fn connect(
         current_time: details.current_time.clone(),
         run_connector: details.run_connector.clone(),
     };
-    if phone {
+    if phone.is_some() {
         // A dropped hotspot must not consume the entire budget before direct DNS.
         details.timeout.after = timeout.after.min(Duration::from_millis(500).into());
     }
@@ -41,10 +42,9 @@ pub(super) fn connect(
         deadline,
         active: active.clone(),
     });
-    let tcp = if phone {
-        Socks5h.connect(&details, tcp)?
-    } else {
-        tcp
+    let tcp = match phone {
+        Some(greeted) => socks::negotiate(&details, tcp, greeted)?,
+        None => tcp,
     };
     let result = RustlsConnector::default().connect(&details, tcp);
     active.store(false, Ordering::Release);

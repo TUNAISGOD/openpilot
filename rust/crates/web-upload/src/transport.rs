@@ -120,32 +120,34 @@ pub(crate) fn agent(policy: Policy) -> UploadAgent {
         .max_idle_connections(0)
         .input_buffer_size(CHUNK_SIZE)
         .output_buffer_size(CHUNK_SIZE + 4096)
-        .user_agent("openpilot-rust-web-upload");
-    let config = match policy {
-        Policy::Socket(_) => config,
-        Policy::Total | Policy::File => config.proxy(None),
-    }
-    .build();
+        .user_agent("openpilot-rust-web-upload")
+        .proxy(None)
+        .build();
     let deadline = crate::connection::ConnectDeadline::default();
     let connector = Timeouts {
         policy,
         deadline: deadline.clone(),
     };
-    match policy {
-        Policy::Socket(_) => UploadAgent::direct(ureq::Agent::with_parts(
+    let direct = match policy {
+        Policy::Socket(_) => ureq::Agent::with_parts(config, connector, DefaultResolver::default()),
+        Policy::Total | Policy::File => ureq::Agent::with_parts(
             config,
             connector,
-            DefaultResolver::default(),
-        )),
-        Policy::Total | Policy::File => {
-            let direct = ureq::Agent::with_parts(
-                config,
-                connector,
-                deadline.resolver(matches!(policy, Policy::File)),
-            );
-            UploadAgent::new(direct, move |inner| Box::new(Timed { inner, policy }))
-        }
+            deadline.resolver(matches!(policy, Policy::File)),
+        ),
+    };
+    upload_agent(direct, move |inner| Box::new(Timed { inner, policy }))
+}
+
+pub(crate) fn upload_agent(
+    direct: ureq::Agent,
+    wrap: impl Fn(Box<dyn Transport>) -> Box<dyn Transport> + Send + Sync + 'static,
+) -> UploadAgent {
+    #[cfg(test)]
+    if let Some(hotspot) = crate::hotspot_tests::HOTSPOT.get() {
+        return UploadAgent::on(hotspot, direct, wrap);
     }
+    UploadAgent::new(direct, wrap)
 }
 
 #[cfg(test)]
@@ -171,9 +173,7 @@ mod tests {
             assert_eq!(config.timeouts().connect, connect);
             assert_eq!(config.input_buffer_size(), CHUNK_SIZE);
             assert_eq!(config.output_buffer_size(), CHUNK_SIZE + 4096);
-            if !matches!(policy, Policy::Socket(_)) {
-                assert!(config.proxy().is_none());
-            }
+            assert!(config.proxy().is_none());
         }
     }
 }

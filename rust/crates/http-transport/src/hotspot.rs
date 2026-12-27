@@ -66,10 +66,12 @@ fn registered(
         && probe()
 }
 
-fn available() -> bool {
-    registered(Path::new(PROFILE), connections, || {
-        TcpStream::connect_timeout(&PHONE, Duration::from_millis(500)).is_ok()
-    })
+fn probe(address: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
+}
+
+fn available(address: SocketAddr) -> bool {
+    registered(Path::new(PROFILE), connections, || probe(address))
 }
 
 // A disconnect/reconnect can occur between the cloud API GET and its PUT.
@@ -94,7 +96,46 @@ struct Decision {
 #[derive(Default)]
 struct Routes(Mutex<Option<Decision>>);
 
-static ROUTES: Routes = Routes(Mutex::new(None));
+/// A gateway with the decision every worker in this process shares.
+pub struct Hotspot {
+    routes: Routes,
+    address: SocketAddr,
+    available: fn(SocketAddr) -> bool,
+}
+
+static HOTSPOT: Hotspot = Hotspot {
+    routes: Routes(Mutex::new(None)),
+    address: PHONE,
+    available,
+};
+
+impl Hotspot {
+    fn active(&self) -> bool {
+        self.routes
+            .use_phone(Instant::now(), || (self.available)(self.address))
+    }
+
+    fn still_active(&self) -> bool {
+        self.routes
+            .recheck(Instant::now(), || (self.available)(self.address))
+    }
+
+    /// A loopback gateway. Its TCP probe stands in for the registration check.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn fixture(address: SocketAddr) -> &'static Self {
+        Box::leak(Box::new(Self {
+            routes: Routes::default(),
+            address,
+            available: probe,
+        }))
+    }
+
+    /// The cached decision, without a new check.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn cached(&self) -> Option<bool> {
+        self.routes.0.lock().unwrap().map(|decision| decision.phone)
+    }
+}
 
 pub fn transport_error(error: &ureq::Error) -> bool {
     matches!(
@@ -126,6 +167,27 @@ impl Routes {
             link,
             phone,
         });
+        phone
+    }
+
+    /// A broken stream says nothing about the proxy, which other workers may be
+    /// using. Suppress it only when it no longer answers. `failed` is the time of
+    /// the failure, so workers that broke together share one check.
+    fn recheck(&self, failed: Instant, detect: impl FnOnce() -> bool) -> bool {
+        let Ok(mut cached) = self.0.lock() else {
+            return false;
+        };
+        let (at, link) = (Instant::now(), carrier_changes());
+        if let Some(decision) = *cached {
+            // A proxy that refused its handshake still accepts TCP. Do not let
+            // this probe revive it before the suppression expires.
+            let suppressed = !decision.phone && at.saturating_duration_since(decision.at) < TTL;
+            if decision.link == link && (suppressed || decision.at >= failed) {
+                return decision.phone;
+            }
+        }
+        let phone = detect();
+        *cached = Some(Decision { at, link, phone });
         phone
     }
 
@@ -162,7 +224,13 @@ impl Client {
         send: impl FnMut(&ureq::Agent) -> Result<T, E>,
         transport_error: impl FnOnce(&E) -> bool,
     ) -> Result<T, E> {
-        self.request_on(&ROUTES, available, PHONE, send, transport_error)
+        self.request_on(
+            &HOTSPOT.routes,
+            || available(PHONE),
+            PHONE,
+            send,
+            transport_error,
+        )
     }
 
     fn request_on<T, E>(
