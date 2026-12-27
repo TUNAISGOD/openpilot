@@ -52,6 +52,8 @@ fn local_upload_destinations_skip_detection_even_with_a_hotspot() {
         "[::ffff:100.64.11.22]",
         "[::ffff:127.0.0.1]",
         "[ff02::1]",
+        "[64:ff9b::192.168.1.2]",
+        "[64:ff9b:1::1.244.80.141]",
     ] {
         let url = Url::parse(&format!("https://{host}:9876/route")).unwrap();
         let selected = clients.select_if(&url, || panic!("unexpected phone probe for {host}"));
@@ -84,6 +86,73 @@ fn only_public_destinations_on_the_registered_network_use_the_phone() {
         if url.domain().is_none() {
             assert!(clients.select_if(&url, || true).via_phone);
         }
+    }
+}
+
+#[test]
+fn nat64_addresses_follow_the_embedded_ipv4_address() {
+    for ip in [
+        "64:ff9b::1f4:508d",
+        "64:ff9b::14bc:5d25",
+        "64:ff9b::14c8:f5f7",
+        "64:ff9b::100.63.255.255",
+        "64:ff9b::172.32.0.0",
+    ] {
+        assert!(public_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "64:ff9b::0.0.0.0",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::100.64.0.1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.1.1",
+        "64:ff9b::172.20.10.1",
+        "64:ff9b::192.168.1.2",
+        "64:ff9b::198.18.0.1",
+        "64:ff9b::224.0.0.1",
+        "64:ff9b::240.0.0.1",
+        "64:ff9b::255.255.255.255",
+        // RFC 8215 local-use prefix and bits outside the well-known /96.
+        "64:ff9b:1::1.244.80.141",
+        "64:ff9b:0:1::1.244.80.141",
+        "64:ff9b::1:1.244.80.141",
+        "64:ff9a::1.244.80.141",
+    ] {
+        assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+    }
+}
+
+#[test]
+fn dns64_answers_are_local_only_when_the_ipv4_address_is() {
+    let clients = UploadAgent::new(config().new_agent(), std::convert::identity);
+    for (host, v4, v6) in [
+        (
+            "lunabox.myqnapcloud.com",
+            "1.244.80.141",
+            "64:ff9b::1f4:508d",
+        ),
+        ("api.commadotai.com", "20.188.93.37", "64:ff9b::14bc:5d25"),
+    ] {
+        let answer = [v4, v6].map(|ip| SocketAddr::new(ip.parse().unwrap(), 443));
+        assert!(!any_local(&answer), "{host}");
+        let url = Url::parse(&format!("https://{host}/api")).unwrap();
+        assert!(public_host(&url), "{host}");
+        // Ordinary Wi-Fi: the inactive hotspot check decides before any DNS query.
+        let selected = clients.select_if(&url, || false);
+        assert!(!selected.via_phone, "{host}");
+        assert!(std::ptr::eq(selected.agent, &clients.direct));
+    }
+    // A split-DNS LAN answer still wins, with or without its DNS64 companion.
+    for answer in [
+        &["192.168.1.2", "64:ff9b::192.168.1.2"][..],
+        &["64:ff9b::192.168.1.2"],
+        &["1.244.80.141", "64:ff9b::10.0.0.1"],
+    ] {
+        let answer: Vec<_> = answer
+            .iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443))
+            .collect();
+        assert!(any_local(&answer), "{answer:?}");
     }
 }
 

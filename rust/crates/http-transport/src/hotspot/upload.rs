@@ -4,7 +4,7 @@ use super::{available, connection, socks::Gateway, PHONE, ROUTES};
 use crate::{socket_timeout_agent, SocketTimeout};
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 use ureq::{
@@ -28,10 +28,20 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         )
 }
 
+// DNS64 on the iPhone hotspot adds an RFC 6052 address for an IPv4-only host.
+// Classify the embedded IPv4 address. RFC 8215 64:ff9b:1::/48 stays local.
+fn nat64_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let [0x64, 0xff9b, 0, 0, 0, 0, ..] = ip.segments() else {
+        return None;
+    };
+    let [.., a, b, c, d] = ip.octets();
+    Some(Ipv4Addr::new(a, b, c, d))
+}
+
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4() {
+        IpAddr::V6(v6) => match v6.to_ipv4().or_else(|| nat64_v4(v6)) {
             Some(v4) => public_v4(v4),
             // Globally routed IPv6 unicast. Excludes ULA, link-local and multicast.
             None => (v6.segments()[0] & 0xe000) == 0x2000,
@@ -84,7 +94,11 @@ fn local_answer(url: &Url, config: &Config) -> bool {
     };
     DefaultResolver::default()
         .resolve(&uri, config, timeout)
-        .is_ok_and(|addresses| addresses.iter().any(|addr| !public_ip(addr.ip())))
+        .is_ok_and(|addresses| any_local(&addresses))
+}
+
+fn any_local(addresses: &[SocketAddr]) -> bool {
+    addresses.iter().any(|addr| !public_ip(addr.ip()))
 }
 
 /// The existing direct agents retain their own resolver, cookies and timeouts.
