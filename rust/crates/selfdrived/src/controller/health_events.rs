@@ -1,4 +1,6 @@
-use super::{diagnostics, effects::Effects, views::Views, Controller, Error};
+use super::{
+    comm_diagnostics::Cause, diagnostics, effects::Effects, views::Views, Controller, Error,
+};
 use crate::state::EventType;
 use openpilot_cereal::{
     car_capnp::{car_params::SafetyModel, car_state},
@@ -143,6 +145,7 @@ impl Controller {
             } else if self.model_starting_current {
                 E::SelfdriveInitializing
             } else {
+                self.comm_log.note(Cause::RadarInvalid);
                 E::CommIssue
             };
             if event != E::SelfdriveInitializing || !self.events.names().contains(&event) {
@@ -203,16 +206,15 @@ impl Controller {
                 || self.events.contains(EventType::ImmediateDisable));
         let no_system_errors = !disable || self.events.names().len() == count;
         if !state.all_checks(&[])? && no_system_errors && !self.model_starting_current {
-            self.events.add(
-                if !state.all_alive(&[])? {
-                    E::CommIssue
-                } else if !state.all_frequency_ok(&[])? {
-                    E::CommIssueAvgFreq
-                } else {
-                    E::CommIssue
-                },
-                false,
-            );
+            let (event, cause) = if !state.all_alive(&[])? {
+                (E::CommIssue, Cause::Alive)
+            } else if !state.all_frequency_ok(&[])? {
+                (E::CommIssueAvgFreq, Cause::Frequency)
+            } else {
+                (E::CommIssue, Cause::Valid)
+            };
+            self.events.add(event, false);
+            self.comm_log.note(cause);
             let issues = diagnostics::issues(state);
             if self.logged_comm_issue.as_ref() != Some(&issues) {
                 let mut fields = Fields::new();

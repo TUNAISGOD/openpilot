@@ -1,4 +1,7 @@
-use super::{effects::Effects, views::Views, Controller, Error};
+use super::{
+    comm_diagnostics::Cause, effects::Effects, startup_events::jetlink_fault_recent, views::Views,
+    Controller, Error,
+};
 use crate::{
     car_specific::{CarControl, CarInputs, CarState},
     cutin::{self, Candidate},
@@ -30,10 +33,18 @@ impl Controller {
     ) -> Result<(), Error> {
         self.events.clear();
         let views = Views { state };
+        let fault_raw = effects.jetlink_fault_raw();
+        let fault = fault_raw
+            .as_deref()
+            .is_some_and(|raw| jetlink_fault_recent(raw, effects.monotonic()));
+        self.comm_log.observe_fault(fault_raw);
+        if fault {
+            self.comm_log.note(Cause::JetlinkFault);
+        }
         link_events(
             &mut self.events,
             self.enabled,
-            effects.jetlink_fault_active(),
+            fault,
             views.controls()?.get_jetlink_handoff_blocked(),
         );
         if matches!(

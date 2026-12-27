@@ -3,6 +3,7 @@ pub use error::Error;
 mod alert_snapshot;
 mod calibration_events;
 pub mod car_frame;
+pub(crate) mod comm_diagnostics;
 pub mod config;
 mod diagnostics;
 pub mod effects;
@@ -90,6 +91,8 @@ pub struct Controller {
     #[serde(skip)]
     pub(crate) events_previous: Vec<EventName>,
     pub(crate) logged_comm_issue: Option<diagnostics::Issues>,
+    #[serde(skip)]
+    pub(crate) comm_log: comm_diagnostics::CommIssueLog,
     pub(crate) not_running_previous: Option<BTreeSet<String>>,
     pub(crate) manager_frame: i64,
     pub(crate) not_running_cache: BTreeSet<String>,
@@ -194,6 +197,7 @@ impl Controller {
         self.data_sample(cs, state, effects)?;
         self.update_impact(cs, state, effects)?;
         self.update_events(cs, state, lagging, effects)?;
+        self.record_comm_issue(state, lagging, effects);
         if let Some(impact) = &self.impact {
             if impact.pending {
                 self.events.add(EventName::ImpactDetected, false);

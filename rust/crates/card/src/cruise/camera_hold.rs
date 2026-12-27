@@ -88,14 +88,26 @@ impl CameraSpeedHold {
         mut speed: Number,
         road_limit: Option<RoadLimit>,
         manual: bool,
+        keep: bool,
     ) -> Number {
         // A press can precede the button's speed change by several frames.
         if manual {
             self.preserve_selection();
         }
+        // Keeping a live selection never writes a higher speed. A changed road
+        // or owner invalidates it even if the original context later returns.
+        let keep_selection = keep
+            && matches!(self, Self::Tracking {
+                restore: Restore::AwaitingCap, road: Some(road), ..
+            } if Some(*road) == road_limit);
         match input {
             CameraInput::Limit(limit) => {
                 let (adjusted, restore) = match self {
+                    // A new approach can report the same limit after a gap
+                    // in guidance. Only the current selection is eligible.
+                    Self::Holding {
+                        adjusted: false, ..
+                    } if keep => (manual, Restore::AwaitingCap),
                     Self::Tracking {
                         limit: previous,
                         adjusted,
@@ -116,7 +128,7 @@ impl CameraSpeedHold {
                         adjusted,
                         ..
                     } => {
-                        if *previous < limit && !manual && !*adjusted {
+                        if *previous < limit && !manual && !*adjusted && !keep_selection {
                             speed = speed.min(Number::float(*previous));
                         }
                         (manual, Restore::AwaitingCap)
@@ -145,7 +157,7 @@ impl CameraSpeedHold {
                     road,
                 } = self
                 {
-                    if !*adjusted && speed.value > *limit {
+                    if !*adjusted && !keep_selection && speed.value > *limit {
                         if matches!(restore, Restore::AwaitingCap) {
                             *restore = Restore::Saved {
                                 selected: speed,
@@ -180,6 +192,7 @@ impl CameraSpeedHold {
         &mut self,
         road: Option<RoadLimit>,
         stock_disabled: bool,
+        keep_after_camera: bool,
         speed: Number,
         now: f64,
     ) {
@@ -205,11 +218,13 @@ impl CameraSpeedHold {
                 (restore, recovery.road_limit, *limit)
             }
         };
+        // A safety cap in keep mode is final. Also revoke an old pending
+        // restore on enable, including during a transport or control gap.
         if stock_disabled
             || baseline.is_none()
-            || (road.is_some() && road != baseline)
+            || ((keep_after_camera || road.is_some()) && road != baseline)
             || matches!(restore, Restore::Saved { expires_at, .. }
-                if speed.value != limit || expires_at.is_some_and(|end| now >= end))
+                if keep_after_camera || speed.value != limit || expires_at.is_some_and(|end| now >= end))
         {
             *restore = Restore::Discarded;
         }
@@ -271,6 +286,36 @@ impl CameraSpeedHold {
 }
 
 impl CruiseCarrot {
+    // The planner still controls following distance. Keeping vCruise does
+    // not require a lead to be moving at the driver's selected speed.
+    pub(super) fn can_keep_camera_speed(
+        &self,
+        camera: &CameraInput,
+        inputs: SpeedInputs,
+        distance: f32,
+    ) -> bool {
+        let selected = self.s.v_cruise_kph.value;
+        let road = f64::from(inputs.road_limit);
+        let offset = self.s.auto_road_speed_limit_offset;
+        inputs.nav.is_some_and(|nav| nav.keep_allowed)
+            && road > 0.
+            && inputs.speed_up_limit.is_none_or(|limit| limit >= road)
+            && (offset < 0 || road + f64::from(offset) >= selected)
+            && inputs.motion_clear
+            && inputs.radar.is_some()
+            && self.s.v_ego_kph_set > 0.
+            && self.s._gas_pressed_count < 0
+            && !self.s._paddle_decel_active
+            && !self.s._steering_interlock_active
+            && self.s._soft_hold_active == 0
+            && match camera {
+                // A direct handoff to another camera retains its planner cap.
+                CameraInput::Limit(_) => true,
+                CameraInput::Clear => distance == 0. && self.s.desired_speed >= selected,
+                CameraInput::Unavailable => false,
+            }
+    }
+
     // Run after buttons, pedal sync, automatic reductions and session cancellation.
     // Only the camera's own reduction is reversible.
     pub(super) fn restore_camera_speed(
@@ -305,6 +350,7 @@ impl CruiseCarrot {
         let lead_clear =
             outside_range && (self.s.d_rel == 0. || self.s.v_lead_kph >= selected.value);
         let allowed = lead_clear
+            && inputs.lead_steady
             && inputs.motion_clear
             && inputs.nav.is_some_and(|nav| nav.restore_allowed)
             && self.s.desired_speed >= selected.value
@@ -358,6 +404,7 @@ pub(super) struct SpeedInputs {
     pub(super) model: Option<f64>,
     pub(super) radar: Option<f64>,
     pub(super) motion_clear: bool,
+    pub(super) lead_steady: bool,
 }
 
 impl SpeedInputs {
@@ -385,6 +432,7 @@ pub(super) struct NavSample {
     stamp: f64,
     source: u64,
     restore_allowed: bool,
+    keep_allowed: bool,
 }
 
 impl NavSample {
@@ -401,17 +449,22 @@ impl NavSample {
         // CarrotMan selects the lowest target. A turn, ramp or other
         // restriction can be present even when "road" wins that comparison.
         let reason = cm.get_decel_reason().ok()?.to_str().ok()?;
+        let clear_path = !cm.get_vehicle_navi_section_active()
+            && (0..=2).contains(&cm.get_active_carrot())
+            && cm
+                .get_atc_type()
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .is_some_and(|kind| matches!(kind, "" | "none" | "straight"));
         Some(Self {
             stamp,
             source: source.finish(),
-            restore_allowed: reason == "road"
-                && !cm.get_vehicle_navi_section_active()
-                && (0..=2).contains(&cm.get_active_carrot())
-                && cm
-                    .get_atc_type()
-                    .ok()
-                    .and_then(|s| s.to_str().ok())
-                    .is_some_and(|kind| matches!(kind, "" | "none" | "straight")),
+            restore_allowed: reason == "road" && clear_path,
+            keep_allowed: match reason {
+                "cam" | "hda" => !cm.get_vehicle_navi_section_active(),
+                "road" | "vturn" | "route" => clear_path && !cm.get_vehicle_navi_active(),
+                _ => false,
+            },
         })
     }
 }

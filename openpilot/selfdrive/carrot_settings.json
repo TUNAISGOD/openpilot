@@ -283,6 +283,7 @@
                 "AutoNaviSpeedCtrlEnd",
                 "VehicleNaviSpeedCtrlEnd",
                 "AutoNaviRearCameraHoldDistance",
+                "AutoNaviKeepCruiseSpeedAfterCamera",
                 "AutoNaviSpeedDecelRate",
                 "AutoNaviSpeedSafetyFactor",
                 "AutoNaviCountDownMode"
@@ -5019,6 +5020,24 @@
       "unit": 10,
       "risk": "high",
       "display_unit": "distanceM"
+    },
+    {
+      "group": "감속제어",
+      "name": "AutoNaviKeepCruiseSpeedAfterCamera",
+      "title": "카메라 통과 후 크루즈 설정속도 유지",
+      "descr": "투싼 NX4에서 openpilot이 종방향과 설정속도를 제어할 때만 적용합니다. 기본은 꺼짐입니다. 켜면 카메라 통과가 확인될 때 접근 전 크루즈 설정속도를 유지합니다. 앞차나 감속 제한이 사라지면 그 속도까지 가속할 수 있습니다. 운전자 조작과 다른 감속 제어가 우선합니다. 신호 유실, 정지, 구간단속, 어린이보호구역, 도로 제한이나 내비 세션 변경 시에는 유지하지 않을 수 있습니다.",
+      "egroup": "SPEED",
+      "etitle": "Keep Cruise Set Speed After a Camera",
+      "edescr": "Off by default. Applies to the Tucson NX4 when openpilot controls both longitudinal motion and cruise set speed. Keep the pre-camera set speed on confirmed passage. The car may accelerate to that speed when a lead moves away or a restriction ends. Driver input and other speed controls take priority. Signal loss, stops, average-speed checks, school zones, road limit changes or a new navigation session can prevent retention.",
+      "cgroup": "速度控制",
+      "ctitle": "通过测速摄像头后保持巡航设定速度",
+      "cdescr": "默认关闭。仅适用于由 openpilot 控制纵向行驶和巡航设定速度的途胜 NX4。确认通过测速摄像头后，保留接近前的巡航设定速度。前车驶离或限速解除后，车辆可能加速至该速度。驾驶员操作和其他减速控制优先。信号丢失、停车、区间测速、学校区域、道路限速或导航会话变化时，可能不保留原设定速度。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
     },
     {
       "group": "감속제어",

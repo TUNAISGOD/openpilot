@@ -18,7 +18,7 @@
 > [!NOTE]
 > 이 문서는 `carrot-wip` 코드와 함께 관리하는 사용자 설명서 원본입니다. 사용자 동작이 바뀌면 관련 코드·테스트와 같은 변경에서 이 문서도 갱신합니다.
 
-이 페이지는 `carrot-wip`의 실제 코드를 기준으로 **속도·감속 42개 설정**을 설명합니다. 카메라 목표속도, 감속 시작 거리, 차량 순정 내비 CAN, 도로 제한속도 연동, 방지턱, 커브·경로·모델 속도와 신호 정지 보정이 서로 어떻게 연결되는지 사용자 관점에서 정리했습니다.
+이 페이지는 **속도·감속 설정**을 설명합니다. 카메라 목표속도, 감속 시작 거리, 차량 순정 내비 CAN, 도로 제한속도 연동, 방지턱, 커브·경로·모델 속도와 신호 정지 보정이 서로 어떻게 연결되는지 사용자 관점에서 정리했습니다.
 
 모든 값은 Carrot Web의 **설정 → 주행 제어 → 속도·감속**에서 변경합니다.
 
@@ -75,7 +75,7 @@ Carrot Web 기본값 복원에 쓰이는 `carrot_settings.json`과 Params 최초
 <a id="speed-camera"></a>
 ## 1. 과속카메라
 
-관련 설정은 `AutoNaviSpeedCtrlMode`, `AutoNaviSpeedCtrlEnd`, `VehicleNaviSpeedCtrlEnd`, `AutoNaviRearCameraHoldDistance`, `AutoNaviSpeedDecelRate`, `AutoNaviSpeedSafetyFactor`, `AutoNaviCountDownMode`, `VehicleNaviCanControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`), `VehicleNaviSectionAvgControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`입니다.
+관련 설정은 `AutoNaviSpeedCtrlMode`, `AutoNaviSpeedCtrlEnd`, `VehicleNaviSpeedCtrlEnd`, `AutoNaviRearCameraHoldDistance`, `AutoNaviKeepCruiseSpeedAfterCamera`, `AutoNaviSpeedDecelRate`, `AutoNaviSpeedSafetyFactor`, `AutoNaviCountDownMode`, `VehicleNaviCanControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`), `VehicleNaviSectionAvgControl`, `VehicleSpeedCameraControlMode`, `VehicleSpeedCameraDistanceTime`입니다.
 
 ### `AutoNaviSpeedCtrlMode`
 
@@ -177,6 +177,14 @@ Kia PV5는 순정 내비의 같은 단속 상태·제한속도가 계속 수신�
 마지막 50m 접근에서 카메라 위치를 기억하고 이후 주행거리로 추적합니다. 안내가 사라지거나 다음 카메라·방지턱으로 바뀌어도 유지하며, 다른 감속 조건이 더 낮은 속도를 요구하면 그 조건을 적용합니다. 정차 중에는 유지 거리가 줄지 않습니다. 화면에 후면단속 속도 유지와 남은 거리를 표시하며 카운트다운은 원래 카메라 지점에서 끝납니다.
 
 외부 연결 종료, 경로 이탈, 새 내비 세션, 차량 주행거리 초기화 또는 카메라 감속 비활성화 시 초기화합니다. 순정 CAN은 후면 종류를 구분하지 못하므로 이 추가 거리를 적용하지 않고 순정 경고가 유지되는 동안 감속 제한을 유지합니다. 설정 거리는 실제 장비의 측정 종료를 보장하는 값이 아닙니다.
+
+### `AutoNaviKeepCruiseSpeedAfterCamera`
+
+**카메라 통과 후 크루즈 설정속도 유지**는 투싼 NX4에서 openpilot이 종방향과 설정속도를 모두 제어할 때 적용합니다. 기본값은 **꺼짐(`0`)**입니다. 꺼져 있으면 통과 시 카메라 목표로 낮아진 설정속도는 30초 안에 복귀 조건이 3초 연속 충족돼야 돌아옵니다.
+
+켜면(`1`) 카메라 접근 전 설정속도가 114km/h이고 카메라 목표가 105km/h인 경우, 접근 중에는 105km/h 감속 목표를 따르고 통과가 확인되면 설정속도 114km/h를 그대로 둡니다. **앞차가 빠지거나 제한이 해제되면 114km/h까지 가속할 수 있습니다.** 실제 속도는 차간거리와 다른 감속 조건을 따릅니다.
+
+버튼·페달 조작, 정지, 구간단속, 어린이보호구역, 더 낮은 감속 목표, 도로 제한이나 내비 세션 변경이 우선합니다. 추적 중 안내가 끊기면 기존 카메라 상한을 적용하며, 이때 낮아진 설정속도는 이 옵션으로 되살리지 않습니다. 통과 후에 켜도 이전 속도로 올라가지 않습니다.
 
 ### `AutoNaviSpeedSafetyFactor`
 

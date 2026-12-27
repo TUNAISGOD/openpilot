@@ -42,6 +42,8 @@ pub(super) struct CruiseState {
     pub _pause_auto_speed_up: bool,
     #[serde(skip)]
     pub camera_speed_hold: CameraSpeedHold,
+    #[serde(skip)]
+    pub keep_cruise_speed_after_camera: bool,
     pub _activate_cruise: i16,
     pub _cruise_available: bool,
     pub _hold_interlock_active: bool,
@@ -153,6 +155,7 @@ impl CruiseState {
             _cruise_cancel_state: false,
             _pause_auto_speed_up: false,
             camera_speed_hold: CameraSpeedHold::default(),
+            keep_cruise_speed_after_camera: false,
             _activate_cruise: 0,
             _cruise_available: false,
             _hold_interlock_active: false,

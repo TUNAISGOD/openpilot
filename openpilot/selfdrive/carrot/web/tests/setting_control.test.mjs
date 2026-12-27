@@ -148,6 +148,25 @@ test("elements that do not apply to a kind come back as null", () => {
   assert.deepEqual(refs.segmentButtons, []);
 });
 
+test("Tucson camera passage is a single opt-in switch in Driving > Speed Camera", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../carrot_settings.json", import.meta.url), "utf8"));
+  const driving = catalog.menu.find((category) => category.id === "DRIVING");
+  const speed = driving.groups.find((group) => group.id === "SPEED");
+  const cameras = speed.groups.find((group) => group.id === "SPEED_CAMERA");
+  const key = "AutoNaviKeepCruiseSpeedAfterCamera";
+  assert.equal(cameras.params.filter((name) => name === key).length, 1);
+  const setting = catalog.params.find((p) => p.name === key);
+  assert.deepEqual([setting.min, setting.max, setting.default, setting.unit], [0, 1, 0, 1]);
+  assert.equal(setting.risk, "high");
+  for (const prefix of ["", "e", "c"]) {
+    const label = setting[prefix + "title"];
+    assert.ok(label && setting[prefix + "descr"]);
+    const row = build(setting.control, { label });
+    assert.equal(row.toggleInput.type, "checkbox");
+    assert.equal(row.toggleInput.getAttribute("aria-label"), label);
+  }
+});
+
 test("Tucson Group 1 renders a single opt-in switch in Vehicle > Radar", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../../carrot_settings.json", import.meta.url), "utf8"));
   const radar = catalog.menu.find((m) => m.id === "VEHICLE").groups.find((g) => g.id === "VEH_RADAR");

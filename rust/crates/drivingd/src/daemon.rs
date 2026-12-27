@@ -786,6 +786,7 @@ pub fn run(
                 idle_navigation
             };
             let previous_action = state.previous_action;
+            external.trace_build_begin(start);
             let mut messages = publication.build(
                 &mut state,
                 Output {
@@ -836,6 +837,7 @@ pub fn run(
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),
             )?;
+            external.trace_build_done();
             model_valid = messages
                 .model
                 .get_root_as_reader::<event::Reader>()?
@@ -952,7 +954,9 @@ pub fn run(
                 standby_guard,
                 parallax,
             )?;
+            external.trace_serialize_begin();
             let mut model_bytes = capnp::serialize::write_message_to_words(&messages.model);
+            external.trace_serialize_done();
             if !external.grid8_on_time(start) {
                 model_valid = false;
                 state.previous_action = previous_action;

@@ -103,6 +103,7 @@ impl Controller {
             last_functional_fan_frame: 0,
             events_previous: Vec::new(),
             logged_comm_issue: None,
+            comm_log: Default::default(),
             not_running_previous: None,
             manager_frame: -1,
             not_running_cache: BTreeSet::new(),

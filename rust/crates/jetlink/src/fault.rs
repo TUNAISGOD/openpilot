@@ -65,6 +65,23 @@ pub(crate) struct FrameWait {
     pub runqueue_us: Option<u64>,
 }
 
+/// Frame-thread offsets share frame_wait's clock. Only copy these into slow
+/// records, never into the RPC worker's FrameTrace.
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct PostWait {
+    pub frame_start_offset_us: Option<u64>,
+    pub collect_done_us: Option<u64>,
+    pub build_begin_us: Option<u64>,
+    pub build_done_us: Option<u64>,
+    pub serialize_begin_us: Option<u64>,
+    pub serialize_done_us: Option<u64>,
+    pub publish_check_us: Option<u64>,
+    pub end_us: u64,
+    pub cpu_us: Option<u64>,
+    pub voluntary_ctxt_switches: Option<u64>,
+    pub nonvoluntary_ctxt_switches: Option<u64>,
+}
+
 /// The owner's side of one answered frame, on the same clock as modeld's record.
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct OwnerTimes {
@@ -353,6 +370,8 @@ struct Record {
     error: Option<&'static str>,
     #[serde(flatten)]
     frame: Option<FrameTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_wait: Option<PostWait>,
     #[serde(flatten)]
     disconnect: Option<Disconnect>,
 }
@@ -582,16 +601,22 @@ impl Diagnostics {
                 outcome: "disconnect",
                 error: error.map(error_kind),
                 frame: None,
+                post_wait: None,
                 disconnect: Some(event),
             });
         }
     }
 
-    pub(crate) fn record(
+    pub(crate) fn record(&self, trace: FrameTrace, outcome: &'static str, error: Option<&Error>) {
+        self.record_with_post_wait(trace, outcome, error, None);
+    }
+
+    pub(crate) fn record_with_post_wait(
         &self,
         mut trace: FrameTrace,
         outcome: &'static str,
         error: Option<&Error>,
+        post_wait: Option<PostWait>,
     ) {
         if let Some(tx) = &self.0 {
             if error.is_some() {
@@ -609,6 +634,7 @@ impl Diagnostics {
                 outcome,
                 error: error.map(error_kind),
                 frame: Some(trace),
+                post_wait,
                 disconnect: None,
             });
         }

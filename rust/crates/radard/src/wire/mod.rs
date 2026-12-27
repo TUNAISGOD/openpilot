@@ -43,9 +43,22 @@ pub fn configuration(bytes: &[u8], radar_mode: i32, corner_mode: i32) -> Result<
     })
 }
 
-/// Source Bosch subscriptions consume both conflated 20Hz streams so their
-/// drifting clocks cannot discard alternating radar publications. Model updates
-/// remain the sole controller/publication trigger.
+/// Radars confirmed to publish liveTracks at about 20Hz. The default model-only
+/// poll caps every topic at the 20Hz wake rate; polling liveTracks exposes its
+/// real rate, so another radar needs its own rate check before it is added.
+fn polls_live_tracks(brand: &str, car: &str, ext_flags: u32, radar_mode: i32) -> bool {
+    const RADAR_GROUP1: u32 = 1 << 7;
+    const BOSCH_RADAR: u32 = 1 << 17;
+    let bosch = ext_flags & BOSCH_RADAR != 0;
+    let nx4_group1 = car == "HYUNDAI_TUCSON_4TH_GEN" && ext_flags & RADAR_GROUP1 != 0;
+    brand == "hyundai" && radar_mode > 0 && (bosch || nx4_group1)
+}
+
+/// Bosch and Tucson NX4 Group 1 subscriptions consume both conflated 20Hz
+/// streams. Otherwise, when radar and model arrive almost together, drifting
+/// clocks discard alternating radar publications and a healthy radar measures
+/// as 10Hz, below the 11.2Hz validity limit. Model updates remain the sole
+/// controller/publication trigger.
 pub fn subscriptions(
     bytes: &[u8],
     radar_mode: i32,
@@ -53,12 +66,17 @@ pub fn subscriptions(
     let message = serialize::read_message(bytes, ReaderOptions::new())?;
     let cp = message.get_root::<car_params::Reader<'_>>()?;
     let mut options = crate::daemon::options();
-    if cp.get_brand()?.to_str()? == "hyundai"
-        && cp.get_ext_flags() & (1 << 17) != 0
-        && radar_mode > 0
-    {
+    if polls_live_tracks(
+        cp.get_brand()?.to_str()?,
+        cp.get_car_fingerprint()?.to_str()?,
+        cp.get_ext_flags(),
+        radar_mode,
+    ) {
         options.poll =
             openpilot_messaging::state::Poll::Many(vec!["modelV2".into(), "liveTracks".into()]);
     }
     Ok(options)
 }
+
+#[cfg(test)]
+mod tests;

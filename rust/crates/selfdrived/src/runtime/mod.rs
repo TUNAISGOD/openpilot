@@ -7,6 +7,7 @@ use crate::{
     callbacks,
     controller::{
         car_frame::CarFrame,
+        comm_diagnostics,
         config::{Config, Mode},
         effects::Effects,
         native_effects::NativeEffects,
@@ -99,7 +100,8 @@ impl Runtime {
             params: &params,
             logger: &mut logger,
         });
-        let controller = Controller::new(config, (mode, language), &mut startup)?;
+        let mut controller = Controller::new(config, (mode, language), &mut startup)?;
+        controller.start_comm_diagnostics(Path::new(comm_diagnostics::PATH));
         let sockets = startup.sockets()?;
         Ok(Some(Self {
             controller,

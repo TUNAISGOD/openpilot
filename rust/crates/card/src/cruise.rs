@@ -139,6 +139,9 @@ impl CruiseCarrot {
         }
         self.s.use_lane_line_speed = lane;
         self.s.speed_from_pcm = self.int("SpeedFromPCM")?;
+        self.s.keep_cruise_speed_after_camera = !self.pcm_cruise
+            && self.camera_hold_supported()
+            && self.params.get_bool("AutoNaviKeepCruiseSpeedAfterCamera")?;
         self.s._cruise_speed_unit = self.int("CruiseSpeedUnit")?;
         self.s._cruise_button_long_delay = self.int("CruiseButtonLongDelay")?;
         self.s._cruise_speed_unit_basic = self.int("CruiseSpeedUnitBasic")?;
@@ -271,10 +274,15 @@ impl CruiseCarrot {
             self.s.camera_speed_hold = Default::default();
         } else if control_valid && can_valid && self.long_active {
             let manual = self.speed_button_pending(cs)? || self.pending_speed_command().is_some();
+            let keep = self.s.keep_cruise_speed_after_camera
+                && cruise.get_enabled()
+                && !cs.get_school_zone_active()
+                && !cs.get_vehicle_navi_section_active()
+                && self.can_keep_camera_speed(&camera, speed_inputs, cs.get_speed_limit_distance());
             cruise_speed =
                 self.s
                     .camera_speed_hold
-                    .update(camera, cruise_speed, observed_road, manual);
+                    .update(camera, cruise_speed, observed_road, manual, keep);
         } else {
             // Freeze tracking through transport gaps and overrides such as
             // gas, where controls remain enabled with longitudinal inactive.
@@ -303,6 +311,7 @@ impl CruiseCarrot {
         self.s.camera_speed_hold.validate_restore(
             observed_road,
             can_valid && !cruise.get_enabled(),
+            self.s.keep_cruise_speed_after_camera,
             speed,
             now,
         );
@@ -450,7 +459,6 @@ impl CruiseCarrot {
             self.s.carrot_arg.clear();
         }
         // Match the lead braking threshold in plannerd/lead_close_brake.rs.
-        // These additional guards apply only to camera restoration.
         const BRAKING: f32 = -0.5;
         let plan = sm.topic("longitudinalPlan")?;
         if plan.alive {
@@ -499,11 +507,9 @@ impl CruiseCarrot {
             {
                 speeds.radar = fresh_motion(radar, now);
                 speeds.motion_clear &= !l.get_status()
-                    || (!l.get_fcw()
-                        && l.get_a_lead_k().is_finite()
-                        && l.get_a_lead_k() >= BRAKING
-                        && self.s.v_rel.is_finite()
-                        && self.s.v_rel >= 0.);
+                    || (!l.get_fcw() && l.get_a_lead_k().is_finite() && self.s.v_rel.is_finite());
+                speeds.lead_steady =
+                    !l.get_status() || (l.get_a_lead_k() >= BRAKING && self.s.v_rel >= 0.);
             }
         }
         let model = sm.topic("drivingModelData")?;

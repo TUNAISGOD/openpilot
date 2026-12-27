@@ -60,6 +60,9 @@ struct Driver {
     model_decel: bool,
     lead_accel: f32,
     lead_relative: f32,
+    camera_distance: f32,
+    school: bool,
+    section: bool,
 }
 
 struct Drive {
@@ -167,6 +170,9 @@ impl Drive {
         let mut cs = message.init_root::<car_state::Builder<'_>>();
         cs.set_can_valid(!driver.bad_can);
         cs.set_speed_limit(self.stock_limit);
+        cs.set_speed_limit_distance(driver.camera_distance);
+        cs.set_school_zone_active(driver.school);
+        cs.set_vehicle_navi_section_active(driver.section);
         cs.set_v_ego_cluster(ego / 3.6);
         cs.set_v_ego(ego / 3.6);
         cs.set_gear_shifter(car_state::GearShifter::Drive);
@@ -226,6 +232,451 @@ fn button(button: Button, pressed: bool) -> Driver {
         button: Some((button, pressed)),
         ..Default::default()
     }
+}
+
+const KEEP_SPEED: &str = "AutoNaviKeepCruiseSpeedAfterCamera";
+
+fn highway(mut nav: carrot_man::Builder<'_>) {
+    nav.set_n_road_limit_speed(100);
+}
+
+fn camera_100(mut nav: carrot_man::Builder<'_>) {
+    highway(nav.reborrow());
+    // carrotMan publishes the stock camera limit after applying the factor.
+    vehicle_camera(nav, 105);
+}
+
+fn approach(keep: bool, settings: &[(&str, &str)]) -> Drive {
+    let mut drive = Drive::tucson();
+    drive.stock_limit = 100.;
+    let params = &drive.cruise.params;
+    params.put_bool(KEEP_SPEED, keep).unwrap();
+    params.put("AutoNaviSpeedSafetyFactor", b"105").unwrap();
+    params.put("AutoRoadSpeedLimitOffset", b"-1").unwrap();
+    for (key, value) in settings {
+        params.put(key, value.as_bytes()).unwrap();
+    }
+    assert_eq!(drive.nav(114., Driver::default(), highway), 114.);
+    assert_eq!(drive.nav(100., Driver::default(), camera_100), 114.);
+    assert_eq!(drive.cruise.s.desired_speed, 105.);
+    drive
+}
+
+#[test]
+fn keep_speed_is_persistent_and_requires_an_explicit_opt_in() {
+    let info = openpilot_params::metadata(KEEP_SPEED).unwrap();
+    assert_eq!(info.flags, openpilot_params::PERSISTENT);
+    assert_eq!(info.default, Some("0"));
+    for value in [None, Some("0"), Some("2"), Some("true"), Some("1\n")] {
+        let mut drive = Drive::tucson();
+        drive
+            .cruise
+            .params
+            .put("AutoRoadSpeedLimitOffset", b"-1")
+            .unwrap();
+        if let Some(value) = value {
+            drive
+                .cruise
+                .params
+                .put(KEEP_SPEED, value.as_bytes())
+                .unwrap();
+        }
+        drive.nav(114., Driver::default(), highway);
+        drive.nav(99., Driver::default(), camera_100);
+        assert_eq!(drive.nav(99., Driver::default(), highway), 105.);
+    }
+}
+
+#[test]
+fn keep_speed_avoids_the_passage_drop_and_timeout_with_a_slower_lead() {
+    for keep in [false, true] {
+        let mut drive = approach(keep, &[]);
+        // NX4 segments 42–44. The distant lead was slowing at the first
+        // release. Road and high curve targets then alternated for over 30 s.
+        for tick in 0..=320 {
+            let (reason, target) = [("road", 200), ("vturn", 150), ("route", 191)][tick % 3];
+            let driver = Driver {
+                lead: Some([(96.79, 103.5), (78.4, 90.1), (98.1, 104.)][tick % 3]),
+                lead_accel: -0.64,
+                lead_relative: if tick == 0 { 0.99 } else { -0.8 },
+                ..Default::default()
+            };
+            drive.tick();
+            let actual = drive.nav(99., driver, |mut nav| {
+                highway(nav.reborrow());
+                nav.set_decel_reason(reason);
+                nav.set_desired_speed(target);
+            });
+            assert_eq!(actual, if keep { 114. } else { 105. });
+        }
+        assert!(matches!(
+            drive.cruise.s.camera_speed_hold,
+            super::CameraSpeedHold::Holding {
+                adjusted: false,
+                ..
+            }
+        ));
+        // Segment 44: the next hda cap was already in effect before its
+        // matching vehicle display returned. No previous restore may leak in.
+        for _ in 0..4 {
+            drive.tick();
+            drive.nav(92., Driver::default(), |mut nav| {
+                highway(nav.reborrow());
+                nav.set_decel_reason("hda");
+                nav.set_desired_speed(105);
+            });
+            assert_eq!(drive.cruise.s.desired_speed, 105.);
+        }
+        assert_eq!(
+            drive.nav(92., Driver::default(), camera_100),
+            if keep { 114. } else { 105. }
+        );
+        assert_eq!(drive.cruise.s.desired_speed, 105.);
+        assert_eq!(
+            drive.nav(92., Driver::default(), highway),
+            if keep { 114. } else { 105. }
+        );
+    }
+}
+
+#[test]
+fn keep_speed_preserves_fractional_kph_and_mph_across_consecutive_cameras() {
+    for (imperial, selected) in [(false, 109.06791), (true, 71. * 1.609344)] {
+        let mut drive = approach(true, &[]);
+        let driver = Driver {
+            imperial,
+            ..Default::default()
+        };
+        drive.cruise.s.v_cruise_kph = super::Number::float(selected);
+        for limit in [105, 80, 100, 105] {
+            drive.nav(89., driver, |mut nav| {
+                highway(nav.reborrow());
+                external_camera(nav, limit);
+            });
+            assert_eq!(drive.cruise.s.desired_speed, f64::from(limit));
+            assert_eq!(drive.cruise.s.v_cruise_kph.value, selected);
+        }
+        drive.nav(89., driver, highway);
+        assert_eq!(drive.cruise.s.v_cruise_kph.value, selected);
+        assert_eq!(drive.cruise.s.v_cruise_cluster_kph.value, selected);
+        drive.cruise.s._cruise_speed_max = 108.;
+        assert_eq!(drive.nav(89., driver, highway), 108.);
+    }
+}
+
+#[test]
+fn keep_speed_does_not_treat_a_missing_or_flickering_camera_as_clear() {
+    for stale in [false, true] {
+        let mut drive = approach(true, &[]);
+        assert_eq!(drive.nav(100., Driver::default(), highway), 114.);
+        assert_eq!(drive.nav(100., Driver::default(), camera_100), 114.);
+        assert_eq!(drive.cruise.s.desired_speed, 105.);
+        let speed = if stale {
+            drive.now += 1.1;
+            drive.step(100., Driver::default(), None)
+        } else {
+            drive.nav(100., Driver::default(), |mut nav| {
+                highway(nav.reborrow());
+                nav.set_decel_reason("hda");
+            })
+        };
+        assert_eq!(speed, 105.);
+        assert!(matches!(
+            drive.cruise.s.camera_speed_hold,
+            super::CameraSpeedHold::Tracking {
+                limit: 105.,
+                restore: super::Restore::Discarded,
+                ..
+            }
+        ));
+        assert_eq!(drive.nav(100., Driver::default(), camera_100), 105.);
+        for _ in 0..45 {
+            drive.tick();
+            assert_eq!(drive.nav(100., Driver::default(), highway), 105.);
+        }
+        assert_discarded(&drive);
+    }
+}
+
+#[test]
+fn keep_speed_yields_to_speed_buttons_commands_and_pedal_sync() {
+    for (key, expected) in [(Button::AccelCruise, 115.), (Button::DecelCruise, 113.)] {
+        let mut drive = approach(true, &[]);
+        drive.nav(96., button(key, true), camera_100);
+        assert_eq!(drive.nav(96., button(key, false), highway), expected);
+        drive.nav(96., Driver::default(), camera_100);
+        assert_eq!(drive.nav(96., Driver::default(), highway), expected);
+    }
+    let mut drive = approach(true, &[]);
+    assert_eq!(
+        drive.nav(98., Driver::default(), |mut nav| {
+            highway(nav.reborrow());
+            nav.set_carrot_cmd_index(1);
+            nav.set_carrot_cmd("SPEED");
+            nav.set_carrot_arg("93");
+        }),
+        93.
+    );
+    assert_eq!(drive.nav(98., Driver::default(), highway), 93.);
+
+    let mut drive = approach(true, &[("AutoGasSyncSpeed", "1")]);
+    let gas = Driver {
+        gas: true,
+        override_long: true,
+        ..Default::default()
+    };
+    for _ in 0..41 {
+        drive.nav(118., gas, camera_100);
+    }
+    assert_eq!(drive.nav(108., Driver::default(), highway), 118.);
+    assert_eq!(drive.nav(108., Driver::default(), camera_100), 118.);
+    assert_eq!(drive.nav(108., Driver::default(), highway), 118.);
+}
+
+#[test]
+fn keep_speed_ends_with_cancel_brake_or_cruise_off() {
+    for driver in [
+        button(Button::Cancel, true),
+        Driver {
+            brake: true,
+            ..Default::default()
+        },
+        Driver {
+            disengaged: true,
+            ..Default::default()
+        },
+        Driver {
+            no_cruise: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = approach(true, &[]);
+        drive.nav(88., driver, highway);
+        assert!(!drive.cruise.s.camera_speed_hold.active());
+    }
+}
+
+#[test]
+fn keep_speed_yields_to_stops_interlocks_and_incomplete_guidance() {
+    for driver in [
+        Driver {
+            stock_off: true,
+            ..Default::default()
+        },
+        Driver {
+            standstill: true,
+            ..Default::default()
+        },
+        Driver {
+            fcw: true,
+            ..Default::default()
+        },
+        Driver {
+            stop: true,
+            ..Default::default()
+        },
+        Driver {
+            red: true,
+            ..Default::default()
+        },
+        Driver {
+            model_stop: true,
+            ..Default::default()
+        },
+        Driver {
+            no_plan: true,
+            ..Default::default()
+        },
+        Driver {
+            no_radar: true,
+            ..Default::default()
+        },
+        Driver {
+            camera_distance: 1.,
+            ..Default::default()
+        },
+        Driver {
+            school: true,
+            ..Default::default()
+        },
+        Driver {
+            section: true,
+            ..Default::default()
+        },
+    ] {
+        let mut drive = approach(true, &[]);
+        drive.now += 0.5;
+        assert_eq!(drive.nav(96., driver, highway), 105.);
+        assert_discarded(&drive);
+    }
+}
+
+#[test]
+fn keep_speed_does_not_override_a_section_school_or_restrictive_curve() {
+    for (reason, desired, section) in [
+        ("hda_section", 84, true),
+        ("section", 80, false),
+        ("school", 30, false),
+        ("road", 200, true),
+        ("route", 80, false),
+        ("vturn", 98, false),
+        ("", 200, false),
+    ] {
+        let mut drive = approach(true, &[]);
+        assert_eq!(
+            drive.nav(96., Driver::default(), |mut nav| {
+                highway(nav.reborrow());
+                nav.set_vehicle_navi_section_active(section);
+                nav.set_decel_reason(reason);
+                nav.set_desired_speed(desired);
+            }),
+            105.,
+            "{reason}"
+        );
+        assert_eq!(drive.cruise.s.desired_speed, f64::from(desired));
+        assert_discarded(&drive);
+        for _ in 0..40 {
+            drive.tick();
+            assert_eq!(drive.nav(96., Driver::default(), highway), 105.);
+        }
+    }
+}
+
+#[test]
+fn keep_speed_accepts_a_benign_curve_on_the_clear_frame() {
+    for reason in ["vturn", "route"] {
+        let mut drive = approach(true, &[]);
+        assert_eq!(
+            drive.nav(98., Driver::default(), |mut nav| {
+                highway(nav.reborrow());
+                nav.set_decel_reason(reason);
+                nav.set_desired_speed(150);
+            }),
+            114.
+        );
+    }
+}
+
+#[test]
+fn keep_speed_requires_the_same_road_and_navigation_session() {
+    for during_approach in [false, true] {
+        for change in ["limit", "session", "owner", "stale"] {
+            let mut drive = approach(true, &[]);
+            drive.nav(98., Driver::default(), |mut nav| {
+                if during_approach {
+                    camera_100(nav.reborrow());
+                } else {
+                    highway(nav.reborrow());
+                }
+                match change {
+                    "limit" => nav.set_n_road_limit_speed(80),
+                    "session" => nav.set_navi_session_id("new"),
+                    _ => {
+                        nav.set_navi_owner("new");
+                        nav.set_navi_control_allowed(change != "stale");
+                    }
+                }
+            });
+            assert_eq!(drive.nav(98., Driver::default(), highway), 105., "{change}");
+            assert_discarded(&drive);
+        }
+    }
+}
+
+#[test]
+fn keep_speed_respects_road_offset_and_independent_reductions() {
+    for (offset, expected) in [("0", 105.), ("5", 105.), ("15", 114.)] {
+        let mut drive = approach(true, &[("AutoRoadSpeedLimitOffset", offset)]);
+        assert_eq!(drive.nav(99., Driver::default(), highway), expected);
+    }
+    for (adjust, expected) in [("0", 105.), ("50", 92.5), ("-1", 84.)] {
+        let mut drive = approach(true, &[("AutoRoadSpeedAdjust", adjust)]);
+        assert_eq!(
+            drive.nav(99., Driver::default(), |mut nav| nav
+                .set_n_road_limit_speed(80)),
+            expected
+        );
+    }
+    let mut drive = approach(true, &[]);
+    drive.cruise.s.apply_model_speed = -1.;
+    let slower = Driver {
+        model: Some(91.),
+        ..Default::default()
+    };
+    assert_eq!(drive.nav(98., slower, highway), 91.);
+    assert_eq!(drive.nav(98., Driver::default(), highway), 91.);
+}
+
+#[test]
+fn keep_speed_has_no_effect_in_either_pcm_mode() {
+    for (from_pcm, expected) in [("0", 105.), ("1", 0.)] {
+        let mut drive = Drive::tucson();
+        drive.cruise.pcm_cruise = true;
+        drive.cruise.params.put_bool(KEEP_SPEED, true).unwrap();
+        drive
+            .cruise
+            .params
+            .put("SpeedFromPCM", from_pcm.as_bytes())
+            .unwrap();
+        drive
+            .cruise
+            .params
+            .put("AutoRoadSpeedLimitOffset", b"-1")
+            .unwrap();
+        drive.nav(114., Driver::default(), highway);
+        drive.nav(99., Driver::default(), camera_100);
+        assert_eq!(drive.nav(99., Driver::default(), highway), expected);
+        assert!(!drive.cruise.s.keep_cruise_speed_after_camera);
+    }
+}
+
+#[test]
+fn keep_speed_toggle_uses_the_live_selection_without_reviving_a_saved_speed() {
+    for enable in [false, true] {
+        let mut drive = approach(!enable, &[]);
+        drive.cruise.params.put_bool(KEEP_SPEED, enable).unwrap();
+        for _ in 0..10 {
+            assert_eq!(drive.nav(99., Driver::default(), camera_100), 114.);
+        }
+        assert_eq!(
+            drive.nav(99., Driver::default(), highway),
+            if enable { 114. } else { 105. }
+        );
+    }
+    let mut drive = approach(false, &[]);
+    assert_eq!(drive.nav(98., Driver::default(), highway), 105.);
+    for enable in [true, false] {
+        drive.cruise.params.put_bool(KEEP_SPEED, enable).unwrap();
+        for _ in 0..10 {
+            let driver = Driver {
+                override_long: true,
+                ..Default::default()
+            };
+            assert_eq!(drive.nav(98., driver, highway), 105.);
+        }
+        assert_discarded(&drive);
+    }
+    for _ in 0..40 {
+        drive.tick();
+        assert_eq!(drive.nav(98., Driver::default(), highway), 105.);
+    }
+}
+
+#[test]
+fn disabling_keep_after_passage_only_affects_the_next_camera() {
+    let mut drive = approach(true, &[]);
+    assert_eq!(drive.nav(99., Driver::default(), highway), 114.);
+    drive.cruise.params.put_bool(KEEP_SPEED, false).unwrap();
+    for _ in 0..10 {
+        assert_eq!(drive.nav(99., Driver::default(), highway), 114.);
+    }
+    assert_eq!(drive.nav(99., Driver::default(), camera_100), 114.);
+    assert_eq!(drive.nav(99., Driver::default(), highway), 105.);
+    for _ in 0..35 {
+        drive.tick();
+        drive.nav(99., Driver::default(), highway);
+    }
+    assert_eq!(drive.cruise.s.v_cruise_kph.value, 114.);
 }
 
 #[test]

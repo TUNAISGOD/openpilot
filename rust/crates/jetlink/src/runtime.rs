@@ -3,7 +3,7 @@
 use crate::{
     adapter::Adapter,
     contract,
-    fault::{Diagnostics, FrameTrace, FrameWait},
+    fault::{Diagnostics, FrameTrace, FrameWait, PostWait},
     ffs::ThreadTime,
     px420_wire::{Profile as Grid8, Scene},
     rpc::ProxyClient,
@@ -82,10 +82,36 @@ enum Complete {
         stages: Stages,
     },
 }
+struct Usage {
+    cpu_us: u64,
+    voluntary: u64,
+    involuntary: u64,
+}
+
+impl Usage {
+    fn sample() -> Option<Self> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage initializes the supplied rusage on success.
+        let usage = unsafe {
+            if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) != 0 {
+                return None;
+            }
+            usage.assume_init()
+        };
+        let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        Some(Self {
+            cpu_us: micros(usage.ru_utime) + micros(usage.ru_stime),
+            voluntary: usage.ru_nvcsw as u64,
+            involuntary: usage.ru_nivcsw as u64,
+        })
+    }
+}
+
 /// A frame reported as `primary_slow` whose reply is not reported yet.
 struct SlowFrame {
     frame: u32,
     wait: Option<FrameWait>,
+    post_wait: Option<PostWait>,
     at_us: u64,
 }
 struct PendingFrame {
@@ -243,6 +269,8 @@ pub struct Runtime {
     frame: u32,
     trace: FrameTrace,
     slow: Option<SlowFrame>,
+    post_wait: Option<PostWait>,
+    usage_before: Option<Usage>,
     diagnostics: Diagnostics,
     pub status: Status,
     pub detail: String,
@@ -302,6 +330,8 @@ impl Runtime {
             frame: 0,
             trace: FrameTrace::new(0),
             slow: None,
+            post_wait: None,
+            usage_before: None,
             diagnostics,
             status: Status {
                 decision: Decision {
@@ -402,10 +432,22 @@ impl Runtime {
         // fault. Only the local RPC and the USB owner survive this handoff.
         if self.status.decision.source == Source::Jetlink && matches!(error, Error::SlowFrame) {
             self.status.delay_mono_time = crate::now_ns();
-            self.diagnostics.record(self.trace, "primary_slow", None);
+            let post_wait = self.post_wait.map(|mut timing| {
+                timing.end_us = self.trace.elapsed_us();
+                if let Some((before, after)) = self.usage_before.as_ref().zip(Usage::sample()) {
+                    timing.cpu_us = after.cpu_us.checked_sub(before.cpu_us);
+                    timing.voluntary_ctxt_switches = after.voluntary.checked_sub(before.voluntary);
+                    timing.nonvoluntary_ctxt_switches =
+                        after.involuntary.checked_sub(before.involuntary);
+                }
+                timing
+            });
+            self.diagnostics
+                .record_with_post_wait(self.trace, "primary_slow", None, post_wait);
             self.slow = Some(SlowFrame {
                 frame: self.frame,
                 wait: self.trace.frame_wait,
+                post_wait,
                 at_us: self.trace.elapsed_us(),
             });
         }
@@ -427,10 +469,11 @@ impl Runtime {
         };
         if let Some(slow) = self.slow.take_if(|slow| slow.frame == rpc.frame_id()) {
             if rpc.peer_status == Some(0) {
-                self.diagnostics.record(
+                self.diagnostics.record_with_post_wait(
                     rpc.slow_done(slow.wait, slow.at_us),
                     "primary_slow_done",
                     None,
+                    slow.post_wait,
                 );
             }
         }
@@ -735,6 +778,8 @@ impl Runtime {
             route_changed_ns,
         } = input;
         self.started = Instant::now();
+        self.post_wait = None;
+        self.usage_before = None;
         self.last_stages = None;
         self.deadline = Deadline(crate::now_ns().saturating_add(FRAME_BUDGET_NS));
         self.frame = frame;
@@ -1065,7 +1110,15 @@ impl Runtime {
         });
         match result {
             Ok(Some(result)) => {
+                // One syscall on active R2 replies. No /proc reads or allocation.
+                if self.grid8_profile() == Some(Grid8::NooV8R2) {
+                    self.usage_before = Usage::sample();
+                    self.post_wait = Some(PostWait::default());
+                }
                 let output = self.collect(result, standby);
+                if let Some(timing) = &mut self.post_wait {
+                    timing.collect_done_us = Some(self.trace.elapsed_us());
+                }
                 if output.is_none() {
                     return native;
                 }
@@ -1114,6 +1167,32 @@ impl Runtime {
         self.status.validated = false;
         self.update_source(false);
     }
+    pub fn trace_build_begin(&mut self, frame_start: Instant) {
+        if let Some(timing) = &mut self.post_wait {
+            timing.frame_start_offset_us =
+                Some(self.started.duration_since(frame_start).as_micros() as u64);
+            timing.build_begin_us = Some(self.trace.elapsed_us());
+        }
+    }
+
+    pub fn trace_build_done(&mut self) {
+        if let Some(timing) = &mut self.post_wait {
+            timing.build_done_us = Some(self.trace.elapsed_us());
+        }
+    }
+
+    pub fn trace_serialize_begin(&mut self) {
+        if let Some(timing) = &mut self.post_wait {
+            timing.serialize_begin_us = Some(self.trace.elapsed_us());
+        }
+    }
+
+    pub fn trace_serialize_done(&mut self) {
+        if let Some(timing) = &mut self.post_wait {
+            timing.serialize_done_us = Some(self.trace.elapsed_us());
+        }
+    }
+
     pub fn valid_at_publish(&mut self) -> bool {
         self.valid_at_publish_from(self.started)
     }
@@ -1125,6 +1204,9 @@ impl Runtime {
     }
 
     fn valid_at_publish_from(&mut self, frame_start: Instant) -> bool {
+        if let Some(timing) = &mut self.post_wait {
+            timing.publish_check_us = Some(self.trace.elapsed_us());
+        }
         if self.status.decision.source == Source::Jetlink
             && (crate::now_ns() > self.deadline.0
                 || (self.grid8_current && frame_start.elapsed() >= WARM_FRAME))
@@ -1530,6 +1612,16 @@ mod tests {
         wake: Duration,
         frames: u32,
     ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        r2_logs_with_publish(delay, fail, wake, frames, |_| {})
+    }
+
+    fn r2_logs_with_publish(
+        delay: Duration,
+        fail: bool,
+        wake: Duration,
+        frames: u32,
+        publish: impl Fn(&mut Runtime),
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
         let mut test = TestRuntime::new();
         let r2 = Grid8::NooV8R2;
         let session = crate::session_contract::SessionContract::negotiated(
@@ -1588,6 +1680,9 @@ mod tests {
             });
             thread::sleep(wake);
             let lost = runtime.finish(None).is_none();
+            if !lost {
+                publish(runtime);
+            }
             rpc.join().unwrap();
             if lost {
                 // The next camera frame picks up a reply that is still out. From
@@ -1635,6 +1730,48 @@ mod tests {
     }
 
     #[test]
+    fn r2_publication_timeout_keeps_the_frame_thread_window_on_both_records() {
+        let (rows, _) = r2_logs_with_publish(Duration::ZERO, false, Duration::ZERO, 1, |runtime| {
+            // Only the camera budget has expired, not the RPC wait.
+            let start = runtime.started - WARM_FRAME;
+            runtime.trace_build_begin(start);
+            runtime.trace_build_done();
+            assert!(runtime.valid_at_publish());
+            runtime.trace_serialize_begin();
+            runtime.trace_serialize_done();
+            assert!(!runtime.grid8_on_time(start));
+        });
+        assert_eq!(outcomes(&rows), ["primary_slow", "primary_slow_done"]);
+        let post = &rows[0]["post_wait"];
+        assert_eq!(post, &rows[1]["post_wait"]);
+        assert_eq!(post["frame_start_offset_us"], 50_000);
+        assert_eq!(rows[0]["frame_wait"]["woke"], "result");
+        assert!(rows[0]["frame_wait"]["cpu_us"].is_null());
+        let mut last = rows[0]["frame_wait"]["end_us"].as_u64().unwrap();
+        for key in [
+            "collect_done_us",
+            "build_begin_us",
+            "build_done_us",
+            "serialize_begin_us",
+            "serialize_done_us",
+            "publish_check_us",
+            "end_us",
+        ] {
+            let time = post[key].as_u64().unwrap();
+            assert!(time >= last, "{key}: {post}");
+            last = time;
+        }
+        for key in [
+            "cpu_us",
+            "voluntary_ctxt_switches",
+            "nonvoluntary_ctxt_switches",
+        ] {
+            assert!(post[key].is_u64(), "{key}: {post}");
+        }
+        assert_eq!(rows[1]["peer_frame_id"], FRAME);
+    }
+
+    #[test]
     fn r2_frames_on_time_write_no_diagnostics() {
         let (model, owner) = r2_logs(Duration::ZERO, false, Duration::ZERO, 20);
         assert!(model.is_empty(), "{model:?}");
@@ -1649,6 +1786,7 @@ mod tests {
         assert!(model[0].get("peer_status").is_none());
         for row in &model {
             assert_eq!(row["frame_wait"]["woke"], "timeout");
+            assert!(row.get("post_wait").is_none());
             assert!(row["frame_wait"]["cpu_us"].is_u64());
         }
         assert_finished_rpc(&model[1]);
