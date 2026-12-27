@@ -52,6 +52,40 @@ pub(crate) struct UsbTrace {
     pub owner_response_ns: Option<u64>,
 }
 
+/// The model frame thread's wait for its own RPC worker. Offsets count from the
+/// frame's `started_ns`; the CPU and run-queue times are read only when late.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct FrameWait {
+    pub begin_us: u64,
+    pub budget_us: u64,
+    pub end_us: u64,
+    /// `result`, `timeout`, `timeout_result` (queued as the wait expired) or `closed`.
+    pub woke: &'static str,
+    pub cpu_us: Option<u64>,
+    pub runqueue_us: Option<u64>,
+}
+
+/// The owner's side of one answered frame, on the same clock as modeld's record.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct OwnerTimes {
+    pub received_ns: u64,
+    pub replied_ns: u64,
+    pub ipc_wait_ms: f64,
+    pub exchange_ms: f64,
+    pub reply_ms: f64,
+    pub tail_ms: f64,
+    pub loop_ms: f64,
+    pub cpu_ms: f64,
+    /// Reply to the next request, when that silence is what was reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_gap_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_frame_id: Option<u32>,
+    /// Records of this kind the rate limit dropped since the previous one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<u32>,
+}
+
 /// Fixed-size, monotonic timing samples shared by the owner and model workers.
 /// Only stage names and numeric counters enter the local log.
 #[doc(hidden)]
@@ -92,6 +126,15 @@ pub struct FrameTrace {
     pub(crate) elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) infer_failures: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_wait: Option<FrameWait>,
+    /// When modeld gave up on this frame, and when it took the finished reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slow_at_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collected_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner: Option<OwnerTimes>,
     /// Type (if its header arrived), bytes buffered, and payload bytes announced.
     pub(crate) partial_receive: Option<(Option<u16>, usize, Option<u32>)>,
 }
@@ -124,6 +167,10 @@ impl FrameTrace {
             peer_frame_id: None,
             elapsed_ms: None,
             infer_failures: None,
+            frame_wait: None,
+            slow_at_us: None,
+            collected_us: None,
+            owner: None,
             partial_receive: None,
         }
     }
@@ -150,6 +197,22 @@ impl FrameTrace {
         if status != 0 {
             self.mark_failed();
         }
+    }
+
+    pub(crate) fn frame_id(&self) -> u32 {
+        self.frame_id
+    }
+
+    pub(crate) fn elapsed_us(&self) -> u64 {
+        crate::now_ns().saturating_sub(self.started_ns) / 1_000
+    }
+
+    /// The finished RPC of a frame already reported as `primary_slow`.
+    pub(crate) fn slow_done(mut self, wait: Option<FrameWait>, slow_at_us: u64) -> Self {
+        self.frame_wait = wait;
+        self.slow_at_us = Some(slow_at_us);
+        self.collected_us = Some(self.elapsed_us());
+        self
     }
 
     pub(crate) fn mark_failed(&mut self) {
@@ -196,6 +259,91 @@ pub(crate) struct Disconnect {
     pub last_peer_status: Option<u32>,
     pub parked: bool,
     pub onroad: Option<bool>,
+    #[serde(flatten)]
+    pub hello: Option<HelloFailure>,
+}
+
+/// How far a connection got before it was ready. Only names compiled into this
+/// binary and counters: never a peer's own text.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct HelloTrace {
+    step: Option<&'static str>,
+    step_ns: u64,
+    /// Which of several exits shares the same error text.
+    pub(crate) note: Option<&'static str>,
+    pub(crate) engine_state: Option<&'static str>,
+    pub(crate) peer_status: Option<u32>,
+    pub(crate) partial: Option<(Option<u16>, usize, Option<u32>)>,
+    messages: u32,
+    bytes: u64,
+}
+
+impl HelloTrace {
+    pub(crate) fn step(&mut self, name: &'static str) {
+        self.step = Some(name);
+        self.step_ns = crate::now_ns();
+        self.note = None;
+    }
+
+    pub(crate) fn received(&mut self, payload: usize) {
+        self.messages = self.messages.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add((crate::wire::HEADER_SIZE + payload) as u64);
+    }
+
+    pub(crate) fn failure(
+        &self,
+        error: Option<&Error>,
+        [started_ns, ended_ns]: [u64; 2],
+        attempt: u32,
+    ) -> HelloFailure {
+        fn check(error: &Error) -> Option<&'static str> {
+            match error {
+                Error::Contract(name) => Some(name),
+                Error::StripPreload(error) => check(error),
+                _ => None,
+            }
+        }
+        HelloFailure {
+            detail: error
+                .and_then(check)
+                .or(self.note)
+                .or(self.step)
+                .unwrap_or("connect"),
+            step: self.step,
+            note: self.note,
+            step_ms: self
+                .step
+                .map(|_| ended_ns.saturating_sub(self.step_ns) / 1_000_000),
+            phase_ms: ended_ns.saturating_sub(started_ns) / 1_000_000,
+            attempt,
+            engine_state: self.engine_state,
+            hello_peer_status: self.peer_status,
+            rx_messages: self.messages,
+            rx_bytes: self.bytes,
+            rx_partial: self.partial,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct HelloFailure {
+    /// The contract check that refused, else the exit or step it stopped at.
+    detail: &'static str,
+    step: Option<&'static str>,
+    note: Option<&'static str>,
+    step_ms: Option<u64>,
+    phase_ms: u64,
+    /// Connections tried since the last one that became ready, this one included.
+    attempt: u32,
+    engine_state: Option<&'static str>,
+    hello_peer_status: Option<u32>,
+    /// Whole messages, then the unfinished one: kind, buffered and announced bytes.
+    rx_messages: u32,
+    rx_bytes: u64,
+    rx_partial: Option<(Option<u16>, usize, Option<u32>)>,
 }
 
 #[derive(Serialize)]
@@ -307,6 +455,59 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         drop(rx);
         diagnostics.record(trace, "primary_slow", None);
+    }
+
+    #[test]
+    fn hello_failure_names_the_check_or_the_step_and_never_the_peers_text() {
+        let mut trace = HelloTrace {
+            step_ns: 10_000_000_000,
+            ..HelloTrace::default()
+        };
+        let at = |trace: &HelloTrace, error: &Error| {
+            let ended = trace.step_ns + 3_000_000;
+            let span = [ended - 8_099_098_069, ended];
+            serde_json::to_value(trace.failure(Some(error), span, 3)).unwrap()
+        };
+        assert_eq!(at(&trace, &Error::Closed)["detail"], "connect");
+        trace.step("hello_reply");
+        trace.partial = Some((None, 17, None));
+        let silent = at(&trace, &Error::Deadline);
+        assert_eq!(silent["detail"], "hello_reply");
+        assert_eq!(silent["phase_ms"], 8099);
+        assert_eq!(silent["step_ms"], 3);
+        assert_eq!(silent["attempt"], 3);
+        assert_eq!(silent["rx_messages"], 0);
+        assert_eq!(silent["rx_bytes"], 0);
+        assert_eq!(silent["rx_partial"], serde_json::json!([null, 17, null]));
+        trace.received(100);
+        trace.step("engine_prepare");
+        trace.note = Some("engine_error_message");
+        let named = at(&trace, &Error::Contract("orin_engine_error"));
+        assert_eq!(named["detail"], "orin_engine_error");
+        assert_eq!(named["note"], "engine_error_message");
+        assert_eq!(named["rx_bytes"], 132);
+        let strip = Error::StripPreload(Box::new(Error::Contract("peer error")));
+        assert_eq!(at(&trace, &strip)["detail"], "peer error");
+        // A new step cannot inherit the previous step's exit.
+        trace.step("warmup");
+        let peer = at(&trace, &Error::Peer("untrusted detail".into()));
+        assert_eq!(peer["detail"], "warmup");
+        assert!(!peer.to_string().contains("untrusted"));
+    }
+
+    #[test]
+    fn an_unwritable_log_never_blocks_or_fails_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        // The log path is a directory: every append and rename fails.
+        fs::create_dir(dir.path().join("log.jsonl")).unwrap();
+        let diagnostics = Diagnostics::start(&dir.path().join("socket"), "log.jsonl");
+        let started = std::time::Instant::now();
+        for frame in 0..1000 {
+            let trace = FrameTrace::new(frame).slow_done(None, 72_600);
+            diagnostics.record(trace, "primary_slow_done", None);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        Diagnostics(None).record(FrameTrace::new(1), "primary_slow_done", None);
     }
 }
 

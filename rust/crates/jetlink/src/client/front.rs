@@ -271,6 +271,7 @@ impl<T: Transport> Client<T> {
                         Err(Error::Deadline) => continue,
                         result => result?,
                     };
+                    self.hello.received(msg.payload.len());
                     deadline.remaining()?;
                     if msg.header.kind == 14 {
                         return Err(Error::Contract("preparation peer error"));

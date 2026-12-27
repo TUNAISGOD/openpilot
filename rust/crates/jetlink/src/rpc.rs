@@ -320,7 +320,11 @@ impl ProxyClient {
             && reply[17..21] == frame.to_le_bytes()
         {
             match reply[0] {
-                SLOW_FRAME => return Err(Error::SlowFrame),
+                SLOW_FRAME => {
+                    // The owner sends this only for a complete status 0 reply.
+                    trace.peer_reply(frame, 0);
+                    return Err(Error::SlowFrame);
+                }
                 INFER_FAILED => {
                     trace.peer_reply(frame, 3);
                     return Err(Error::R2InferFailed);
@@ -335,6 +339,7 @@ impl ProxyClient {
         {
             return Err(Error::Contract("output identity"));
         }
+        trace.peer_reply(frame, 0);
         let output = decode_floats(&reply[21..])?;
         self.session.check_output(&output)?;
         deadline.remaining()?;

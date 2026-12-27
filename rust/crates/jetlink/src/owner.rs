@@ -1,7 +1,7 @@
 pub mod maintenance;
 use crate::{
     contract::{self, Identity},
-    fault::{Diagnostics, Disconnect, FrameTrace},
+    fault::{Diagnostics, Disconnect, FrameTrace, HelloTrace, OwnerTimes},
     rpc, Deadline, Error,
 };
 use openpilot_logging::{log_site, producer::Factory, runtime::RuntimeDiagnostics, Number};
@@ -15,7 +15,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -79,6 +79,11 @@ pub trait Backend: Send + 'static {
     /// Last sequence (including idle/control messages) and terminal USB I/O direction.
     fn wire_diagnostic(&self) -> (Option<u32>, Option<&'static str>) {
         (None, None)
+    }
+    /// The step a connection that never became ready had reached.
+    #[doc(hidden)]
+    fn hello_diagnostic(&self) -> HelloTrace {
+        HelloTrace::default()
     }
     fn dead(&self) -> bool;
     fn close(&mut self);
@@ -286,6 +291,67 @@ impl FrameTimes {
     }
 }
 
+/// Connections started since the last one that became ready. Diagnostics only.
+static HELLO_ATTEMPT: AtomicU32 = AtomicU32::new(0);
+
+/// An r2 reply normally takes about 36 ms here. Report from this point, short
+/// of the 50 ms that `primary_slow` covers. Phones often need longer than this.
+const NEAR_SLOW: Duration = Duration::from_millis(40);
+/// modeld normally asks again about 14 ms after a reply. Silence for a whole
+/// frame period means it missed a camera frame.
+const REQUEST_GAP_NS: u64 = crate::runtime::WARM_FRAME.as_nanos() as u64;
+
+/// Evidence for a frame that was slow for modeld but not for the owner. The
+/// two processes see different clocks run out, so the owner keeps the last
+/// answered frame until the next request shows that modeld did not follow on.
+#[derive(Default)]
+struct SlowWatch {
+    last: Option<(FrameTrace, OwnerTimes)>,
+    gap: Option<(FrameTrace, OwnerTimes)>,
+    logged: Option<Instant>,
+    suppressed: u32,
+}
+impl SlowWatch {
+    /// A new model connection says nothing about the previous one's frames.
+    fn connected(&mut self) {
+        self.last = None;
+    }
+    /// Only sets the evidence aside; `flush` writes it after the reply.
+    fn request(&mut self, frame: u32, received_ns: u64) {
+        self.gap = self.last.take().and_then(|(trace, mut times)| {
+            let gap = received_ns.saturating_sub(times.replied_ns);
+            (gap >= REQUEST_GAP_NS).then(|| {
+                times.request_gap_ms = Some(gap as f64 / 1e6);
+                times.next_frame_id = Some(frame);
+                (trace, times)
+            })
+        });
+    }
+    fn answered(&mut self, trace: FrameTrace, times: OwnerTimes) {
+        // Failed frames have their own records, with every stage.
+        self.last = (trace.peer_status == Some(0)).then_some((trace, times));
+    }
+    fn flush(&mut self, failures: &Diagnostics) {
+        if let Some((trace, times)) = self.gap.take() {
+            self.record(failures, trace, times);
+        }
+    }
+    /// At most one `primary_slow_owner` a second.
+    fn record(&mut self, failures: &Diagnostics, mut trace: FrameTrace, mut times: OwnerTimes) {
+        if self
+            .logged
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        self.logged = Some(Instant::now());
+        times.suppressed = Some(std::mem::take(&mut self.suppressed)).filter(|n| *n != 0);
+        trace.owner = Some(times);
+        failures.record(trace, "primary_slow_owner", None);
+    }
+}
+
 struct OwnerLog<'a> {
     failures: &'a Diagnostics,
     phase: &'static str,
@@ -362,6 +428,9 @@ impl Server {
             .name("jetlink-usb-owner".into())
             .spawn(move || {
                 let started_ns = crate::now_ns();
+                let attempt = HELLO_ATTEMPT
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
                 let mut log = OwnerLog {
                     failures: &failures,
                     phase: "hello",
@@ -393,6 +462,7 @@ impl Server {
                     }
                 }
                 worker_ready.store(false, Ordering::Release);
+                let ended_ns = crate::now_ns();
                 failures.disconnect(
                     Disconnect {
                         reason,
@@ -402,7 +472,7 @@ impl Server {
                             Err(Error::Io(e)) => e.raw_os_error(),
                             _ => None,
                         },
-                        uptime_ns: crate::now_ns().saturating_sub(started_ns),
+                        uptime_ns: ended_ns.saturating_sub(started_ns),
                         last_frame_id: log.last_frame_id,
                         last_wire_seq,
                         last_peer_status: log.last_peer_status,
@@ -410,6 +480,14 @@ impl Server {
                         onroad: openpilot_params::Params::for_runtime()
                             .ok()
                             .and_then(|p| p.get_bool("IsOnroad").ok()),
+                        // A connection still in this phase never left it.
+                        hello: (log.phase == "hello").then(|| {
+                            backend.hello_diagnostic().failure(
+                                result.as_ref().err(),
+                                [started_ns, ended_ns],
+                                attempt,
+                            )
+                        }),
                     },
                     result.as_ref().err(),
                 );
@@ -495,6 +573,7 @@ fn serve(
 ) -> Result<(), Error> {
     let failures = log.failures;
     let identity = backend.connect()?;
+    HELLO_ATTEMPT.store(0, Ordering::Relaxed);
     log.phase = "owner_exit";
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -517,6 +596,7 @@ fn serve(
     let mut diagnostics =
         RuntimeDiagnostics::new("jetlinkd", 1.0).with_peak_metric("usb_exchange_ms");
     let mut aux_logged = None::<Instant>;
+    let mut slow = SlowWatch::default();
     use crate::{park::r2, px420_wire::Profile};
     let private = path == Path::new(r2::SOCKET);
     let mut timing = if private && backend.session_contract().grid8 == Some(Profile::NooV8R2) {
@@ -580,6 +660,7 @@ fn serve(
             {
                 let mut shared: Option<crate::shared_input::Reader> = None;
                 let mut first_request = true;
+                slow.connected();
                 while !stop.load(Ordering::Acquire) {
                     if let Some(request) = maintenance::requested(&maintenance, generation) {
                         let _ = stream.shutdown(Shutdown::Both);
@@ -621,7 +702,9 @@ fn serve(
                         payload
                     };
                     let received = Instant::now();
+                    let received_ns = crate::now_ns();
                     let frame = request_frame(&payload).unwrap_or_default();
+                    slow.request(frame, received_ns);
                     if private && (!r2::private_parked() || timing.is_none()) {
                         return Err(Error::Contract("unleased or non-r2 diagnostic frame"));
                     }
@@ -634,6 +717,7 @@ fn serve(
                     let (reply, deadline, exchange) = match result {
                         Ok(result) => result,
                         Err(error) => {
+                            slow.flush(failures);
                             failures.record(trace, "primary_failed", Some(&error));
                             if backend.dead() {
                                 log.phase = "primary";
@@ -645,10 +729,12 @@ fn serve(
                     let answered = Instant::now();
                     trace.stage("owner_ipc_reply");
                     if let Err(error) = rpc::send_packet(&mut stream, &reply, deadline) {
+                        slow.flush(failures);
                         failures.record(trace, "primary_failed", Some(&error));
                         break;
                     }
                     let replied = Instant::now();
+                    let replied_ns = crate::now_ns();
                     // Only the private owner sees the wire timing header. Capture
                     // it after the reply without changing USB or model RPC framing.
                     if let Some(file) = &mut timing {
@@ -670,34 +756,60 @@ fn serve(
                     let ready = reply_auxiliary_deadline(reply[0], &stream, deadline);
                     if let Err(error) = backend.after_primary(ready, &mut trace) {
                         log.phase = "post_reply_failed";
+                        slow.flush(failures);
                         failures.record(trace, "post_reply_failed", Some(&error));
                         return Err(error);
                     }
+                    let ms = |from: Instant, to: Instant| {
+                        to.saturating_duration_since(from).as_secs_f64() * 1000.0
+                    };
+                    let finished = Instant::now();
+                    let cpu_ms = thread_cpu_ms() - cpu_started;
+                    let times = OwnerTimes {
+                        received_ns,
+                        replied_ns,
+                        ipc_wait_ms: ms(loop_started, received),
+                        exchange_ms: exchange.as_secs_f64() * 1000.0,
+                        reply_ms: ms(answered, replied),
+                        tail_ms: ms(replied, finished),
+                        loop_ms: ms(loop_started, finished),
+                        cpu_ms,
+                        request_gap_ms: None,
+                        next_frame_id: None,
+                        suppressed: None,
+                    };
+                    slow.flush(failures);
+                    slow.answered(trace, times);
+                    let mut timed = trace;
+                    timed.owner = Some(times);
+                    let held = replied.duration_since(received);
                     if reply[0] == rpc::INFER_FAILED {
-                        failures.record(trace, "infer_failed", Some(&Error::R2InferFailed));
+                        failures.record(timed, "infer_failed", Some(&Error::R2InferFailed));
                     } else if trace.aux_ack_timeout {
-                        failures.record(trace, "aux_ack_timeout", None);
-                    } else if replied.duration_since(received) >= crate::runtime::WARM_FRAME {
-                        failures.record(trace, "primary_slow", None);
+                        failures.record(timed, "aux_ack_timeout", None);
+                    } else if held >= crate::runtime::WARM_FRAME {
+                        failures.record(timed, "primary_slow", None);
                     } else if trace.aux_deferred
                         && aux_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
                     {
                         aux_logged = Some(Instant::now());
                         failures.record(trace, "aux_deferred", None);
                     }
+                    if (NEAR_SLOW..crate::runtime::WARM_FRAME).contains(&held)
+                        && reply[0] == b'R'
+                        && backend.session_contract().grid8 == Some(Profile::NooV8R2)
+                    {
+                        slow.record(failures, trace, times);
+                    }
                     if let Some(logger) = &mut logger {
-                        let ms = |from: Instant, to: Instant| {
-                            to.saturating_duration_since(from).as_secs_f64() * 1000.0
-                        };
-                        let finished = Instant::now();
                         let times = FrameTimes {
-                            receive_ms: ms(loop_started, received),
+                            receive_ms: times.ipc_wait_ms,
                             request_bytes: payload.len(),
-                            exchange_ms: exchange.as_secs_f64() * 1000.0,
-                            reply_ms: ms(answered, replied),
-                            tail_ms: ms(replied, finished),
-                            loop_ms: ms(loop_started, finished),
-                            cpu_ms: thread_cpu_ms() - cpu_started,
+                            exchange_ms: times.exchange_ms,
+                            reply_ms: times.reply_ms,
+                            tail_ms: times.tail_ms,
+                            loop_ms: times.loop_ms,
+                            cpu_ms,
                             peer: backend.last_timings(),
                         };
                         // Observability must not interrupt the link.
@@ -780,6 +892,74 @@ mod frame_times_tests {
             log.reason(Some(&Error::Closed), Some(false), Some("usb_read_err")),
             "owner_exit"
         );
+    }
+
+    #[test]
+    fn slow_watch_reports_one_gap_a_second_and_counts_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let failures = Diagnostics::start(&dir.path().join("socket"), "slow.jsonl");
+        let answered = |frame, replied_ns, status| {
+            let mut trace = FrameTrace::new(frame);
+            trace.peer_reply(frame, status);
+            let times = OwnerTimes {
+                received_ns: replied_ns - 36_000_000,
+                replied_ns,
+                ipc_wait_ms: 14.,
+                exchange_ms: 35.,
+                reply_ms: 0.1,
+                tail_ms: 0.2,
+                loop_ms: 50.,
+                cpu_ms: 3.,
+                request_gap_ms: None,
+                next_frame_id: None,
+                suppressed: None,
+            };
+            (trace, times)
+        };
+        let mut slow = SlowWatch::default();
+        let mut step = |frame: u32, status, gap_ms: u64| {
+            let replied_ns = u64::from(frame) * 1_000_000_000;
+            let (trace, times) = answered(frame, replied_ns, status);
+            slow.answered(trace, times);
+            slow.request(frame + 1, replied_ns + gap_ms * 1_000_000);
+            slow.flush(&failures);
+        };
+        step(1, 0, 14); // Normal 20 Hz.
+        step(2, 3, 200); // Already reported as infer_failed.
+        step(3, 0, 125);
+        step(4, 0, 90); // Within the same second.
+        slow.logged = Some(Instant::now() - Duration::from_secs(2));
+        let (trace, times) = answered(6, 6_000_000_000, 0);
+        slow.record(&failures, trace, times);
+        // A reconnect is not a gap between two frames.
+        slow.answered(trace, times);
+        slow.connected();
+        slow.request(7, 9_000_000_000);
+        assert!(slow.gap.is_none());
+
+        let until = Instant::now() + Duration::from_secs(5);
+        let rows = loop {
+            let text = fs::read_to_string(dir.path().join("slow.jsonl")).unwrap_or_default();
+            if text.lines().count() >= 2 && text.ends_with('\n') {
+                break text
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect::<Vec<_>>();
+            }
+            assert!(Instant::now() < until, "{text}");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row["outcome"] == "primary_slow_owner"));
+        assert_eq!(rows[0]["frame_id"], 3);
+        assert_eq!(rows[0]["owner"]["request_gap_ms"], 125.);
+        assert_eq!(rows[0]["owner"]["next_frame_id"], 4);
+        assert!(rows[0]["owner"].get("suppressed").is_none());
+        assert_eq!(rows[1]["frame_id"], 6);
+        assert_eq!(rows[1]["owner"]["suppressed"], 1);
+        assert!(rows[1]["owner"].get("request_gap_ms").is_none());
     }
 
     #[test]

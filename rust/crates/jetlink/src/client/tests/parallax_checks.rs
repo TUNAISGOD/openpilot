@@ -5,6 +5,8 @@ use crate::{
 };
 use std::{path::Path, sync::Arc};
 
+mod r2_drive;
+
 use crate::px420_wire::{
     self as grid,
     Profile::{NooV8, Px421},
@@ -254,6 +256,103 @@ fn grid8_compact_response_crosses_real_owner_proxy_socket() {
         proxy.close();
         server.stop(Duration::from_secs(2)).unwrap();
     }
+}
+
+/// Answers what `AppWire` holds, then nothing until the caller's deadline.
+struct SilentWire(AppWire);
+impl Transport for SilentWire {
+    fn version(&self) -> wire::Version {
+        self.0.version()
+    }
+    fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), Error> {
+        self.0.send(bytes, deadline)
+    }
+    fn receive(&mut self, deadline: Deadline) -> Result<Message, Error> {
+        if self.0.replies.is_empty() {
+            std::thread::sleep(deadline.remaining()?);
+            return Err(Error::Deadline);
+        }
+        self.0.receive(deadline)
+    }
+    fn partial_receive(&self) -> Option<(Option<u16>, usize, Option<u32>)> {
+        Some((None, 17, None))
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The owner's own log row for a connection that never became ready.
+fn hello_failed<T: Transport + 'static>(client: Client<T>, cache: &Path) -> Value {
+    let mut server = crate::owner::Server::spawn(client, &cache.join("owner.sock")).unwrap();
+    let log = cache.join("carrot-jetlink-owner-diagnostics.jsonl");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let row: Value = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if let Some(line) = text.strip_suffix('\n') {
+            break serde_json::from_str(line).unwrap();
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(!server.ready.load(std::sync::atomic::Ordering::Acquire));
+    server.stop(Duration::from_secs(2)).unwrap();
+    // Every earlier field keeps its name and value.
+    assert_eq!(row["outcome"], "disconnect");
+    assert_eq!(row["reason"], "hello_failed");
+    assert_eq!(row["phase"], "hello");
+    assert!(row["attempt"].as_u64().unwrap() >= 1);
+    assert!(row["phase_ms"].as_u64() >= row["step_ms"].as_u64());
+    row
+}
+
+#[test]
+fn hello_failed_names_the_check_the_silent_step_or_the_closed_exit() {
+    let r2 = Grid8::NooV8R2;
+    let spec = serde_json::to_value(r2.spec().unwrap()).unwrap();
+    let start = |edit: &dyn Fn(&mut Value)| {
+        let dir = tempfile::tempdir().unwrap();
+        px::save_grid8(dir.path(), r2.id(), true).unwrap();
+        let mut peer = nx4_peer(r2.id());
+        edit(&mut peer);
+        let client = usb(dir.path(), peer, spec.clone(), grid::REPLY, true);
+        (dir, client)
+    };
+
+    // contract: the check itself, and which part of it refused.
+    let (dir, client) = start(&|peer| peer["cached_models"] = json!("secret-looking peer text"));
+    let row = hello_failed(client, dir.path());
+    assert_eq!(row["error"], "contract");
+    assert_eq!(row["detail"], "nx4_link_required");
+    assert_eq!(row["step"], "host_selection");
+    assert_eq!(row["note"], "host_cached_models_invalid");
+    assert_eq!(row["rx_messages"], 1);
+    assert!(!row.to_string().contains("secret-looking"));
+
+    // deadline: HELLO was sent and no whole reply came back.
+    let (dir, mut client) = start(&|_| {});
+    client.transport.replies.clear();
+    let mut app = client.app.take();
+    let mut silent = Client::new(SilentWire(client.transport));
+    std::mem::swap(&mut silent.app, &mut app);
+    silent.set_hello_timeout(Duration::from_millis(20)).unwrap();
+    let row = hello_failed(silent, dir.path());
+    assert_eq!(row["error"], "deadline");
+    assert_eq!(row["detail"], "hello_reply");
+    assert_eq!(row["last_wire_seq"], 1);
+    assert_eq!(row["rx_bytes"], 0);
+    assert_eq!(row["rx_partial"], json!([null, 17, null]));
+    assert!(row["phase_ms"].as_u64().unwrap() >= 20);
+
+    // closed: the link ended while the engine was loading.
+    let (dir, mut client) = start(&|_| {});
+    client.transport.replies.truncate(1);
+    let row = hello_failed(client, dir.path());
+    assert_eq!(row["error"], "closed");
+    assert_eq!(row["detail"], "engine_prepare");
+    assert_eq!(row["last_wire_seq"], 2);
+    assert_eq!(row["rx_messages"], 1);
+    assert!(row["rx_bytes"].as_u64().unwrap() > 32);
 }
 
 #[test]

@@ -3,7 +3,8 @@
 use crate::{
     adapter::Adapter,
     contract,
-    fault::{Diagnostics, FrameTrace},
+    fault::{Diagnostics, FrameTrace, FrameWait},
+    ffs::ThreadTime,
     px420_wire::{Profile as Grid8, Scene},
     rpc::ProxyClient,
     transition::{ControlState, Decision, Outcome, Phase, Source, Transition},
@@ -22,6 +23,9 @@ use std::{
 struct Model {
     client: ProxyClient,
     adapter: Adapter,
+    /// Every stage of the last RPC. It returns with the model, so the frame
+    /// thread can still report a reply it had stopped waiting for.
+    rpc: FrameTrace,
 }
 enum Work {
     Connect(PathBuf),
@@ -77,6 +81,12 @@ enum Complete {
         completed_ns: u64,
         stages: Stages,
     },
+}
+/// A frame reported as `primary_slow` whose reply is not reported yet.
+struct SlowFrame {
+    frame: u32,
+    wait: Option<FrameWait>,
+    at_us: u64,
 }
 struct PendingFrame {
     frame: u32,
@@ -232,6 +242,7 @@ pub struct Runtime {
     last_stages: Option<Stages>,
     frame: u32,
     trace: FrameTrace,
+    slow: Option<SlowFrame>,
     diagnostics: Diagnostics,
     pub status: Status,
     pub detail: String,
@@ -290,6 +301,7 @@ impl Runtime {
             last_stages: None,
             frame: 0,
             trace: FrameTrace::new(0),
+            slow: None,
             diagnostics,
             status: Status {
                 decision: Decision {
@@ -391,6 +403,11 @@ impl Runtime {
         if self.status.decision.source == Source::Jetlink && matches!(error, Error::SlowFrame) {
             self.status.delay_mono_time = crate::now_ns();
             self.diagnostics.record(self.trace, "primary_slow", None);
+            self.slow = Some(SlowFrame {
+                frame: self.frame,
+                wait: self.trace.frame_wait,
+                at_us: self.trace.elapsed_us(),
+            });
         }
         self.retire(error);
         if let Some(pending) = self.pending.as_mut() {
@@ -398,6 +415,24 @@ impl Runtime {
         }
         if let Some(model) = self.model.as_mut() {
             model.adapter.reset();
+        }
+        self.slow_done();
+    }
+    /// `primary_slow` is written while the RPC is still out, so it cannot say
+    /// where the time went. Follow it once with the finished stages. A failed
+    /// RPC is already reported by the worker, with the same stages.
+    fn slow_done(&mut self) {
+        let Some(rpc) = self.model.as_ref().map(|model| model.rpc) else {
+            return;
+        };
+        if let Some(slow) = self.slow.take_if(|slow| slow.frame == rpc.frame_id()) {
+            if rpc.peer_status == Some(0) {
+                self.diagnostics.record(
+                    rpc.slow_done(slow.wait, slow.at_us),
+                    "primary_slow_done",
+                    None,
+                );
+            }
         }
     }
     fn warn_link(&mut self, kind: &'static str, frame_id: u32, execution_ms: Option<f64>) {
@@ -502,6 +537,7 @@ impl Runtime {
                         // Preserve the original handoff time and fault latch.
                         self.detail = Error::R2InferFailed.to_string();
                     }
+                    self.slow_done();
                     return None;
                 }
                 // A retired r2 reply can leave this same RPC connected. Only
@@ -968,6 +1004,10 @@ impl Runtime {
             self.lost("No external frame available");
             return native;
         }
+        let begin_us = self.trace.elapsed_us();
+        let thread = ThreadTime::now();
+        let mut budget = Duration::ZERO;
+        let mut woke = "closed";
         let result = self.deadline.remaining().and_then(|remaining| {
             // A late Grid8 prefix can include a NOO steering correction.
             // Retire the whole frame while drivingd can still run its native
@@ -988,21 +1028,40 @@ impl Runtime {
                         .unwrap_or(Duration::ZERO)
                         .min(remaining)
                 });
+            budget = wait;
             match self.results.recv_timeout(wait) {
-                Ok(result) => Ok(Some(result)),
+                Ok(result) => {
+                    woke = "result";
+                    Ok(Some(result))
+                }
                 Err(mpsc::RecvTimeoutError::Timeout)
                     if standby || self.grid8_profile() == Some(Grid8::NooV8R2) =>
                 {
                     // Check once more for a worker completion racing the
                     // timeout. The worker timestamp enforces the original cutoff.
                     match self.results.try_recv() {
-                        Ok(result) => Ok(Some(result)),
-                        Err(TryRecvError::Empty) => Ok(None),
+                        Ok(result) => {
+                            woke = "timeout_result";
+                            Ok(Some(result))
+                        }
+                        Err(TryRecvError::Empty) => {
+                            woke = "timeout";
+                            Ok(None)
+                        }
                         Err(TryRecvError::Disconnected) => Err(Error::Deadline),
                     }
                 }
                 Err(_) => Err(Error::Deadline),
             }
+        });
+        let spent = (self.started.elapsed() >= WARM_FRAME).then(|| ThreadTime::now().since(thread));
+        self.trace.frame_wait = Some(FrameWait {
+            begin_us,
+            budget_us: budget.as_micros() as u64,
+            end_us: self.trace.elapsed_us(),
+            woke,
+            cpu_us: spent.map(|t| t.cpu_ns / 1_000),
+            runqueue_us: spent.and_then(|t| t.wait_ns).map(|ns| ns / 1_000),
         });
         match result {
             Ok(Some(result)) => {
@@ -1118,6 +1177,7 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Option<Complete>, Er
             Ok(Some(Complete::Connected(Box::new(Model {
                 client,
                 adapter,
+                rpc: FrameTrace::new(0),
             }))))
         }
         Work::Infer {
@@ -1160,6 +1220,8 @@ fn execute(work: Work, diagnostics: &Diagnostics) -> Result<Option<Complete>, Er
                     return Err(error);
                 }
             };
+            trace.stage("rpc_complete");
+            model.rpc = trace;
             Ok(Some(Complete::Inferred {
                 model,
                 output,
@@ -1314,7 +1376,15 @@ mod tests {
         .unwrap();
         let client = ProxyClient::from_stream(stream).unwrap();
         let adapter = Adapter::for_spec(&client.session.spec).unwrap();
-        (Box::new(Model { client, adapter }), peer)
+        let rpc = FrameTrace::new(0);
+        (
+            Box::new(Model {
+                client,
+                adapter,
+                rpc,
+            }),
+            peer,
+        )
     }
 
     fn prediction(marker: f32) -> DrivingPrediction {
@@ -1360,6 +1430,290 @@ mod tests {
                 parse: Duration::ZERO,
             },
         }
+    }
+
+    /// Stands in for the USB client and the Jetson behind a real owner.
+    struct Jetson {
+        session: crate::session_contract::SessionContract,
+        delay: Duration,
+        fail: bool,
+    }
+    impl crate::owner::Backend for Jetson {
+        fn jetson_peer(&self) -> bool {
+            true
+        }
+        fn session_contract(&self) -> &crate::session_contract::SessionContract {
+            &self.session
+        }
+        fn connect(&mut self) -> Result<contract::Identity, Error> {
+            use crate::px420_wire as px;
+            let r2 = Grid8::NooV8R2;
+            Ok([
+                ("artifact_sha256", r2.model()),
+                ("grid8_profile", r2.id()),
+                ("grid8_source", r2.source()),
+                (r2.capability(), r2.spec_sha()),
+                (px::R2_PLAN_KEY, px::R2_PLAN_SHA),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into())
+        }
+        fn infer(
+            &mut self,
+            _: u32,
+            _: &[u8],
+            _: &[f32],
+            _: Deadline,
+            _: bool,
+        ) -> Result<Vec<f32>, Error> {
+            panic!("the owner always traces a frame")
+        }
+        fn infer_traced(
+            &mut self,
+            frame: u32,
+            _: &[u8],
+            _: &[f32],
+            _: Deadline,
+            _: bool,
+            trace: &mut FrameTrace,
+        ) -> Result<Vec<f32>, Error> {
+            thread::sleep(self.delay);
+            trace.wire_seq = Some(frame);
+            trace.usb = Some(crate::fault::UsbTrace {
+                write_runqueue_wait_ns: Some(11),
+                read_runqueue_wait_ns: Some(22),
+                owner_receive_ns: Some(33),
+                owner_response_ns: Some(44),
+                ..Default::default()
+            });
+            trace.peer_us = Some([29_800, 100, 32_400]);
+            trace.peer_reply(frame, if self.fail { 3 } else { 0 });
+            if self.fail {
+                Err(Error::R2InferFailed)
+            } else if self.delay >= WARM_FRAME {
+                Err(Error::SlowFrame)
+            } else {
+                Ok(vec![0.; crate::px420_wire::REPLY])
+            }
+        }
+        fn dead(&self) -> bool {
+            false
+        }
+        fn close(&mut self) {}
+    }
+
+    /// The log up to its `last` row. Rows are written in order, so nothing that
+    /// was reported before that row can still be missing.
+    fn log_before(path: &Path, last: &str) -> Vec<serde_json::Value> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut rows = std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .map_while(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect::<Vec<_>>();
+            if rows.last().is_some_and(|row| row["outcome"] == last) {
+                rows.pop();
+                return rows;
+            }
+            assert!(Instant::now() < until, "{last} missing from {rows:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Drives `frames` active r2 frames through the real RPC and owner, and
+    /// returns what modeld and the owner logged. `wake` is when modeld's frame
+    /// thread first looks for the reply; zero is at once.
+    fn r2_logs(
+        delay: Duration,
+        fail: bool,
+        wake: Duration,
+        frames: u32,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let mut test = TestRuntime::new();
+        let r2 = Grid8::NooV8R2;
+        let session = crate::session_contract::SessionContract::negotiated(
+            serde_json::to_value(r2.spec().unwrap()).unwrap(),
+            crate::wire::Version::V2,
+            Some(r2),
+        )
+        .unwrap();
+        let resting = session.resting_packed().unwrap();
+        let path = test.dir.path().join("owner.sock");
+        let backend = Jetson {
+            session,
+            delay,
+            fail,
+        };
+        let mut owner = crate::owner::Server::spawn(backend, &path).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !owner.ready.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(Instant::now() < until, "{}", owner.error.lock().unwrap());
+            thread::sleep(Duration::from_millis(1));
+        }
+        let connected = execute(Work::Connect(path), &test.runtime.diagnostics)
+            .unwrap()
+            .unwrap();
+        test.runtime.connecting = true;
+        test.runtime.collect(Ok(connected), false);
+        test.activate();
+        for frame in FRAME..FRAME + frames {
+            test.submit(frame, FRAME_BUDGET_NS);
+            let runtime = &mut test.runtime;
+            runtime.started = Instant::now();
+            runtime.status.validated = true;
+            let mut model = runtime.model.take().unwrap();
+            let warped = match model.client.grid8_camera(frame) {
+                Some(slot) => {
+                    slot.fill(0);
+                    None
+                }
+                None => Some(vec![0; contract::WARPED_BYTES]),
+            };
+            let work = Work::Infer {
+                model,
+                warped,
+                packed: resting.clone(),
+                frame,
+                source_sof: 0,
+                deadline: runtime.deadline,
+                started: runtime.started,
+                prepared: Instant::now(),
+                trace: runtime.trace,
+            };
+            let (results, diagnostics) = (test.results.clone(), runtime.diagnostics.clone());
+            let rpc = thread::spawn(move || {
+                let done = execute(work, &diagnostics).transpose().unwrap();
+                results.send(done).unwrap();
+            });
+            thread::sleep(wake);
+            let lost = runtime.finish(None).is_none();
+            rpc.join().unwrap();
+            if lost {
+                // The next camera frame picks up a reply that is still out. From
+                // here on the peer runs in the shadow of the native model.
+                test.begin(frame + 1, false);
+                assert!(test.runtime.model.is_some());
+            }
+        }
+        test.runtime
+            .diagnostics
+            .record(FrameTrace::new(0), "end", None);
+        let dir = test.dir.path();
+        let model = log_before(&dir.join("carrot-jetlink-model-diagnostics.jsonl"), "end");
+        owner.stop(Duration::from_secs(2)).unwrap();
+        let owner = log_before(
+            &dir.join("carrot-jetlink-owner-diagnostics.jsonl"),
+            "disconnect",
+        );
+        (model, owner)
+    }
+
+    fn outcomes(rows: &[serde_json::Value]) -> Vec<&str> {
+        rows.iter()
+            .map(|row| row["outcome"].as_str().unwrap())
+            .collect()
+    }
+
+    fn assert_finished_rpc(row: &serde_json::Value) {
+        let stages = row["stages"].as_array().unwrap();
+        for name in [
+            "ipc_prepare",
+            "ipc_send",
+            "ipc_receive",
+            "ipc_validate",
+            "rpc_complete",
+        ] {
+            assert!(stages.iter().any(|s| s[0] == name), "{name}: {row}");
+        }
+        assert_eq!(row["frame_id"], FRAME);
+        assert_eq!(row["peer_frame_id"], FRAME);
+        assert_eq!(row["peer_status"], 0);
+        assert!(row["elapsed_ms"].as_f64().unwrap() > 0.);
+        assert!(row["slow_at_us"].as_u64().unwrap() >= 50_000);
+        assert!(row["collected_us"].as_u64() >= row["slow_at_us"].as_u64());
+    }
+
+    #[test]
+    fn r2_frames_on_time_write_no_diagnostics() {
+        let (model, owner) = r2_logs(Duration::ZERO, false, Duration::ZERO, 20);
+        assert!(model.is_empty(), "{model:?}");
+        assert!(owner.is_empty(), "{owner:?}");
+    }
+
+    #[test]
+    fn r2_slow_reply_is_followed_by_its_finished_stages_on_both_sides() {
+        let delay = Duration::from_millis(70);
+        let (model, owner) = r2_logs(delay, false, Duration::ZERO, 1);
+        assert_eq!(outcomes(&model), ["primary_slow", "primary_slow_done"]);
+        assert!(model[0].get("peer_status").is_none());
+        for row in &model {
+            assert_eq!(row["frame_wait"]["woke"], "timeout");
+            assert!(row["frame_wait"]["cpu_us"].is_u64());
+        }
+        assert_finished_rpc(&model[1]);
+        assert!(model[1]["elapsed_ms"].as_f64().unwrap() >= 70.);
+        assert_eq!(outcomes(&owner), ["primary_slow"]);
+        assert!(owner[0]["owner"]["exchange_ms"].as_f64().unwrap() >= 70.);
+    }
+
+    /// Frame 29488: the owner answered on time and modeld looked too late.
+    #[test]
+    fn r2_reply_that_modeld_picked_up_late_is_told_apart_from_a_slow_link() {
+        let (model, owner) = r2_logs(Duration::ZERO, false, Duration::from_millis(120), 2);
+        assert_eq!(
+            outcomes(&model[..2]),
+            ["primary_slow", "primary_slow_done"],
+            "{model:?}"
+        );
+        assert_finished_rpc(&model[1]);
+        // Found queued: the RPC was done long before the frame thread looked.
+        assert_eq!(model[1]["frame_wait"]["woke"], "result");
+        assert!(model[1]["elapsed_ms"].as_f64().unwrap() < 100.);
+        assert!(model[1]["slow_at_us"].as_u64().unwrap() >= 120_000);
+
+        assert_eq!(outcomes(&owner), ["primary_slow_owner"], "{owner:?}");
+        let row = &owner[0];
+        assert_eq!(row["frame_id"], FRAME);
+        assert_eq!(row["peer_us"], serde_json::json!([29_800, 100, 32_400]));
+        assert_eq!(row["usb"]["write_runqueue_wait_ns"], 11);
+        assert_eq!(row["usb"]["read_runqueue_wait_ns"], 22);
+        assert_eq!(row["usb"]["owner_receive_ns"], 33);
+        assert_eq!(row["usb"]["owner_response_ns"], 44);
+        let times = &row["owner"];
+        assert!(times["request_gap_ms"].as_f64().unwrap() >= 50.);
+        assert_eq!(times["next_frame_id"], FRAME + 1);
+        assert!(times["replied_ns"].as_u64() > times["received_ns"].as_u64());
+        for name in ["ipc_wait_ms", "exchange_ms", "cpu_ms", "loop_ms"] {
+            assert!(times[name].is_f64(), "{name}: {row}");
+        }
+    }
+
+    #[test]
+    fn r2_near_miss_is_reported_by_the_owner_once_a_second() {
+        let (_, owner) = r2_logs(Duration::from_millis(41), false, Duration::ZERO, 4);
+        let near: Vec<_> = owner
+            .iter()
+            .filter(|row| row["outcome"] == "primary_slow_owner")
+            .collect();
+        assert!(near.len() <= 1, "{owner:?}");
+        for row in owner {
+            let times = &row["owner"];
+            let held =
+                times["replied_ns"].as_u64().unwrap() - times["received_ns"].as_u64().unwrap();
+            assert!(held >= 40_000_000, "{row}");
+            assert!(times["exchange_ms"].as_f64().unwrap() >= 41.);
+        }
+    }
+
+    #[test]
+    fn r2_infer_failed_after_the_cutoff_keeps_one_failure_record() {
+        let delay = Duration::from_millis(70);
+        let (model, owner) = r2_logs(delay, true, Duration::ZERO, 1);
+        let mut names = outcomes(&model);
+        names.sort_unstable();
+        assert_eq!(names, ["infer_failed", "primary_slow"]);
+        assert_eq!(outcomes(&owner), ["infer_failed"]);
     }
 
     #[test]

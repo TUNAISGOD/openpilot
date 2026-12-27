@@ -153,13 +153,18 @@ struct Watch {
 // Keep the per-thread file open. A missing/disabled kernel counter must not
 // turn into a measured zero or change a transfer's result.
 fn open_schedstat() -> Option<File> {
-    let mut enabled = [0];
-    File::open("/proc/sys/kernel/sched_schedstats")
-        .ok()?
-        .read_exact(&mut enabled)
-        .ok()?;
-    if enabled != [b'1'] {
-        return None;
+    match File::open("/proc/sys/kernel/sched_schedstats") {
+        Ok(mut file) => {
+            let mut enabled = [0];
+            file.read_exact(&mut enabled).ok()?;
+            if enabled != [b'1'] {
+                return None;
+            }
+        }
+        // The comma's 4.9 kernel has no such switch and still counts the wait.
+        // One that does not count answers zeros, rejected below.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
     File::open("/proc/thread-self/schedstat").ok()
 }
@@ -173,18 +178,19 @@ fn runqueue_wait_ns(file: &File) -> Option<u64> {
         .map(str::parse::<u64>);
     values.next()?.ok()?;
     let wait = values.next()?.ok()?;
-    values.next()?.ok()?;
-    values.next().is_none().then_some(wait)
+    // A running thread has had at least one time slice.
+    let slices = values.next()?.ok()?;
+    (slices != 0 && values.next().is_none()).then_some(wait)
 }
 
 #[derive(Clone, Copy, Default)]
-struct ThreadTime {
-    cpu_ns: u64,
-    wait_ns: Option<u64>,
+pub(crate) struct ThreadTime {
+    pub(crate) cpu_ns: u64,
+    pub(crate) wait_ns: Option<u64>,
 }
 
 impl ThreadTime {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         thread_local! {
             static SCHEDSTAT: Option<File> = open_schedstat();
         }
@@ -198,7 +204,7 @@ impl ThreadTime {
         }
     }
 
-    fn since(self, start: Self) -> Self {
+    pub(crate) fn since(self, start: Self) -> Self {
         Self {
             cpu_ns: self.cpu_ns.saturating_sub(start.cpu_ns),
             wait_ns: self
@@ -799,6 +805,9 @@ mod tests {
     fn missing_or_reset_schedstat_is_unknown() {
         let mut file = tempfile::tempfile().unwrap();
         assert_eq!(runqueue_wait_ns(&file), None);
+        let mut off = tempfile::tempfile().unwrap();
+        off.write_all(b"0 0 0\n").unwrap();
+        assert_eq!(runqueue_wait_ns(&off), None);
         file.write_all(b"10 42 3\n").unwrap();
         assert_eq!(runqueue_wait_ns(&file), Some(42));
         file.write_all(b"malformed").unwrap();

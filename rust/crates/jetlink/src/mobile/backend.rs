@@ -3,7 +3,7 @@ use super::{cable::MobileCable, config::Mode};
 use crate::{
     client::{Client, Transport},
     contract::Identity,
-    fault::FrameTrace,
+    fault::{FrameTrace, HelloTrace},
     ffs::{FfsTransport, Session},
     owner::Backend,
     session_contract::SessionContract,
@@ -54,6 +54,8 @@ pub struct MobileBackend {
     pub selected_tcp: Arc<AtomicBool>,
     pub cancel: Arc<Cancel>,
     client: Option<Client<Box<dyn Transport>>>,
+    /// Before a client exists: finding the cable's transport.
+    discovery: HelloTrace,
     legacy: bool,
     status: Arc<Mutex<serde_json::Value>>,
 }
@@ -80,6 +82,7 @@ impl MobileBackend {
             selected_tcp: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(Cancel::default()),
             client: None,
+            discovery: HelloTrace::default(),
             legacy: options.legacy,
             status: options.status,
         }
@@ -157,6 +160,7 @@ impl Backend for MobileBackend {
         if self.mode == Mode::Ios && self.version != Version::V3 {
             return Err(Error::Contract("iOS cable requires protocol3"));
         }
+        self.discovery.step("transport_discovery");
         let transport = self.choose()?;
         let tcp = self.selected_tcp.load(Ordering::Acquire);
         let mut client = if self.legacy {
@@ -223,6 +227,11 @@ impl Backend for MobileBackend {
             .as_ref()
             .map(Backend::wire_diagnostic)
             .unwrap_or_default()
+    }
+    fn hello_diagnostic(&self) -> HelloTrace {
+        self.client
+            .as_ref()
+            .map_or(self.discovery, Backend::hello_diagnostic)
     }
     fn dead(&self) -> bool {
         self.cancel.stopped.load(Ordering::Acquire)

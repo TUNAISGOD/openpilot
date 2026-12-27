@@ -97,14 +97,26 @@ impl crate::px420_wire::Profile {
     }
 }
 
-/// A previous approval is only good for
-/// this boot's warmed policy, even if selected.json still has the same SHA.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grid8Setup {
+    Parked,
+    Rejoin,
+    // No selector or load. The owner must qualify all 37 frames before activation.
+    DriveR2,
+}
+
 pub(crate) fn grid8_pick(
     cache: &Path,
     hello: &Value,
-    parked: bool,
+    setup: Grid8Setup,
     profile: crate::px420_wire::Profile,
 ) -> Result<AppPick, Error> {
+    if setup != Grid8Setup::Parked
+        && profile == crate::px420_wire::Profile::NooV8R2
+        && (health_error(hello) || hello["engine_state"] == "failed")
+    {
+        return Err(Error::Contract("park before changing the Orin model"));
+    }
     if !orin_peer(hello)
         || hello["protocol"] != 2
         || hello["carrot_source_commit"] != profile.source()
@@ -116,12 +128,30 @@ pub(crate) fn grid8_pick(
         return Err(Error::Contract("Grid8 USB engine unavailable"));
     }
     let spec = profile.spec()?;
-    if !parked
-        && (hello["loaded"] != profile.model()
-            || crate::parallax::profile(cache).current_id != Some(profile.id())
-            || !crate::selection::approved(cache)?.is_some_and(|old| old == spec))
-    {
-        return Err(Error::Contract("park before changing the Orin model"));
+    if setup != Grid8Setup::Parked {
+        let saved = crate::parallax::profile(cache);
+        let same = match setup {
+            Grid8Setup::Rejoin => {
+                saved.current_id == Some(profile.id())
+                    && (profile != crate::px420_wire::Profile::NooV8R2
+                        || crate::parallax::LocalBoot::r2_warmed(cache)?)
+            }
+            Grid8Setup::DriveR2 => {
+                profile == crate::px420_wire::Profile::NooV8R2
+                    && saved.current_id.is_none()
+                    && saved.requested_id == Some(profile.id())
+                    && !saved.failed
+                    && hello[crate::px420_wire::R2_PLAN_KEY] == crate::px420_wire::R2_PLAN_SHA
+                    && hello[profile.capability()] == profile.spec_sha()
+            }
+            Grid8Setup::Parked => unreachable!(),
+        };
+        if !same
+            || hello["loaded"] != profile.model()
+            || !crate::selection::approved(cache)?.is_some_and(|old| old == spec)
+        {
+            return Err(Error::Contract("park before changing the Orin model"));
+        }
     }
     Ok(AppPick {
         model: profile.id().into(),

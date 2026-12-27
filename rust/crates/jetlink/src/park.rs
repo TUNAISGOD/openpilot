@@ -101,6 +101,16 @@ impl Maintenance {
 
 static IN_PARK: AtomicBool = AtomicBool::new(false);
 
+// !in_park() includes reverse, neutral, stale data and an unstarted watcher.
+// Only a fresh, valid Drive sample can start or finish a moving qualification.
+static DRIVE_SAMPLE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub(crate) fn in_drive() -> bool {
+    DRIVE_SAMPLE
+        .lock()
+        .is_ok_and(|sample| sample.is_some_and(|at| at.elapsed() < FRESH))
+}
+
 /// In P, stopped and not engaged, by carState and selfdriveState received in
 /// the last 500 ms. False until [`spawn`] has heard both.
 pub fn in_park() -> bool {
@@ -198,8 +208,7 @@ fn watch() -> Result<(), String> {
         let car = sub.state.topic("carState").map_err(|e| e.to_string())?;
         if car.updated {
             strict.car = None;
-        }
-        if car.updated {
+            let mut drive = None;
             if let Ok(event) = car.event() {
                 if let Ok(event::Which::CarState(Ok(state))) = event.which() {
                     let park = state.get_gear_shifter() == Ok(car_state::GearShifter::Park);
@@ -209,9 +218,15 @@ fn watch() -> Result<(), String> {
                         if state.get_can_valid() && !state.get_can_timeout() {
                             strict.car = sample_time(now, mono_ns, event.get_log_mono_time())
                                 .map(|at| (at, park, state.get_standstill(), state.get_v_ego()));
+                            if state.get_gear_shifter() == Ok(car_state::GearShifter::Drive) {
+                                drive = strict.car.map(|(at, ..)| at);
+                            }
                         }
                     }
                 }
+            }
+            if let Ok(mut sample) = DRIVE_SAMPLE.lock() {
+                *sample = drive;
             }
         }
         let selfdrive = sub
@@ -258,6 +273,9 @@ pub fn spawn() {
                         *v = Maintenance::NEW;
                     }
                     IN_PARK.store(false, Ordering::Release);
+                    if let Ok(mut sample) = DRIVE_SAMPLE.lock() {
+                        *sample = None;
+                    }
                     eprintln!("jetlink park watcher: {error}");
                 }
                 thread::sleep(Duration::from_secs(2));

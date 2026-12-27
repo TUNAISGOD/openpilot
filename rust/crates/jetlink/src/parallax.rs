@@ -172,6 +172,8 @@ pub(crate) struct LocalBoot {
     #[serde(default)]
     active_grid8: Option<String>,
     #[serde(default)]
+    r2_drive_attempted: bool,
+    #[serde(default)]
     failed: bool,
 }
 
@@ -202,6 +204,7 @@ impl LocalBoot {
             state.request = request;
             state.to_px = 0;
             state.to_base = 0;
+            state.r2_drive_attempted = false;
             state.failed = false;
         }
         Ok(state)
@@ -209,6 +212,46 @@ impl LocalBoot {
 
     pub(crate) fn failed(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
         Ok(Self::for_request(cache, request)?.failed)
+    }
+
+    // Reserve before any work on the peer. A failed attempt waits for Park,
+    // even across owner restarts. Never spend the parked selector's budget.
+    pub(crate) fn claim_r2_drive(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
+        let mut state = Self::for_request(cache, request)?;
+        if state.active || state.failed || state.r2_drive_attempted || !request.to_px {
+            return Ok(false);
+        }
+        state.r2_drive_attempted = true;
+        store_json(cache, Self::FILE, &state)?;
+        Ok(true)
+    }
+
+    pub(crate) fn r2_warmed(cache: &Path) -> std::io::Result<bool> {
+        let state = Self::read(cache)?;
+        Ok(state.active
+            && state.active_grid8.as_deref() == Some(Grid8::NooV8R2.capability())
+            && !state.failed
+            && state.request.to_px
+            && state.request == local_request(cache)?)
+    }
+
+    // Serialize the final identity check and activation with Web selection.
+    // A repeated pick for the same id has a new request and needs Park again.
+    pub(crate) fn activate_r2(cache: &Path, request: LocalRequest) -> Result<(), Error> {
+        let _guard = choice_lock(cache)?;
+        let (saved, current) = read_choice(cache)?;
+        if current != request || saved.and_then(|c| c.target()) != Some(Grid8::NooV8R2) {
+            return Err(Error::Closed);
+        }
+        let mut state = Self::for_request(cache, request)?;
+        if state.failed {
+            return Err(Error::Closed);
+        }
+        let key = Grid8::NooV8R2.capability();
+        state.active = true;
+        state.active_grid8 = Some(key.into());
+        store_json(cache, Self::FILE, &state)?;
+        Ok(())
     }
 
     pub(crate) fn reject(cache: &Path, request: LocalRequest) -> std::io::Result<()> {
@@ -337,7 +380,11 @@ fn write_choice(cache: &Path, target: Option<Grid8>) -> Result<(), Error> {
     .map_err(Into::into)
 }
 
-fn store_json(cache: &Path, name: &str, value: &impl serde::Serialize) -> std::io::Result<()> {
+pub(crate) fn store_json(
+    cache: &Path,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
     fs::create_dir_all(cache)?;
     let mut file = tempfile::NamedTempFile::new_in(cache)?;
     file.write_all(&serde_json::to_vec(value)?)?;

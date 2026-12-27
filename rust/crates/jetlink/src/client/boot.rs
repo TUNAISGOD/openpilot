@@ -10,8 +10,9 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let release = crate::parallax::device_release();
-        let switching = hello["usb_source_commit"] == crate::parallax::SOURCE
-            || super::grid8_source(&hello["usb_source_commit"]);
+        // On the exact installed V8 pin the gate only confirms boot readiness.
+        // A missing or different pin could trigger installation and needs Park.
+        let switching = hello["usb_source_commit"] != crate::parallax::NX4_BASE;
         while self.app.as_ref().is_some_and(|app| (app.connected)()) {
             if switching && !self.app.as_ref().is_some_and(|app| app.parked()) {
                 return Err(Error::Contract("orin_park_required"));
