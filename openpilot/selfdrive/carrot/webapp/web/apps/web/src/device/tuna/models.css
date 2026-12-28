@@ -1,0 +1,68 @@
+.tuna-models {
+  --md-outline-var: var(--cw-border-default);
+  --md-surface: var(--cw-bg-inset);
+  --md-surface-container: var(--cw-bg-surface);
+  --md-on-surface: var(--cw-fg-default);
+  --md-on-surface-var: var(--cw-fg-muted);
+  --md-primary: var(--cw-accent-bg-default);
+  display: grid;
+  gap: var(--cw-space-3);
+  min-width: 0;
+  color: var(--cw-fg-default);
+  overflow-wrap: anywhere;
+}
+
+.tuna-models .model-picker {
+  border: 1px solid var(--cw-border-subtle);
+}
+
+.tuna-models .model-picker p,
+.tuna-models summary + p {
+  font-size: var(--cw-text-size-xs);
+  line-height: var(--cw-text-leading-relaxed);
+}
+
+.tuna-models .model-picker small,
+.tuna-models .model-picker__change {
+  background: var(--cw-bg-hover);
+}
+
+.tuna-models .btn {
+  min-height: 40px;
+  padding: var(--cw-space-2) var(--cw-space-3);
+  color: var(--cw-fg-default);
+  background: var(--cw-bg-surface);
+  border: 1px solid var(--cw-border-strong);
+  border-radius: var(--cw-radius-md);
+  font: inherit;
+  font-size: var(--cw-text-size-sm);
+  cursor: pointer;
+}
+
+.tuna-models .btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.tuna-models .btn:focus-visible {
+  outline: 2px solid var(--cw-accent-bg-default);
+  outline-offset: 2px;
+}
+
+.tuna-models .btn[hidden] {
+  display: none;
+}
+
+.tuna-models .egpu-model-card {
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+  box-shadow: none;
+}
+
+.tuna-models .egpu-model-card__state {
+  color: var(--cw-fg-default);
+}
+
+.tuna-models .egpu-model-card__footer {
+  flex-wrap: wrap;
+}

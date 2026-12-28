@@ -1,0 +1,26 @@
+/* The old page shows this as a dark sheet over everything. Here it is part of the page. */
+.tuna-pull {
+  display: grid;
+  gap: var(--cw-space-3);
+}
+
+.tuna-pull .pull-sheet {
+  width: 100%;
+  max-height: none;
+  margin: 0;
+  overflow: visible;
+  font-family: inherit;
+}
+
+.tuna-pull .pull-sheet .pull-close {
+  display: none;
+}
+
+.tuna-pull .pull-sheet .pull-card,
+.tuna-pull .pull-sheet .pull-side {
+  border-radius: var(--cw-radius-xl);
+}
+
+.tuna-pull .pull-sheet * {
+  font-family: inherit;
+}

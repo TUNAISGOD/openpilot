@@ -46,6 +46,58 @@ def write_bundle(path, entries):
                 archive.addfile(entry, io.BytesIO(payload))
 
 
+class UICompanionTest(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        self.catalog = package.digest(b"settings")
+        self.archive = self.root / package.UI_ARCHIVE
+        self.stage = self.root / "stage"
+        (self.stage / "static/assets").mkdir(parents=True)
+        (self.stage / "catalog.sha256").write_text(self.catalog)
+        for name in package.UI_PROGRAMS:
+            (self.stage / name).write_bytes(minimal_elf(name.encode()))
+        # A shared library has a dynamic segment and no process entry point.
+        lib = bytearray(minimal_elf(bytes(128)))
+        struct.pack_into("<Q", lib, 24, 0)
+        struct.pack_into("<H", lib, 56, 2)
+        struct.pack_into("<IIQQQQQQ", lib, 120, 2, 4, 176, 0, 0, 16, 16, 8)
+        (self.stage / package.UI_LIBRARY).write_bytes(lib)
+        for name in ("index.html", "intro.html", "assets/carrot_replay-a.wasm", "assets/carrot_vision-b.wasm"):
+            (self.stage / "static" / name).write_text(name)
+
+    def test_companion_is_verified_before_becoming_live(self):
+        ui = package.pack_ui(self.stage, self.archive, self.catalog)
+        live = self.root / "live"
+        package.unpack_ui(self.archive, ui, live)
+        self.assertTrue(installer.ui_installed(live, ui))
+        self.assertFalse(os.access(live / "static/index.html", os.X_OK))
+        (live / "carrot-collector").unlink()
+        self.assertFalse(installer.ui_installed(live, ui))
+        self.archive.write_bytes(b"broken")
+        with self.assertRaises(package.PackageError):
+            package.unpack_ui(self.archive, ui, self.root / "bad")
+
+    def test_refuse_wrong_settings_incomplete_and_unsafe_inventory(self):
+        with self.assertRaises(package.PackageError):
+            package.pack_ui(self.stage, self.archive, package.digest(b"other"))
+        ui = package.pack_ui(self.stage, self.archive, self.catalog)
+        for name in (package.UI_LIBRARY, "carrot-web", "static/intro.html", "static/assets/carrot_vision-b.wasm"):
+            with self.assertRaises(package.PackageError):
+                package.validate_ui({**ui, "files": {k: v for k, v in ui["files"].items() if k != name}}, self.catalog)
+        ui["files"]["static/../openpilot-launch"] = ui["files"]["carrot-web"]
+        with self.assertRaises(package.PackageError):
+            package.validate_ui(ui, self.catalog)
+
+    def test_program_and_shared_library_cannot_be_interchanged(self):
+        for program, imposter in (("carrot-web", package.UI_LIBRARY), (package.UI_LIBRARY, "carrot-vision")):
+            other = self.root / program
+            shutil.copyfile(self.stage / imposter, other)
+            with self.assertRaises(package.PackageError):
+                package.check_elf(other)
+
+
 class HotspotTest(unittest.TestCase):
     profile = "abc11111-2222-4333-8444-555555555555"
 

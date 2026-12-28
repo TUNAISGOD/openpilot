@@ -1,0 +1,19 @@
+<script>
+(() => {
+  const stack = document.querySelector('#pageTools .tools-scroll-stack');
+  if (!stack) return;
+  const text = { ko: ['웹 화면', '새 웹으로 변경'], zh: ['网页', '切换到新网页'] }[navigator.language.slice(0, 2)] ?? ['Web', 'Switch to the new web'];
+  const section = document.createElement('div');
+  section.className = 'section tools-web-switch mb-md';
+  const title = document.createElement('div');
+  title.className = 'section-title';
+  title.textContent = text[0];
+  const link = document.createElement('a');
+  link.className = 'btn';
+  link.href = '/?web=new';
+  link.textContent = text[1];
+  link.style.cssText = 'display:flex;align-items:center;justify-content:center;margin-top:8px;text-decoration:none';
+  section.append(title, link);
+  stack.prepend(section);
+})();
+</script>

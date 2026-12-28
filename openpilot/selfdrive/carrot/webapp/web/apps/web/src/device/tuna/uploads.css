@@ -1,0 +1,23 @@
+.tuna-upload {
+  display: grid;
+  gap: var(--cw-space-2);
+  margin-bottom: var(--cw-space-3);
+  padding: var(--cw-space-4);
+  background: var(--cw-bg-surface);
+  border: 1px solid var(--cw-border-default);
+  border-radius: var(--cw-radius-lg);
+  overflow-wrap: anywhere;
+}
+
+.tuna-upload pre {
+  max-height: 12rem;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.tuna-upload__actions {
+  display: flex;
+  gap: var(--cw-space-2);
+}

@@ -163,14 +163,16 @@ def check_elf(path):
             struct.unpack_from("<HHIQQQIHHHHHH", header, 16)
         )
         size = path.stat().st_size
+        library = path.name == "libcarrot_onroad.so"
         if (
-            kind not in (2, 3) or machine != 183 or version != 1 or entry == 0
+            kind not in (2, 3) or machine != 183 or version != 1
+            or (library and (kind != 3 or entry != 0)) or (not library and entry == 0)
             or ehsize != 64 or phsize != 56 or phnum == 0
             or phoff < ehsize or phoff + phsize * phnum > size
         ):
             raise PackageError(f"{path.name}: invalid ARM64 executable header")
         file.seek(phoff)
-        entry_loaded = False
+        entry_loaded = dynamic = False
         for _ in range(phnum):
             segment, flags, offset, address, _, length, memory, _ = struct.unpack(
                 "<IIQQQQQQ", file.read(phsize)
@@ -178,16 +180,101 @@ def check_elf(path):
             if segment == 1:
                 if offset + length > size or length > memory:
                     raise PackageError(f"{path.name}: truncated ELF segment")
-                entry_loaded |= bool(flags & 1 and address <= entry < address + memory)
+                entry_loaded |= bool(flags & 1 and length and (library or address <= entry < address + memory))
+            if segment == 2:
+                dynamic = length > 0 and offset + length <= size
             if segment == 3:
+                if library:
+                    raise PackageError("onroad library has an executable interpreter")
                 position = file.tell()
                 file.seek(offset)
                 loader = b"/lib/ld-linux-aarch64.so.1\0"
                 if length != len(loader) or file.read(length) != loader:
                     raise PackageError(f"{path.name}: unexpected AGNOS ELF interpreter")
                 file.seek(position)
-        if not entry_loaded:
+        if not entry_loaded or (library and not dynamic):
             raise PackageError(f"{path.name}: no executable ELF entry segment")
+
+
+# Released beside the 91-program archive so an installed schema-1 helper can
+# still prefetch it. That helper accepts neither extra names nor shared objects.
+UI_ARCHIVE = "tuna-c4-ui.tar.gz"
+UI_LIBRARY = "libcarrot_onroad.so"
+UI_PROGRAMS = (UI_LIBRARY, "carrot-web", "carrot-collector", "carrot-vision")
+UI_CATALOG = "openpilot/selfdrive/carrot_settings.json"
+UI_BUILD = "rust/tools/tuna_c4_ui.sh"
+UI_STATIC = re.compile(r"static/(?:support/)?(?:assets/|licenses/)?[A-Za-z0-9_-][A-Za-z0-9._-]*")
+
+
+def ui_required(root, source):
+    return bool(git(root, "ls-tree", "--name-only", source, UI_BUILD).stdout)
+
+
+def validate_ui(ui, catalog_sha):
+    entries = ui["files"]
+    if (ui["abi"] != 3 or ui["catalog_sha256"] != catalog_sha
+            or not isinstance(entries, dict) or len(entries) > 512
+            or not set(UI_PROGRAMS + ("static/index.html", "static/intro.html")).issubset(entries)
+            or any(name not in UI_PROGRAMS and not UI_STATIC.fullmatch(name) for name in entries)):
+        raise PackageError("invalid C4 UI inventory or settings contract")
+    for prefix in ("carrot_replay-", "carrot_vision-"):
+        if not any(name.startswith("static/assets/" + prefix) and name.endswith(".wasm") for name in entries):
+            raise PackageError("missing drive WebAssembly module")
+    for entry in [ui["archive"], *entries.values()]:
+        if (type(entry["size"]) is not int or entry["size"] <= 0 or entry["size"] > 256 * BUFFER
+                or not SHA256.fullmatch(entry["sha256"])):
+            raise PackageError("invalid C4 UI member size or digest")
+    if sum(e["size"] for e in entries.values()) > 256 * BUFFER:
+        raise PackageError("C4 UI package too large")
+
+
+def unpack_ui(archive, ui, destination):
+    if describe(archive) != ui["archive"]:
+        raise PackageError("C4 UI archive size or SHA-256 mismatch")
+    # Always extract into a new empty tree, never through links in a previous generation.
+    destination.mkdir()
+    remaining = ui["files"].copy()
+    with tarfile.open(archive, "r|gz") as tar:
+        for member in tar:
+            expected = remaining.pop(member.name, None)
+            if member.type != tarfile.REGTYPE or expected is None or member.size != expected["size"]:
+                raise PackageError(f"invalid C4 UI member {member.name!r}")
+            path = destination / member.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src, path.open("xb") as dst:
+                if copy_hash(src, dst, member.size) != expected:
+                    raise PackageError(f"{member.name}: C4 UI SHA-256 mismatch")
+                os.fchmod(dst.fileno(), 0o755 if member.name in UI_PROGRAMS else 0o644)
+                dst.flush()
+                os.fsync(dst.fileno())
+            if member.name in UI_PROGRAMS:
+                check_elf(path)
+    if remaining:
+        raise PackageError("incomplete C4 UI package")
+
+
+def pack_ui(folder, archive, catalog_sha):
+    if (folder / "catalog.sha256").read_text().strip() != catalog_sha:
+        raise PackageError("web pages were built for another catalog")
+    names = [*UI_PROGRAMS, *sorted(str(p.relative_to(folder)) for p in (folder / "static").rglob("*") if p.is_file())]
+    files = {}
+    with archive.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6) as gz, \
+            tarfile.open(fileobj=gz, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
+        for name in names:
+            path = folder / name
+            if path.is_symlink() or not path.is_file():
+                raise PackageError(f"unexpected UI input: {name}")
+            files[name] = describe(path)
+            member = tarfile.TarInfo(name)
+            member.mode = 0o755 if name in UI_PROGRAMS else 0o644
+            member.size = files[name]["size"]
+            with path.open("rb") as stream:
+                tar.addfile(member, stream)
+    ui = {"abi": 3, "catalog_sha256": catalog_sha, "archive": describe(archive), "files": files}
+    validate_ui(ui, catalog_sha)
+    with tempfile.TemporaryDirectory(dir=archive.parent) as verify:
+        unpack_ui(archive, ui, Path(verify) / "ui")
+    return ui
 
 
 def metadata(root, commit):
@@ -243,6 +330,10 @@ def check_manifest(root, commit, data, fetch_source=False):
     for entry in [manifest["archive"], *manifest["binaries"].values()]:
         if type(entry["size"]) is not int or entry["size"] <= 0 or not SHA256.fullmatch(entry["sha256"]):
             raise PackageError("the manifest has an invalid file size or SHA-256")
+    if ui_required(root, source):
+        validate_ui(manifest["ui"], digest(blob(root, source, UI_CATALOG)))
+    elif "ui" in manifest:
+        raise PackageError("unexpected UI companion for a legacy runtime")
     return manifest
 
 
@@ -324,6 +415,8 @@ def checksums(data, manifest):
     # Preserve the legacy two-file check even when the client has no parts.
     # The checked manifest covers every compressed and decompressed digest.
     entries = [(Path(MANIFEST).name, digest(data)), (ARCHIVE, manifest["archive"]["sha256"])]
+    if "ui" in manifest:
+        entries.append((UI_ARCHIVE, manifest["ui"]["archive"]["sha256"]))
     return "".join(f"{sha256}  {name}\n" for name, sha256 in entries).encode()
 
 
@@ -348,11 +441,11 @@ def unpack_package(archive, manifest, destination):
         raise PackageError(f"missing release binaries: {', '.join(remaining)}")
 
 
-def pack(root, source, bin_dir, output):
+def pack(root, source, bin_dir, output, ui_dir=None):
     if not SHA.fullmatch(source) or git(root, "rev-parse", f"{source}^{{commit}}").stdout.strip() != source.encode():
         raise PackageError("use the full SHA of the committed build source")
     inputs, names = metadata(root, source)
-    if lzma is None or len(names) + 3 > 1000:
+    if lzma is None or len(names) + 3 + int(ui_required(root, source)) > 1000:
         raise PackageError("packing needs Python lzma and at most 1,000 release assets")
     binaries = {}
     for name in names:
@@ -361,6 +454,11 @@ def pack(root, source, bin_dir, output):
         check_elf(path)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as work:
+        ui = None
+        if ui_required(root, source):
+            if ui_dir is None:
+                raise PackageError("the C4 renderer and web require --ui-dir")
+            ui = pack_ui(ui_dir, Path(work) / UI_ARCHIVE, digest(blob(root, source, UI_CATALOG)))
         archive = Path(work) / ARCHIVE
         with archive.open("wb") as raw, gzip.GzipFile(
             filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6
@@ -376,6 +474,8 @@ def pack(root, source, bin_dir, output):
             "url": release_url(source), **inputs,
             "archive": describe(archive), "binaries": binaries,
         }
+        if ui:
+            data["ui"] = ui
         # Build every part from the verified archive, including binaries that
         # did not change in this release. No earlier release is needed on pull.
         parts = {}
@@ -398,6 +498,8 @@ def pack(root, source, bin_dir, output):
         for part in parts.values():
             path = Path(work) / part["asset"]
             path.replace(output / path.name)
+        if ui:
+            (Path(work) / UI_ARCHIVE).replace(output / UI_ARCHIVE)
         archive.replace(output / ARCHIVE)
         manifest.replace(output / manifest.name)
         sums.replace(output / CHECKSUMS)
@@ -410,6 +512,7 @@ def main():
     build.add_argument("--root", type=Path, default=Path.cwd())
     build.add_argument("--source-commit", required=True)
     build.add_argument("--bin-dir", type=Path, required=True)
+    build.add_argument("--ui-dir", type=Path)
     build.add_argument("--output-dir", type=Path, required=True)
     verify = sub.add_parser("verify")
     verify.add_argument("--root", type=Path, default=Path.cwd())
@@ -417,15 +520,18 @@ def main():
     verify.add_argument("--archive", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "pack":
-        pack(args.root, args.source_commit, args.bin_dir, args.output_dir)
+        pack(args.root, args.source_commit, args.bin_dir, args.output_dir, args.ui_dir)
     else:
         commit = git(args.root, "rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}").stdout.decode().strip()
         data = blob(args.root, commit, MANIFEST)
         manifest = check_manifest(args.root, commit, data)
         with tempfile.TemporaryDirectory() as directory:
-            if shutil.disk_usage(directory).free < sum(entry["size"] for entry in manifest["binaries"].values()):
+            files = list(manifest["binaries"].values()) + list(manifest.get("ui", {}).get("files", {}).values())
+            if shutil.disk_usage(directory).free < sum(entry["size"] for entry in files):
                 raise PackageError("insufficient space to verify the executable files")
             unpack_package(args.archive, manifest, Path(directory))
+            if "ui" in manifest:
+                unpack_ui(args.archive.parent / UI_ARCHIVE, manifest["ui"], Path(directory) / "ui")
         verify_parts(args.archive.parent, manifest)
         if "incremental" in manifest:
             if (args.archive.parent / Path(MANIFEST).name).read_bytes() != data:

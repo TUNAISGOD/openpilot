@@ -32,6 +32,14 @@ pub(crate) const SOURCE_ASSETS: [&str; 19] = [
     "panda/board/obj/panda_tesla_wake.bin.signed",
     "panda/board/obj/panda_h7_tesla_wake.bin.signed",
 ];
+// Previous generations have no native UI. A generation offering it must
+// carry the renderer, the web server, both readers and both entry pages together.
+const UI_PROGRAMS: [&str; 4] = [
+    "libcarrot_onroad.so",
+    "carrot-web",
+    "carrot-collector",
+    "carrot-vision",
+];
 const REQUIRED: [&str; 16] = [
     "openpilot-launch",
     "openpilot-runtime-install",
@@ -129,7 +137,20 @@ impl Manifest {
                 )));
             }
         }
-        for binary in REQUIRED {
+        let ui = UI_PROGRAMS
+            .iter()
+            .any(|name| paths.contains(&PathBuf::from("rust/bin").join(name)));
+        if ui {
+            for page in ["static/index.html", "static/intro.html"] {
+                if !paths.contains(&PathBuf::from("rust/bin").join(page)) {
+                    return Err(invalid(format!("incomplete Carrot Web package: {page}")));
+                }
+            }
+        }
+        for binary in REQUIRED
+            .into_iter()
+            .chain(UI_PROGRAMS.into_iter().filter(|_| ui))
+        {
             let path = PathBuf::from(format!("rust/bin/{binary}"));
             if !self
                 .files

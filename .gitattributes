@@ -34,3 +34,7 @@ tools/jetlink/peak_usb/* text eol=lf
 
 # Keep the small auxiliary lane model in the checkout for offline startup.
 /openpilot/selfdrive/carrot/xiaoge/assets/lane_strip_v4.onnx -filter -diff -merge -text
+
+# Cargo verifies the exact vendored bytes. Keep the catalog digest stable on Windows.
+openpilot/selfdrive/ui/onroad_native/vendor/** -text
+openpilot/selfdrive/carrot_settings.json text eol=lf

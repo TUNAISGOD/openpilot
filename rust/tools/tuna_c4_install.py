@@ -18,7 +18,7 @@ from agnos_runtime import CODEC, codec_ok, install_codec
 from tuna_c4_package import (
     AGNOS_VERSION, ARCHIVE, HELPER, HOTSPOT_PROXY, INPUTS, MANIFEST, SHA, BUFFER, PackageError,
     blob, check_elf, check_manifest, copy_hash, describe, digest, git,
-    hotspot_available, incremental_parts, unpack_package, unpack_part,
+    hotspot_available, incremental_parts, unpack_package, unpack_part, UI_ARCHIVE, UI_PROGRAMS, unpack_ui,
 )
 
 BIN = "rust/bin"
@@ -339,10 +339,52 @@ def prepare_incremental(root, download, stage, commit, manifest, full_remaining)
         return False, completed
 
 
+def prepare_ui(store, manifest):
+    # The previous installed helper already prepared the core. Fetch only
+    # this companion on the first boot, or prefetch both on subsequent pulls.
+    ui = manifest.get("ui")
+    if ui is None:
+        return
+    archive = store / UI_ARCHIVE
+    expected = ui["archive"]
+    marker = store / "ui.sha256"
+    target = (expected["sha256"] + "\n").encode()
+    if marker.is_symlink() or not marker.is_file() or marker.read_bytes() != target:
+        remove(archive)
+        write_file(marker, target)
+    size = expected["size"]
+    existing = partial_size(archive, size)
+    if shutil.disk_usage(store).free < size - existing + sum(row["size"] for row in ui["files"].values()):
+        raise PackageError("insufficient space for the C4 UI")
+    if existing < size:
+        url = manifest["url"].rsplit("/", 1)[0] + "/" + UI_ARCHIVE
+        print(f"TUNA C4: preparing the onroad and web package ({size} bytes)", flush=True)
+        download_release(archive, size, url)
+    if describe(archive) != expected:
+        remove(archive)
+        raise PackageError("C4 UI archive size or SHA-256 mismatch")
+
+
+def ui_installed(live, ui):
+    if ui is None:
+        return True
+    for name, entry in ui["files"].items():
+        try:
+            info = checked_path(live, name).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size != entry["size"]:
+            return False
+        if name in UI_PROGRAMS and not info.st_mode & 0o111:
+            return False
+    return True
+
+
 def prepare(root, store, commit, data):
     advance_clock(root, commit)
     manifest = check_manifest(root, commit, data, fetch_source=True)
     check_os_transition(manifest)
+    prepare_ui(store, manifest)
     pending = store / "pending"
     wanted = install_record(commit, data, manifest)
     download = store / "download"
@@ -543,9 +585,11 @@ def built_commit(root):
 
 def install(root, store, transaction, commit, data):
     live = root / BIN
-    wanted = install_record(commit, data, json.loads(data))
+    release = json.loads(data)
+    ui = release.get("ui")
+    wanted = install_record(commit, data, release)
     if (
-        built_commit(root) == commit and same_generation(live, wanted) and codec_ok(live)
+        built_commit(root) == commit and same_generation(live, wanted) and ui_installed(live, ui) and codec_ok(live)
         and os.access(live / "openpilot-runtime-install", os.X_OK)
     ):
         return
@@ -608,6 +652,14 @@ def install(root, store, transaction, commit, data):
         if destination.is_symlink() or destination.is_file():
             destination.unlink()
         os.link(pending / name, destination)
+    if ui:
+        if digest((root / "openpilot/selfdrive/carrot_settings.json").read_bytes()) != ui["catalog_sha256"]:
+            raise PackageError("checked out settings differ from the C4 UI")
+        bundle = transaction / "ui"
+        unpack_ui(store / UI_ARCHIVE, ui, bundle)
+        for name in (*UI_PROGRAMS, "static"):
+            remove(staged / name)
+            (bundle / name).replace(staged / name)
     write_file(staged / "openpilot-runtime-install", blob(root, commit, HELPER), 0o755)
     # Keep the installed helper usable when another branch is checked out.
     tools = staged / ".tuna-tools"
@@ -616,7 +668,7 @@ def install(root, store, transaction, commit, data):
     for name in ("tuna_c4_package.py", "tuna_c4_install.py", "agnos_runtime.py"):
         write_file(tools / name, blob(root, commit, f"rust/tools/{name}"))
     write_json(staged / RECEIPT, wanted)
-    if not same_generation(staged, wanted):
+    if not same_generation(staged, wanted) or not ui_installed(staged, ui):
         raise PackageError("staged runtime does not match its release manifest")
     install_codec(staged, blob(root, commit, CODEC))
     check_launcher(staged)
@@ -627,6 +679,8 @@ def install(root, store, transaction, commit, data):
     activate(root, transaction, [*sorted(external), BIN, STAMP])
     recover(root, transaction)
     remove(pending)
+    remove(store / UI_ARCHIVE)
+    remove(store / "ui.sha256")
     git(root, "update-index", "-q", "--refresh", check=False)
     print(f"TUNA C4: installed the verified runtime for {commit[:12]}", flush=True)
 

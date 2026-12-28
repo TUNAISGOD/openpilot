@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod pair;
+
 struct Owner {
     _lock: File,
     pid_file: PathBuf,
@@ -96,6 +98,19 @@ fn delay(duration: Duration, stopped: &AtomicBool) {
     }
 }
 
+/// The web that every version had.
+fn previous(current: &Path, host: &str, port: u16) -> Command {
+    let mut command = Command::new(current.join("rust/bin/openpilot-carrot-server"));
+    command
+        .args(["--host", host, "--port", &port.to_string()])
+        .current_dir(current)
+        .env("OPENPILOT_ROOT", current)
+        .env("BASEDIR", current)
+        .env("CARROT_WEB_EXTERNAL", "1")
+        .env_remove("CARROT_BOOT_LOCK_FD");
+    command
+}
+
 fn path(variable: &str, fallback: &str) -> PathBuf {
     env::var_os(variable).map_or_else(|| fallback.into(), PathBuf::from)
 }
@@ -120,7 +135,8 @@ pub fn main() -> Result<(), Error> {
         env::current_dir()?.join(repository)
     };
     let port = env::var("CARROT_WEB_PORT").unwrap_or_else(|_| "7000".into());
-    port.parse::<u16>()
+    let number = port
+        .parse::<u16>()
         .map_err(|_| Error::Configuration("invalid CARROT_WEB_PORT".into()))?;
     let interval = env::var("CARROT_WEB_RESTART_DELAY")
         .unwrap_or_else(|_| "2".into())
@@ -139,18 +155,22 @@ pub fn main() -> Result<(), Error> {
     else {
         return Ok(());
     };
+    if pair::new_web(&repository).is_some() {
+        let old = number.checked_add(1).unwrap_or(u16::MAX - 1);
+        return pair::run(
+            &repository,
+            number,
+            old,
+            interval,
+            &stopped,
+            |host, port| Ok(previous(&fs::canonicalize(&repository)?, host, port)),
+        );
+    }
     while !stopped.load(Ordering::Relaxed) {
         match fs::canonicalize(&repository) {
             Ok(current) => {
                 println!("[carrot_web] starting external carrot_server on port {port}");
-                let child = Command::new(current.join("rust/bin/openpilot-carrot-server"))
-                    .args(["--host", "0.0.0.0", "--port", &port])
-                    .current_dir(&current)
-                    .env("OPENPILOT_ROOT", &current)
-                    .env("BASEDIR", &current)
-                    .env("CARROT_WEB_EXTERNAL", "1")
-                    .env_remove("CARROT_BOOT_LOCK_FD")
-                    .spawn();
+                let child = previous(&current, "0.0.0.0", number).spawn();
                 match child {
                     Ok(child) => {
                         let status = Server(child).finish(&stopped)?;
