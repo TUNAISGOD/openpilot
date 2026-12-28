@@ -47,6 +47,16 @@ pub struct View {
 
 /// 영상 가장자리가 화면 안으로 들어오지 않게 남기는 폭
 const MARGIN: f64 = 5.0;
+
+impl Lens {
+    /// 보정으로 영상이 움직여도 네 변에 여백을 남기는 최소 배율.
+    pub fn cover_zoom(self, content: Rect) -> f64 {
+        let x = (f64::from(content.w) + 2.0 * MARGIN) / self.width;
+        let y = (f64::from(content.h) + 2.0 * MARGIN) / self.height;
+        x.max(y)
+    }
+}
+
 /// 화면 밖으로 이만큼까지는 그릴 점으로 친다
 const OUTSIDE: f32 = 500.0;
 

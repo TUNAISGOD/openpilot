@@ -111,6 +111,14 @@ pub enum Eye {
 }
 
 impl Eye {
+    /// 웹의 기본 배율. 전방 영상은 센서에 관계없이 C3와 같은 폭으로 그린다.
+    pub fn c3_zoom(self, sensor_width: f64) -> f64 {
+        match self {
+            Self::Road => 1.1 * (1928.0 / sensor_width),
+            Self::Wide => 2.0,
+        }
+    }
+
     /// 다음에 보여줄 카메라. 실험 모드로 천천히 달리면 광각이다.
     /// 두 속도 사이에서는 `shown`(지금 카메라)을 그대로 두어 화면이 오가지 않게 한다.
     pub fn wanted(now: &UiSnapshot, device: Device, shown: Self) -> Self {
@@ -129,7 +137,7 @@ impl Eye {
 
 /// 영상이 화면을 채우도록 더 키우는 배율. 기기에서는 1 이다.
 fn cover(ui: &Ui<'_>, view: Rect) -> f64 {
-    if !ui.is_c3() || ui.room == Room::of(ui.device) {
+    if ui.room == Room::of(ui.device) {
         return 1.0;
     }
     f64::from((view.w / layout::c3::VIEW_WIDTH).max(view.h / layout::c3::VIEW_HEIGHT))
@@ -151,17 +159,16 @@ pub fn projection(ui: &Ui<'_>, eye: Eye) -> RoadProjection {
         (false, true) => Lens { width: 1928.0, height: 1208.0, focal: 567.0 },
     };
     let speed = f64::from(now.car.v_ego_mps);
+    let content = view(ui);
     let zoom = match (device, wide) {
-        (Device::C3, false) => 1.1,
-        (Device::C3, true) => 2.0,
+        (Device::C3, _) => (eye.c3_zoom(lens.width) * cover(ui, content)).max(lens.cover_zoom(content)),
         (Device::C4, true) => 1.05,
         (Device::C4, false) => (0.8 + (speed - 10.0) / 100.0).clamp(0.8, 1.0),
     };
-    let content = view(ui);
     let calibration = now.road.calibration;
     RoadProjection::new(View {
         lens,
-        zoom: zoom * cover(ui, content),
+        zoom,
         shift_y: if device == Device::C4 { 20.0 } else { 0.0 },
         content,
         rpy: calibration.rpy.unwrap_or_default(),
@@ -172,6 +179,54 @@ pub fn projection(ui: &Ui<'_>, eye: Eye) -> RoadProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::testing::{fonts, ui};
+
+    #[test]
+    fn web_camera_covers_every_edge_with_the_c4_sensor() {
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.vehicle.road_sensor = RoadSensor::Os04c10;
+        now.road.calibration.rpy = Some([0.0, 0.058, 0.002]);
+        now.road.calibration.wide_from_device = Some([0.0, -0.01, 0.003]);
+        for (width, height) in
+            [(2160.0, 1080.0), (2337.0, 1080.0), (1300.0, 650.0), (1300.0, 2333.0), (640.0, 320.0)]
+        {
+            let ui = ui(&now, Device::C3, 0.0, &fonts).within(Room { width, height });
+            let area = Rect::new(0.0, 0.0, width, height);
+            for eye in [Eye::Road, Eye::Wide] {
+                let camera = projection(&ui, eye);
+                let content = view(&ui);
+                let video = camera.video_rect(content);
+                assert!(video.w >= content.w + 10.0 - 1e-3 && video.h >= content.h + 10.0 - 1e-3);
+                let rect = camera.video_rect(area);
+                assert!(
+                    rect.x <= area.x + 1e-3
+                        && rect.y <= area.y + 1e-3
+                        && rect.right() >= area.right() - 1e-3
+                        && rect.bottom() >= area.bottom() - 1e-3,
+                    "{eye:?} {area:?} {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn web_road_width_matches_the_c3_sensor_and_native_c4_keeps_its_zoom() {
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        for sensor in [RoadSensor::Ar0231, RoadSensor::Ox03c10, RoadSensor::Os04c10] {
+            now.vehicle.road_sensor = sensor;
+            let web = ui(&now, Device::C3, 0.0, &fonts);
+            let rect = projection(&web, Eye::Road).video_rect(view(&web));
+            assert!((rect.w - 1928.0 * 1.1).abs() < 1e-3);
+        }
+        let native = ui(&now, Device::C4, 0.0, &fonts);
+        for (eye, zoom) in [(Eye::Road, 0.8), (Eye::Wide, 1.05)] {
+            let rect = projection(&native, eye).video_rect(view(&native));
+            assert!((rect.w - 1344.0 * zoom).abs() < 1e-3);
+            assert!((rect.h - 760.0 * zoom).abs() < 1e-3);
+        }
+    }
 
     #[test]
     fn the_camera_does_not_flip_between_the_two_speeds() {

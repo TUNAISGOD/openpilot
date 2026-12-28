@@ -24,6 +24,7 @@ pub(crate) struct CarState {
     pub v_ego: f32,
     pub v_ego_cluster: f32,
     pub v_cruise_cluster: f32,
+    pub speed_limit: f32,
     pub gear: Gear,
     pub gear_step: i16,
     pub steering_angle_deg: f32,
@@ -60,6 +61,7 @@ impl CarState {
         self.v_ego = finite(m.get_v_ego()).unwrap_or_default();
         self.v_ego_cluster = finite(m.get_v_ego_cluster()).unwrap_or_default();
         self.v_cruise_cluster = finite(m.get_v_cruise_cluster()).unwrap_or_default();
+        self.speed_limit = finite(m.get_speed_limit()).unwrap_or_default();
         self.gear = m.get_gear_shifter().map_or(Gear::Unknown, gear);
         self.gear_step = m.get_gear_step();
         self.steering_angle_deg = finite(m.get_steering_angle_deg()).unwrap_or_default();

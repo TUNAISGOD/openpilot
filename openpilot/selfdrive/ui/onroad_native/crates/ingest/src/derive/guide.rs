@@ -28,13 +28,33 @@ pub(crate) fn update(out: &mut Navigation, frame: &Frame) {
     out.speed_limits = SpeedLimits {
         camera_kph: man.camera_kph as f32,
         camera_kind: man.camera_kind,
-        road_kph: man.road_kph as f32,
+        road_kph: road_limit(frame, external),
     };
     out.curve_speed_kph = (man.curve_kph > 0.0 && man.curve_kph < CURVE_NA).then_some(man.curve_kph);
     out.curve_is_ramp = man.curve_is_ramp;
     set_text(&mut out.road_name, road_name(man));
     junction(&mut out.junction, man);
     turn(&mut out.turn, man);
+}
+
+fn road_limit(frame: &Frame, external: bool) -> f32 {
+    let man = &frame.msg.man;
+    // KISA/Waze can send speed without a route or a paired phone. Stock section,
+    // bump and curve alerts also set activeCarrot to 4..=6.
+    let external_speed = frame.fresh(S::CarrotMan, 1.0)
+        && (man.external_route_active
+            || matches!(man.active_carrot, 1..=3)
+            || matches!(man.camera_kind, 100 | 101));
+    if external || external_speed {
+        return man.road_kph as f32;
+    }
+    // carrotMan retains a previous road limit (initially 30) when the cluster clears it.
+    let kph = frame.msg.car.speed_limit;
+    if frame.this_drive(S::CarState) && frame.link.healthy(S::CarState) && kph > 0.0 && kph < 255.0 {
+        kph
+    } else {
+        0.0
+    }
 }
 
 /// 길 이름만. `carrot_serv.py`는 이름 뒤에 개발용 글(`60,turn,left`, `route=54.3`)을 붙여 보낸다.

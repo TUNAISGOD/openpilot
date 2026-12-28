@@ -16,6 +16,9 @@ capnp = { version = "0.28", features = ["unaligned"] }
 model.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+components.workspace = true
+
 [build-dependencies]
 capnpc = "0.28"
 cc = { version = "1", optional = true }

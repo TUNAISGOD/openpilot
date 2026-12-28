@@ -6,6 +6,7 @@
   "scripts": {
     "build:vision": "node scripts/build-vision.mjs",
     "build": "pnpm run build:vision && pnpm -r run build",
+    "test": "node --test packages/protocol/test/*.test.mjs scripts/*.test.mjs",
     "check": "pnpm -r run check && node --test scripts/*.test.mjs && node scripts/check-bundles.mjs",
     "check:browser": "node scripts/browser.mjs"
   },

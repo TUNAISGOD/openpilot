@@ -21,11 +21,7 @@ pub fn measure(frame: &CameraFrame<'_>, eye: Eye) -> Option<Brightness> {
 
 /// 영상에서 화면에 보이는 가운데. `components`의 `road::projection`과 같은 배율이다.
 fn shown([width, height]: [f32; 2], eye: Eye) -> [f32; 4] {
-    let zoom = components::road::zoom(Device::C3)
-        * match eye {
-            Eye::Road => 1.1,
-            Eye::Wide => 2.0,
-        };
+    let zoom = components::road::zoom(Device::C3) * eye.c3_zoom(f64::from(width)) as f32;
     let (screen_width, screen_height) = components::size(Device::C3);
     let half = |screen: f32, picture: f32| (screen / (picture * zoom)).min(1.0) / 2.0;
     let (x, y) = (half(screen_width, width), half(screen_height, height));
@@ -76,8 +72,10 @@ mod tests {
         let wide = shown(picture.size, Eye::Wide);
         assert_eq!(picture.mean(part(wide, SKY)), Some(1.0));
         assert_eq!(picture.mean(part(wide, GROUND)), Some(0.0));
-        let whole = shown([1344.0, 760.0], Eye::Road);
-        assert_eq!([whole[0], whole[2]], [0.0, 1.0], "영상보다 넓은 화면");
+        let small = shown([1344.0, 760.0], Eye::Road);
+        let large = shown(picture.size, Eye::Road);
+        assert!(small[0] > 0.0 && small[2] < 1.0);
+        assert!((small[0] - large[0]).abs() < 1e-6 && (small[2] - large[2]).abs() < 1e-6);
         assert_eq!(Picture { luma: &luma[..stride], ..picture }.mean(part(wide, GROUND)), None);
     }
 }

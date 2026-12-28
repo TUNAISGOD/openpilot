@@ -45,6 +45,13 @@ test('typed routes encode one segment and separate bodyless operations from JSON
   }
 });
 
+test('a setting write gets 15 seconds for the device to persist and verify it', async t => {
+  intercept(t, () => Response.json(saved));
+  const timer = t.mock.method(globalThis, 'setTimeout');
+  assert.deepEqual(await updateSetting(patch), saved);
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [15_000]);
+});
+
 const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 1);
 const imageHeaders = { 'Content-Type': 'image/png', 'Content-Length': String(png.length) };
 

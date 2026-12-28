@@ -8,7 +8,7 @@ type Receipt = components['schemas']['SavedSetting'];
 /** Send once. The caller must refresh the snapshot even when the response is lost. */
 export async function updateSetting(patch: Patch): Promise<Receipt | 'conflict' | 'failed' | 'unknown'> {
   try {
-    const saved = await apiJson('patch', path, { body: patch });
+    const saved = await apiJson('patch', path, { body: patch, timeoutMs: 15_000 });
     if (saved.name !== patch.name || saved.value !== patch.value || typeof saved.version !== 'string'
       || !saved.version || saved.version === patch.expected_version || typeof saved.history_failed !== 'boolean') return 'unknown';
     return saved;

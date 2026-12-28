@@ -49,10 +49,11 @@ type Edit = {
 const first = (edits: Map<string, Edit>) => edits.values().next().value;
 
 function outcome(edit: Edit, result: Awaited<ReturnType<typeof updateSetting>>, data?: SettingsSnapshot) {
-  if (!data) return 'unknown';
   if (typeof result === 'string') return result;
-  if (!data.versions?.[edit.name]) return 'unknown';
-  if (data.versions[edit.name] !== result.version || data.values[edit.name] !== edit.value) return 'conflict';
+  if (data) {
+    if (!data.versions?.[edit.name]) return 'unknown';
+    if (data.versions[edit.name] !== result.version || data.values[edit.name] !== edit.value) return 'conflict';
+  }
   return result.history_failed ? 'historyFailed' : 'saved';
 }
 
@@ -85,7 +86,7 @@ export function createSettingsSource(wanted: () => boolean) {
   const batches = new Set<Promise<unknown>>();
 
   async function catalog(signal?: AbortSignal, options: { timeoutMs?: number } = {}) {
-    const data = await apiJson('get', path, { signal, ...options });
+    const data = await apiJson('get', path, { signal, timeoutMs: options.timeoutMs ?? 15_000 });
     signal?.throwIfAborted();
     if (!validSnapshot(data)) throw new Error('Invalid settings snapshot');
     return data;
@@ -115,7 +116,7 @@ export function createSettingsSource(wanted: () => boolean) {
   const profiles = createProfileTools(capabilities, snapshot,
     (signal, options) => inLine(() => sync(signal, options)), trackBatch);
 
-  /** After a write, a failed reading leaves the page in place. The setting itself says that it is not confirmed. */
+  /** A failed refresh after a write leaves the page and any verified receipts in place. */
   async function read(controller: AbortController, afterWrite = false) {
     if (batches.size) await Promise.allSettled(batches);
     if (controller !== visit) return;
@@ -188,6 +189,12 @@ export function createSettingsSource(wanted: () => boolean) {
         if (typeof result !== 'string') {
           renewed.delete(result.version);
           renewed.set(version, result.version);
+          // The server already read the value back. Keep a newer queued tap visible.
+          setSnapshot(prev => prev && {
+            ...prev,
+            values: { ...prev.values, [result.name]: waiting.get(result.name)?.value ?? result.value },
+            versions: { ...prev.versions, [result.name]: result.version },
+          });
         }
         sent.get(name)?.edit.done('replaced');
         sent.set(name, { edit, result });
