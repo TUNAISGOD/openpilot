@@ -109,7 +109,8 @@ pub fn blindspot_color(source: Blindspot) -> Rgba {
 /// 화면에 보일 제한속도.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeedLimit {
-    pub kph: i32,
+    /// 숫자가 없으면 순정 계기판처럼 표지판 안에 `---`를 그린다.
+    pub kph: Option<i32>,
     /// 단속 카메라 때문에 뜬 값. 아니면 도로 제한속도
     pub camera: bool,
 }
@@ -121,7 +122,11 @@ impl SpeedLimit {
     pub fn of(limits: &SpeedLimits) -> Option<Self> {
         let camera = limits.camera_kph > 0.0 && limits.camera_kind != SPEED_BUMP;
         let kph = if camera { limits.camera_kph } else { limits.road_kph };
-        (kph > 0.0).then(|| Self { kph: round(kph), camera })
+        if kph > 0.0 {
+            Some(Self { kph: Some(round(kph)), camera })
+        } else {
+            (kph < 0.0).then_some(Self { kph: None, camera: false })
+        }
     }
 }
 
@@ -182,8 +187,11 @@ mod tests {
             SpeedLimit::of(&SpeedLimits { camera_kph, camera_kind, road_kph })
                 .map(|limit| (limit.kph, limit.camera))
         };
-        assert_eq!(of(60.0, 1, 80.0), Some((60, true)));
-        assert_eq!(of(30.0, SPEED_BUMP, 80.0), Some((80, false)));
+        assert_eq!(of(60.0, 1, 80.0), Some((Some(60), true)));
+        assert_eq!(of(30.0, SPEED_BUMP, 79.6), Some((Some(80), false)));
+        assert_eq!(of(50.0, 1, -1.0), Some((Some(50), true)));
+        assert_eq!(of(30.0, SPEED_BUMP, -1.0), Some((None, false)));
+        assert_eq!(of(0.0, 0, -1.0), Some((None, false)));
         assert_eq!(of(0.0, 0, 0.0), None);
     }
 }

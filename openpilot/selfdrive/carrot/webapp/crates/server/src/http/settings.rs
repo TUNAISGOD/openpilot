@@ -723,6 +723,22 @@ pub(super) async fn update_setting(
     unsupported(id, (source, local, patch))
 }
 
+/// Submit the same versioned change over a connection that rejects PATCH.
+#[cfg_attr(feature = "openapi", utoipa::path(post, path = SETTING_VALUE,
+    request_body = SettingPatch, responses(
+    (status = 200, description = "Re-read setting", body = SavedSetting),
+    (status = 409, description = "Stale version. Read the snapshot again.", body = ApiError, content_type = "application/problem+json"),
+    (status = "default", description = "Request failed", body = ApiError, content_type = "application/problem+json")
+)))]
+pub(super) async fn post_setting(
+    id: Extension<RequestId>,
+    source: Extension<SettingsSource>,
+    peer: LocalPeer,
+    changes: Result<Json<SettingPatch>, JsonRejection>,
+) -> Response {
+    update_setting(id, source, peer, changes).await
+}
+
 #[cfg_attr(feature = "openapi", utoipa::path(get, path = SETTINGS_AUDIT, responses(
     (status = 200, description = "Known values compared with the vehicle baseline", body = SettingsAudit),
     (status = "default", description = "Request failed", body = ApiError, content_type = "application/problem+json")

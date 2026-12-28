@@ -178,13 +178,18 @@ impl Reader {
         );
         out.insert("junction".into(), text_at(&self.sight.lines(now, Layer::JunctionBadge), 0));
 
-        self.sight.draw(&mut self.limit, now, time, Layer::SpeedLimit);
+        let scene = self.sight.draw(&mut self.limit, now, time, Layer::SpeedLimit);
+        // 순정 제한속도 미표시 기호는 글자 대신 막대 세 개로 그린다.
+        let dashes = scene.items.iter().filter(|item| {
+            matches!(item, Item::Shape(s) if s.radius == 0.0 && same_ink(s.color, tokens::speed_limit::C3.ink))
+        }).count() == 3;
         // 표지판의 숫자와, 그 위에 적는 `CAM`과 `+11`.
         let lines = self.sight.read_lines().into_iter();
         let (digits, labels): (Vec<Line>, Vec<Line>) =
             lines.partition(|line| line.text.chars().all(|c| c.is_ascii_digit()));
+        let digits: String =
+            if dashes { "---".into() } else { digits.into_iter().map(|line| line.text).collect() };
         let limit = SpeedLimit::of(&now.navigation.speed_limits).filter(|_| !digits.is_empty());
-        let digits: String = digits.into_iter().map(|line| line.text).collect();
         // 넘으면 넘은 만큼을 적는다. 사라지는 중인 것은 이미 넘지 않은 것이다.
         let red = labels.iter().any(|line| line.text.contains('+') && line.color.a > 0.5);
         out.insert(

@@ -429,7 +429,7 @@ export interface paths {
          *     2: a scene, as `[u32 number][u8 facts][u32 length][values][MP4 fragment]`.
          *     3: values alone, as `[u32 number][u8 facts][values]`, without a camera or while the
          *     link is too slow for every picture.
-         *     Fact 1 is a key picture and fact 2 the wide camera. Numbers only rise until the
+         *     Fact 1 is a key picture, fact 2 the wide and fact 4 the driver camera. Numbers only rise until the
          *     camera starts again, and the video time is the number divided by 20.
          */
         get: operations["road_video"];
@@ -1307,7 +1307,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
+        /** Submit the same versioned change over a connection that rejects PATCH. */
+        post: operations["post_setting"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7139,6 +7140,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SettingUnitImport"];
+                };
+            };
+            /** @description Request failed */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_setting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingPatch"];
+            };
+        };
+        responses: {
+            /** @description Re-read setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedSetting"];
+                };
+            };
+            /** @description Stale version. Read the snapshot again. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Request failed */

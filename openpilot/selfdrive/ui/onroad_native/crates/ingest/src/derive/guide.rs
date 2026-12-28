@@ -48,13 +48,12 @@ fn road_limit(frame: &Frame, external: bool) -> f32 {
     if external || external_speed {
         return man.road_kph as f32;
     }
-    // carrotMan retains a previous road limit (initially 30) when the cluster clears it.
-    let kph = frame.msg.car.speed_limit;
-    if frame.this_drive(S::CarState) && frame.link.healthy(S::CarState) && kph > 0.0 && kph < 255.0 {
-        kph
-    } else {
-        0.0
+    if !frame.this_drive(S::CarState) || !frame.link.healthy(S::CarState) {
+        return 0.0;
     }
+    // 순정 계기판의 ---는 음수로 구분한다. carrotMan에는 이전 값이나 기본값 30이 남는다.
+    let kph = frame.msg.car.speed_limit;
+    if kph > 0.0 && kph < 255.0 { kph } else { -1.0 }
 }
 
 /// 길 이름만. `carrot_serv.py`는 이름 뒤에 개발용 글(`60,turn,left`, `route=54.3`)을 붙여 보낸다.

@@ -72,9 +72,21 @@ impl SpeedLimit {
     pub fn draw(&mut self, ui: &Ui<'_>, layout: &Layout, p: &mut Painter<'_>) {
         let Some((limit, center)) = resolve(ui, layout) else { return };
         let t = speed_limit::get(ui.device);
-        let shown = round(ui.speed(limit.kph as f32));
+        Self::draw_plate(ui, p, center);
+        let Some(kph) = limit.kph else {
+            // 숫자가 사라진 프레임부터 과속 상태와 사라지는 중인 배지도 지운다.
+            *self = Self::default();
+            // C4에서는 8×4 픽셀 막대 세 개를 3픽셀씩 띄워 가운데에 맞춘다.
+            let half = (t.radius * 0.07).round();
+            let step = (t.radius * 0.38).round();
+            for x in [center.x - step, center.x, center.x + step] {
+                p.fill_rect(Rect::new(x - 2.0 * half, center.y - half, 4.0 * half, 2.0 * half), t.ink);
+            }
+            return;
+        };
+        let shown = round(ui.speed(kph as f32));
         let over = self.over.follow(shown, ui.speed(ui.now.car.speed_kph), t.over, ui.time);
-        self.draw_sign(ui, p, shown, center);
+        self.draw_number(ui, p, shown, center);
         if ui.is_c3() {
             let at = Point::new(center.x, center.y - t.radius * t.label_lift);
             self.draw_label(ui, p, shown, over, limit.camera, at);
@@ -111,7 +123,7 @@ impl SpeedLimit {
         }
     }
 
-    fn draw_sign(&mut self, ui: &Ui<'_>, p: &mut Painter<'_>, limit: i32, center: Point) {
+    fn draw_plate(ui: &Ui<'_>, p: &mut Painter<'_>, center: Point) {
         let t = speed_limit::get(ui.device);
         let (r, face) = (t.radius, ui.ink(t.face));
         let plate = Rect::new(center.x - r, center.y - r, r * 2.0, r * 2.0);
@@ -119,6 +131,11 @@ impl SpeedLimit {
         p.fill_circle(center, r, face);
         p.fill_circle(center, r * t.ring_outer, t.ring);
         p.fill_circle(center, r * t.ring_inner, face);
+    }
+
+    fn draw_number(&mut self, ui: &Ui<'_>, p: &mut Painter<'_>, limit: i32, center: Point) {
+        let t = speed_limit::get(ui.device);
+        let r = t.radius;
         let mut digits = ArrayString::<12>::new();
         if write!(digits, "{limit}").is_err() {
             return;
@@ -140,6 +157,7 @@ mod tests {
     use crate::layout::Memory;
     use crate::ui::testing::{fonts, ui};
     use model::{Device, SpeedLimits, UiSnapshot};
+    use scene::{Item, Scene};
 
     const MARGIN: f32 = speed_limit::C3.over;
 
@@ -170,6 +188,35 @@ mod tests {
     }
 
     #[test]
+    fn dashes_clear_camera_and_overspeed_before_the_same_limit_returns() {
+        let fonts = fonts();
+        for device in [Device::C3, Device::C4] {
+            let mut sign = SpeedLimit::default();
+            let mut draw = |time, speed, camera, road| {
+                let mut now = UiSnapshot::default();
+                now.car.speed_kph = speed;
+                now.navigation.speed_limits =
+                    SpeedLimits { camera_kph: camera, camera_kind: 1, road_kph: road };
+                let ui = ui(&now, device, time, &fonts);
+                let layout = Layout::new(&ui, &mut Memory::default());
+                let mut scene = Scene::default();
+                sign.draw(&ui, &layout, &mut Painter::new(&mut scene));
+                (sign.over.on, scene.items)
+            };
+            assert!(draw(0.0, 55.0, 50.0, -1.0).0);
+            let (over, items) = draw(0.05, 55.0, 0.0, -1.0);
+            assert!(!over);
+            assert!(!items.iter().any(|item| matches!(item, Item::Text(_))));
+            let ink = speed_limit::get(device).ink;
+            let bars = items.iter().filter(|item| matches!(item, Item::Shape(s) if s.color == ink));
+            assert_eq!(bars.count(), 3);
+            let (over, items) = draw(0.1, 51.0, 0.0, 50.0);
+            assert!(!over);
+            assert_eq!(items.iter().filter(|item| matches!(item, Item::Text(_))).count(), 1);
+        }
+    }
+
+    #[test]
     fn both_devices_show_the_same_limit() {
         let fonts = fonts();
         let limit = |limits: SpeedLimits, device| {
@@ -181,8 +228,10 @@ mod tests {
         };
         for device in [Device::C3, Device::C4] {
             let camera = SpeedLimits { camera_kph: 60.0, camera_kind: 1, road_kph: 80.0 };
-            assert_eq!(limit(camera, device), Some((60, true)));
-            assert_eq!(limit(SpeedLimits { camera_kph: 0.0, ..camera }, device), Some((80, false)));
+            assert_eq!(limit(camera, device), Some((Some(60), true)));
+            let road = SpeedLimits { camera_kph: 0.0, ..camera };
+            assert_eq!(limit(road, device), Some((Some(80), false)));
+            assert_eq!(limit(SpeedLimits { road_kph: -1.0, ..road }, device), Some((None, false)));
             assert_eq!(limit(SpeedLimits::default(), device), None);
         }
     }

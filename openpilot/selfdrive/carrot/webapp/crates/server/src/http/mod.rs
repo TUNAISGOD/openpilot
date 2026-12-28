@@ -233,7 +233,32 @@ async fn response_headers(mut request: Request, next: Next) -> Response {
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     let id = RequestId(SEQUENCE.fetch_add(1, Ordering::Relaxed));
     request.extensions_mut().insert(id);
+    // Outside the access guard so rejected requests are reported once as well.
+    let setting = (request.uri().path() == SETTING_VALUE).then(|| {
+        (
+            request.method().clone(),
+            request.headers().contains_key(header::ORIGIN),
+            request.headers().get(header::HOST).cloned(),
+        )
+    });
     let mut response = next.run(request).await;
+    if let Some((method, has_origin, host)) = setting
+        && response.status() != StatusCode::OK
+    {
+        let host = host
+            .as_ref()
+            .and_then(|h| h.to_str().ok())
+            .filter(|h| {
+                h.len() <= 255
+                    && h.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b))
+            })
+            .unwrap_or("-");
+        eprintln!(
+            "{SETTING_VALUE} method={method} status={} has_origin={has_origin} host={host}",
+            response.status().as_u16()
+        );
+    }
     response
         .headers_mut()
         .entry(header::CACHE_CONTROL)
@@ -471,6 +496,7 @@ routes!(
     post SETTINGS_BASELINE => save_settings_baseline: Maintenance,
     patch SETTINGS_FAVORITES => set_setting_favorite: Maintenance,
     patch SETTING_VALUE => update_setting: Maintenance,
+    post SETTING_VALUE => post_setting: Maintenance,
     patch SETTING_UNIT => update_setting_unit: Maintenance,
     post UNIT_IMPORT => import_setting_units: Maintenance,
     get WEB_SETTINGS => read_preferences: Read,

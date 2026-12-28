@@ -152,19 +152,63 @@ test('caller cancellation and deadlines both release a pending guide reader', as
   assert.equal(cancelled, 2);
 });
 
-test('HTTP status survives an absent or malformed error body and lost writes never retry', async t => {
+test('HTTP status survives an absent or malformed error body without retrying rejected writes', async t => {
   const responses = [
     new Response(null, { status: 409 }),
     new Response('{', { status: 403, headers: { 'content-type': 'application/problem+json' } }),
-    new Response('unavailable', { status: 503 }), undefined,
+    new Response(null, { status: 400 }), new Response('unavailable', { status: 503 }),
+    new Response('{', { headers: { 'content-type': 'application/json' } }),
   ];
-  const fetch = intercept(t, () => {
-    const response = responses.shift();
-    if (!response) throw new TypeError('disconnected');
-    return response;
+  const fetch = intercept(t, () => responses.shift());
+  for (const expected of ['conflict', 'failed', 'failed', 'unknown', 'unknown'])
+    assert.equal(await updateSetting(patch), expected);
+  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[1].method), Array(5).fill('PATCH'));
+});
+
+for (const status of ['network', 405, 501, 502]) {
+  test(`PATCH ${status} retries the original version and value once via POST`, async t => {
+    const fetch = intercept(t, (_url, init) => {
+      if (init.method === 'POST') return Response.json(saved);
+      if (status === 'network') throw new TypeError('disconnected');
+      return new Response(null, { status });
+    });
+    const timer = t.mock.method(globalThis, 'setTimeout');
+    const input = { ...patch };
+    const pending = updateSetting(input);
+    input.expected_version = 'different';
+    input.value = 99;
+    assert.deepEqual(await pending, saved);
+    assert.deepEqual(timer.mock.calls.map(c => c.arguments[1]), [15_000, 15_000]);
+    assert.deepEqual(fetch.mock.calls.map(({ arguments: [url, init] }) =>
+      [url.pathname, init.method, init.body]), ['PATCH', 'POST'].map(method =>
+      ['/api/v1/settings/value', method, JSON.stringify(patch)]));
   });
-  for (const expected of ['conflict', 'failed', 'unknown', 'unknown']) assert.equal(await updateSetting(patch), expected);
-  assert.equal(fetch.mock.callCount(), 4);
+}
+
+test('a POST conflict, rejection, invalid receipt or network failure ends the change', async t => {
+  const responses = [
+    new Response(null, { status: 409 }), new Response(null, { status: 400 }),
+    new Response(null, { status: 403 }), Response.json({ ...saved, version: patch.expected_version }),
+  ];
+  const fetch = intercept(t, (_url, init) => {
+    if (init.method === 'PATCH') return new Response(null, { status: 405 });
+    if (!responses.length) throw new TypeError('disconnected');
+    return responses.shift();
+  });
+  for (const expected of ['conflict', 'failed', 'failed', 'unknown', 'unknown'])
+    assert.equal(await updateSetting(patch), expected);
+  assert.deepEqual(fetch.mock.calls.map(c => c.arguments[1].method), Array(5).fill(['PATCH', 'POST']).flat());
+});
+
+test('a PATCH timeout never submits a second request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = intercept(t, (_url, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const pending = updateSetting(patch);
+  t.mock.timers.tick(15_000);
+  assert.equal(await pending, 'unknown');
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test('only a matching problem envelope exposes the partial result and request ID', async t => {

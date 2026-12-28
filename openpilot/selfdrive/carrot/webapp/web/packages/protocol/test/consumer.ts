@@ -56,7 +56,7 @@ function checkRequests(body: GitChange) {
   apiBlob('/api/v1/device/guide/{page}', { path: { page: '1' } });
   // @ts-expect-error Profile lookup needs an ID.
   apiJson('get', '/api/v1/settings/profiles/{id}', {});
-  // @ts-expect-error The settings value endpoint does not accept POST.
+  // @ts-expect-error The POST fallback requires the same versioned request body as PATCH.
   apiJson('post', '/api/v1/settings/value', {});
   // @ts-expect-error A write requires the corresponding request body.
   apiJson('patch', '/api/v1/settings/value', {});

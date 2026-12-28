@@ -1085,7 +1085,7 @@
       "get": {
         "tags": [],
         "summary": "Text messages are RoadVideoEvent. The browser answers every message with an\nempty one, which is how a slow or lost browser is noticed.",
-        "description": "Binary messages start with their kind. Numbers are little endian.\n1: a new format, as the length of its media type, the type and the MP4 initialization.\n2: a scene, as `[u32 number][u8 facts][u32 length][values][MP4 fragment]`.\n3: values alone, as `[u32 number][u8 facts][values]`, without a camera or while the\nlink is too slow for every picture.\nFact 1 is a key picture and fact 2 the wide camera. Numbers only rise until the\ncamera starts again, and the video time is the number divided by 20.",
+        "description": "Binary messages start with their kind. Numbers are little endian.\n1: a new format, as the length of its media type, the type and the MP4 initialization.\n2: a scene, as `[u32 number][u8 facts][u32 length][values][MP4 fragment]`.\n3: values alone, as `[u32 number][u8 facts][values]`, without a camera or while the\nlink is too slow for every picture.\nFact 1 is a key picture, fact 2 the wide and fact 4 the driver camera. Numbers only rise until the\ncamera starts again, and the video time is the number divided by 20.",
         "operationId": "road_video",
         "responses": {
           "101": {
@@ -3742,6 +3742,53 @@
       }
     },
     "/api/v1/settings/value": {
+      "post": {
+        "tags": [],
+        "summary": "Submit the same versioned change over a connection that rejects PATCH.",
+        "operationId": "post_setting",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Re-read setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedSetting"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale version. Read the snapshot again.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
       "patch": {
         "tags": [],
         "summary": "Replace one versioned catalog setting and return its verified stored value.",

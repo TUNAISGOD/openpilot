@@ -46,28 +46,46 @@ fn sign(bench: &mut Bench) -> Option<SpeedLimit> {
 }
 
 #[test]
-fn stock_limit_clears_even_when_carrot_man_keeps_its_default_or_last_road() {
+fn stock_dashes_replace_carrot_mans_default_or_last_road() {
     let mut bench = Bench::driving();
+    let dashes = Some(SpeedLimit { kph: None, camera: false });
     bench.send(Service::CarrotMan, |e| e.init_carrot_man().set_n_road_limit_speed(30));
+    assert_eq!(sign(&mut bench), dashes);
+    bench.car_state(|mut car| car.set_speed_limit(60.0));
+    assert_eq!(sign(&mut bench), Some(SpeedLimit { kph: Some(60), camera: false }));
+    bench.send(Service::CarrotMan, |e| e.init_carrot_man().set_n_road_limit_speed(60));
+    for speed in [0.0, 255.0, 256.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        bench.car_state(|mut car| car.set_speed_limit(speed));
+        let limits = &bench.next().navigation.speed_limits;
+        assert_eq!(limits.road_kph, -1.0);
+        assert_eq!(SpeedLimit::of(limits), dashes);
+    }
+    bench.car_state(|mut car| car.set_speed_limit(60.0));
+    assert_eq!(sign(&mut bench), Some(SpeedLimit { kph: Some(60), camera: false }));
+}
+
+#[test]
+fn stock_sign_requires_a_healthy_car_state_from_this_drive() {
+    let mut bench = Bench::new();
     assert_eq!(sign(&mut bench), None);
     bench.car_state(|mut car| car.set_speed_limit(60.0));
-    assert_eq!(sign(&mut bench), Some(SpeedLimit { kph: 60, camera: false }));
-    bench.send(Service::CarrotMan, |e| e.init_carrot_man().set_n_road_limit_speed(60));
-    for speed in [0.0, 255.0, 256.0, -1.0, f32::NAN, f32::INFINITY] {
-        bench.car_state(|mut car| car.set_speed_limit(speed));
-        assert_eq!(sign(&mut bench), None);
-    }
+    bench.after(1_000_000);
+    bench.start();
+    assert_eq!(sign(&mut bench), None); // Still fresh, but from before this drive.
     bench.send_marked(Service::CarState, false, |e| e.init_car_state().set_speed_limit(60.0));
     assert_eq!(sign(&mut bench), None);
-    bench.car_state(|mut car| car.set_speed_limit(60.0));
-    assert_eq!(sign(&mut bench), Some(SpeedLimit { kph: 60, camera: false }));
-    assert_eq!(sign(&mut bench), None); // CarState timed out.
+    for speed in [60.0, 0.0] {
+        bench.car_state(|mut car| car.set_speed_limit(speed));
+        assert!(sign(&mut bench).is_some());
+        assert_eq!(sign(&mut bench), None); // CarState timed out.
+    }
 }
 
 #[test]
 fn external_road_limit_works_with_a_phone_a_route_or_speed_only_waze() {
     let mut bench = Bench::driving();
-    let road = Some(SpeedLimit { kph: 80, camera: false });
+    let road = Some(SpeedLimit { kph: Some(80), camera: false });
+    let dashes = Some(SpeedLimit { kph: None, camera: false });
     bench.send(Service::CarrotMan, |e| e.init_carrot_man().set_n_road_limit_speed(80));
     navi(&mut bench, 1, &[]);
     assert_eq!(sign(&mut bench), road);
@@ -84,14 +102,15 @@ fn external_road_limit_works_with_a_phone_a_route_or_speed_only_waze() {
     }
     bench.after(1_000_000_000);
     bench.car_state(|mut car| car.set_speed_limit(0.0));
-    assert_eq!(sign(&mut bench), None);
+    assert_eq!(sign(&mut bench), dashes);
     for active in [0, 4, 5, 6] {
+        bench.car_state(|mut car| car.set_speed_limit(0.0));
         bench.send(Service::CarrotMan, |e| {
             let mut man = e.init_carrot_man();
             man.set_n_road_limit_speed(80);
             man.set_active_carrot(active);
         });
-        assert_eq!(sign(&mut bench), None);
+        assert_eq!(sign(&mut bench), dashes);
     }
 }
 
@@ -99,11 +118,12 @@ fn external_road_limit_works_with_a_phone_a_route_or_speed_only_waze() {
 fn cameras_still_take_priority_but_speed_bumps_are_not_limits() {
     let mut bench = Bench::driving();
     for (remote, kind, expected) in [
-        ("", 1, Some(SpeedLimit { kph: 50, camera: true })),
-        ("phone", 1, Some(SpeedLimit { kph: 50, camera: true })),
-        ("phone", 22, Some(SpeedLimit { kph: 80, camera: false })),
-        ("", 22, None),
+        ("", 1, Some(SpeedLimit { kph: Some(50), camera: true })),
+        ("phone", 1, Some(SpeedLimit { kph: Some(50), camera: true })),
+        ("phone", 22, Some(SpeedLimit { kph: Some(80), camera: false })),
+        ("", 22, Some(SpeedLimit { kph: None, camera: false })),
     ] {
+        bench.car_state(|mut car| car.set_speed_limit(0.0));
         bench.send(Service::CarrotMan, |e| {
             let mut man = e.init_carrot_man();
             man.set_remote(remote);

@@ -60,6 +60,55 @@ fn history(query: &str) -> Request {
 }
 
 #[tokio::test]
+async fn setting_post_shares_the_patch_origin_guard_and_version_lock() {
+    use crate::http::CAPABILITIES;
+
+    let root = std::env::temp_dir().join(format!("cw-post-{}", getrandom::u64().unwrap()));
+    let dir = root.join("d");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(KEY), "37").unwrap();
+    fs::write(dir.join("CarName"), "KIA EXAMPLE").unwrap();
+    let app = host(&root, true);
+    let caps = send(&app, request(Method::GET, CAPABILITIES), StatusCode::OK).await;
+    let features = caps["supported_features"].as_array().unwrap();
+    for name in ["update_setting", "post_setting"] {
+        assert_eq!(features.iter().filter(|v| *v == name).count(), 1);
+    }
+    let snapshot = send(&app, request(Method::GET, SETTINGS), StatusCode::OK).await;
+    let mut version = snapshot["versions"][KEY].clone();
+    for (method, value) in [(Method::PATCH, 38), (Method::POST, 39)] {
+        let write = |method| {
+            let body = json!({"name":KEY,"value":value,"expected_version":version});
+            let mut req = change(SETTING_VALUE, body);
+            *req.method_mut() = method;
+            req
+        };
+        let mut missing = write(method.clone());
+        missing.headers_mut().remove(header::ORIGIN);
+        send(&app, missing, StatusCode::FORBIDDEN).await;
+        let mut foreign = write(method.clone());
+        foreign
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static(OTHER));
+        send(&app, foreign, StatusCode::FORBIDDEN).await;
+        let saved = send(&app, write(method), StatusCode::OK).await;
+        assert_eq!(saved["value"], value);
+        assert_ne!(saved["version"], version);
+        // A dropped PATCH response must not allow a second write via POST.
+        send(&app, write(Method::POST), StatusCode::CONFLICT).await;
+        let after = send(&app, request(Method::GET, SETTINGS), StatusCode::OK).await;
+        assert_eq!(after["versions"][KEY], saved["version"]);
+        assert_eq!(
+            fs::read_to_string(dir.join(KEY)).unwrap(),
+            value.to_string()
+        );
+        version = saved["version"].clone();
+    }
+    assert_eq!(send(&app, history(""), StatusCode::OK).await["total"], 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn compare_actual_differences_and_keep_history_after_reverting() {
     let root = std::env::temp_dir().join(format!("cw-audit-{}", getrandom::u64().unwrap()));
     let dir = root.join("d");

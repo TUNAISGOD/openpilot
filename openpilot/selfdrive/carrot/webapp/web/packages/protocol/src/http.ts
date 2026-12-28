@@ -133,7 +133,7 @@ async function request<T>(method: Method, route: keyof paths, options: RequestOp
   });
 }
 
-/** One request, including body consumption. A missing reply never authorizes replaying a change. */
+/** A single exchange, including body consumption. Only a versioned operation can decide to retry. */
 export async function exchange<T>(method: Method, url: URL,
   options: Pick<RequestOptions, 'signal' | 'timeoutMs' | 'body'>, decode: Decoder<T>) {
   const controller = new AbortController();

@@ -36,6 +36,7 @@ const PREVIEW: &[&str] = &[
     "save_settings_baseline",
     "set_setting_favorite",
     "update_setting",
+    "post_setting",
     "update_setting_unit",
     "import_setting_units",
     "update_preferences",
@@ -223,6 +224,7 @@ fn check_capabilities(caps: &Capabilities, build: &str, mode: Mode) -> io::Resul
         Mode::ReadOnly => {}
         Mode::Brightness => {
             allowed.insert("update_setting");
+            allowed.insert("post_setting");
         }
         Mode::Preview { live, companion } => {
             allowed.extend(PREVIEW);
