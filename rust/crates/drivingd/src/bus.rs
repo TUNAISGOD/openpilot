@@ -266,11 +266,12 @@ pub fn nav_lane(state: &State) -> Result<Option<NavLane>, Error> {
     if !navi_on_route(navi)? {
         return Ok(None);
     }
-    current_lane(
+    Ok(current_lane(
         navi,
         topic.log_mono_time,
         crate::clock::monotonic() - topic.receive_time,
-    )
+    )?
+    .filter(|lane| lane.current > 0))
 }
 
 /// Keep the model and the desire helper on the same visible lane guidance.
@@ -289,10 +290,17 @@ pub(crate) fn current_lane(
         return Ok(None);
     }
     let count = i64::from(lane.get_count());
-    let current = i64::from(lane.get_current_lane());
-    if !(1..=count).contains(&current) {
+    if count <= 0 {
         return Ok(None);
     }
+    // A visible TMAP count can be valid before it has located us. Do not
+    // supply a direction to the model or desire helper in that interval.
+    let current = i64::from(lane.get_current_lane());
+    let current = if (1..=count).contains(&current) {
+        current
+    } else {
+        0
+    };
     let available = lane.get_available()?;
     Ok(Some(NavLane {
         count,

@@ -143,6 +143,8 @@ pub struct CurveOutput {
     pub route_active: bool,
     pub route_state: u8,
     pub target_speed: f64,
+    #[serde(default)]
+    pub ramp_target_speed: f64,
     pub is_ramp: bool,
     pub road_allowed: bool,
     pub junction_type: u8,
@@ -163,6 +165,8 @@ pub struct CurveState {
     pub route_active: bool,
     pub path_index: Option<u8>,
     pub segment_timestamp: u64,
+    // Never substitute a heartbeat for the actual segment reception time.
+    pub(super) heartbeat: u64,
     pub proshort_timestamp: u64,
     pub proshort_4b7_timestamp: u64,
     pub ramp_timestamp: u64,
@@ -188,6 +192,7 @@ impl Default for CurveState {
             route_active: false,
             path_index: None,
             segment_timestamp: 0,
+            heartbeat: 0,
             proshort_timestamp: 0,
             proshort_4b7_timestamp: 0,
             ramp_timestamp: 0,
@@ -328,6 +333,7 @@ impl CurveState {
         // A gap between ticks can hide an expiry even if the path ID is reused.
         self.expire_route(timestamp);
         self.segment_timestamp = timestamp;
+        self.heartbeat = 0;
         let mut route = segment.route;
         let path_index = segment.path;
         if matches!(path_index, 0 | 63) && matches!(route, 0 | 1) {
@@ -368,7 +374,7 @@ impl CurveState {
     }
 
     pub fn expire_route(&mut self, last_update: u64) {
-        let age = i128::from(last_update) - i128::from(self.segment_timestamp);
+        let age = i128::from(last_update) - i128::from(self.segment_timestamp.max(self.heartbeat));
         if matches!(self.route_state, 0 | 1) && !(0..=ROUTE_TIMEOUT_NS).contains(&age) {
             self.route_state = 3;
             self.route_active = false;
@@ -684,6 +690,24 @@ impl CurveState {
                 .find_map(|j| matches!(j.side, 1 | 2).then_some(j.side))
                 .unwrap_or(0);
             let ramp_ready = self.config.ramp_control && matches!(frw_info, 1..=4);
+            // Route drive validates its own indicator onset and map match.
+            // Keep the curve available through that independent latch without
+            // arming the legacy curve control or applying its pre-arm floor.
+            if ramp_ready && self.route_active && expected_exit_side == 2 {
+                out.ramp_target_speed = self
+                    .ramp_curves
+                    .iter()
+                    .filter(|c| c.speed < 250.)
+                    .map(|c| {
+                        let target = self.config.target_speed(c.speed);
+                        (
+                            self.config.preview_speed(c.target - total_distance, target),
+                            target,
+                        )
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or(0., |(_, target)| target);
+            }
             // The driver signalled the exit side now or within the latch window.
             let ramp_armed =
                 ramp_ready && signalled_side != 0 && signalled_side == expected_exit_side;
@@ -866,6 +890,8 @@ mod tests {
         // Matching right blinker -> ramp armed with the real curve speed
         let out_right = state.update_outputs(0.0, Some(&hda), 300, 400, [false, true]);
         assert!(out_right.is_ramp);
+        assert!(out_none.ramp_target_speed > 0.);
+        assert_eq!(out_none.ramp_target_speed, out_right.target_speed);
         assert!(out_right.speed > 0.0 && out_right.speed < PRE_ARM_FLOOR_KPH);
 
         // The web can hide this same physical exit across a route boundary.

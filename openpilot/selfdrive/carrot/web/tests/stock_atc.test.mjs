@@ -12,8 +12,8 @@ test("stock ATC controls are opt-in and in the vNAVI category", () => {
   const catalog = JSON.parse(raw);
   for (const [key, min, max, initial] of [
     ["TunaStockAtcMode", 0, 3, 0],
-    ["VehicleNaviAtcTurnSpeed", 10, 60, 20],
-    ["VehicleNaviAtcTurnEnd", 0, 10, 6],
+    ["VehicleNaviAtcTurnSpeed", 10, 60, 25],
+    ["VehicleNaviAtcTurnEnd", 0, 10, 2],
   ]) {
     const p = catalog.params.filter((item) => item.name === key);
     assert.equal(p.length, 1);

@@ -96,6 +96,7 @@ pub fn run(config: Config) -> Result<(), Error> {
         "navInstruction",
         "carrotNavi",
         "mapRenderState",
+        "nooAux",
     ];
     let mut sub = SubMaster::for_runtime(&topics, Options::default())?;
     let mut stock_driver = super::bus::StockDriver::default();

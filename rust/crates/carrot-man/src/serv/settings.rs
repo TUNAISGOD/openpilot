@@ -13,10 +13,10 @@ const fn default_camera_end() -> f64 {
     7.0
 }
 const fn default_stock_turn_speed() -> f64 {
-    20.
+    25.
 }
 const fn default_stock_turn_end() -> f64 {
-    6.
+    2.
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -242,13 +242,13 @@ mod tests {
                 s.stock_atc_turn_end,
             )
         };
-        assert_eq!(read(), (0, 20., 6.));
+        assert_eq!(read(), (0, 25., 2.));
         for (mode, speed, end, expected) in [
             ("1", "10", "0", (1, 10., 0.)),
             ("2", "60", "10", (2, 60., 10.)),
-            ("3", "9", "11", (3, 20., 6.)),
-            ("4", "61", "4", (0, 20., 4.)),
-            ("-1", "30", "bad", (0, 30., 6.)),
+            ("3", "9", "11", (3, 25., 2.)),
+            ("4", "61", "4", (0, 25., 4.)),
+            ("-1", "30", "bad", (0, 30., 2.)),
         ] {
             params.put("TunaStockAtcMode", mode.as_bytes()).unwrap();
             params

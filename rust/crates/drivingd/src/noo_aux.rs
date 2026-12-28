@@ -24,6 +24,7 @@
 //! the bonnet and a long stop.  Within [`NEAR_LINE_M`] a farther line cannot replace it before
 //! the car has passed it.  plannerd's NOO stop (`noo_signal_stop.rs`, NooSignalStop)
 //! reads this.
+pub mod lane;
 use crate::{noo, Error};
 use openpilot_cereal::log_capnp::event;
 use openpilot_modeld::prediction::NOO_AUX_LEN;
@@ -140,6 +141,7 @@ pub struct Output {
     pub map_lanes: [i8; 2],
     /// Completed lane changes this drive, left negative.
     pub lane_changes: i16,
+    pub position: lane::Position,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -178,10 +180,31 @@ impl Filter {
         self.turn_at = now;
     }
 
-    /// TMAP's lane count and lane (`carrotNavi.laneCurrent`), 0 unknown.
+    pub fn update_lane_source(&mut self, inputs: &noo::Inputs, stock_count: u8) {
+        let lanes = inputs
+            .navi
+            .as_ref()
+            .and_then(|n| n.lanes.as_ref())
+            .filter(|l| l.count > 0);
+        let stock = if (1..=8).contains(&stock_count) {
+            stock_count
+        } else {
+            0
+        };
+        self.set_map_lanes(
+            lanes.map_or(i64::from(stock), |l| l.count),
+            lanes.map_or(0, |l| l.current),
+        );
+    }
+
+    /// TMAP count (stock fallback) and TMAP current lane, 0 unknown.
     pub fn set_map_lanes(&mut self, count: i64, current: i64) {
         let c = |x: i64| i8::try_from(x.clamp(0, 20)).unwrap_or(0);
         self.map_lanes = [c(count), c(current)];
+    }
+
+    pub fn map_lanes(&self) -> [i8; 2] {
+        self.map_lanes
     }
 
     /// The desire helper's lane change state (`laneChangeState` 2 starting, 3 finishing)
@@ -424,6 +447,7 @@ impl Filter {
             },
             map_lanes: self.map_lanes,
             lane_changes: self.lane_changes,
+            position: lane::Position::default(),
         }
     }
 }
@@ -439,7 +463,7 @@ pub fn boot_ns() -> u64 {
 
 /// The `nooAux` event (cereal `Custom.NooAux`).
 pub fn message(
-    aux: &[f32; NOO_AUX_LEN],
+    aux: &[f32],
     out: &Output,
     frame_id: u32,
     mono_ns: u64,
@@ -452,7 +476,7 @@ pub fn message(
     let mut m = event.init_noo_aux();
     m.set_version(0);
     m.set_frame_id(frame_id);
-    let mut raw = m.reborrow().init_raw(NOO_AUX_LEN as u32);
+    let mut raw = m.reborrow().init_raw(aux.len() as u32);
     for (i, &x) in aux.iter().enumerate() {
         raw.set(i as u32, x);
     }
@@ -479,9 +503,22 @@ pub fn message(
     for (i, &x) in out.line_probs.iter().enumerate() {
         lp.set(i as u32, x);
     }
-    m.set_lane_index(out.lane);
-    m.set_lane_index_source(out.lane_source);
-    m.set_lane_index_age(out.lane_age_s as f32);
+    let lane = out.position;
+    m.set_lane_valid(lane.valid);
+    m.set_lane_confidence(lane.confidence as u8);
+    m.set_leftmost_confirmed(lane.leftmost);
+    m.set_rightmost_confirmed(lane.rightmost);
+    m.set_dedicated_exit_lane(lane.dedicated_exit);
+    m.set_exit_signal_epoch(lane.exit_signal_epoch);
+    if lane.valid {
+        m.set_lane_index(lane.index);
+        m.set_lane_index_source(if lane.index > 0 { 4 } else { 0 });
+        m.set_lane_index_age(if lane.index > 0 { 0. } else { f32::NAN });
+    } else {
+        m.set_lane_index(out.lane);
+        m.set_lane_index_source(out.lane_source);
+        m.set_lane_index_age(out.lane_age_s as f32);
+    }
     m.set_map_lane_count(out.map_lanes[0]);
     m.set_map_lane(out.map_lanes[1]);
     m.set_lane_changes(out.lane_changes);
@@ -837,6 +874,59 @@ mod tests {
         assert_eq!((f.lane, f.lane_changes), (2, 0));
         let out = f.update(&frame, 0., 0.5);
         assert_eq!((out.lane, out.lane_source), (0, 0));
+    }
+
+    #[test]
+    fn external_count_has_priority_and_a_lane_only_frame_is_not_a_signal() {
+        let mut f = Filter::default();
+        let mut inputs = noo::Inputs {
+            navi: None,
+            recog: None,
+        };
+        f.update_lane_source(&inputs, 9);
+        assert_eq!(f.map_lanes(), [0, 0]);
+        f.update_lane_source(&inputs, 4);
+        assert_eq!(f.map_lanes(), [4, 0]);
+        inputs.navi = Some(noo::Navi {
+            lanes: Some(noo::Lanes {
+                count: 3,
+                current: 0,
+                on_route: vec![],
+            }),
+            ..Default::default()
+        });
+        f.update_lane_source(&inputs, 4);
+        assert_eq!(f.map_lanes(), [3, 0]);
+        let out = Output {
+            map_lanes: f.map_lanes(),
+            position: lane::Position {
+                index: 3,
+                confidence: lane::Confidence::Confirmed,
+                valid: true,
+                rightmost: true,
+                exit_signal_epoch: 42,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bytes = message(&[], &out, 1, 99, 100).unwrap();
+        let m = capnp::serialize::read_message(bytes.as_slice(), Default::default()).unwrap();
+        let e = m.get_root::<event::Reader>().unwrap();
+        assert!(!e.get_valid());
+        let event::NooAux(Ok(aux)) = e.which().unwrap() else {
+            panic!()
+        };
+        assert!(aux.get_lane_valid() && aux.get_rightmost_confirmed());
+        assert_eq!(aux.get_raw().unwrap().len(), 0);
+        assert_eq!(
+            (
+                aux.get_map_lane_count(),
+                aux.get_lane_index(),
+                aux.get_lane_confidence()
+            ),
+            (3, 3, 2)
+        );
+        assert_eq!(aux.get_exit_signal_epoch(), 42);
     }
 
     #[test]

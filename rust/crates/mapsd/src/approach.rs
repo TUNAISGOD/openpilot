@@ -59,21 +59,19 @@ impl Observation {
             || car.get_can_timeout()
             || car.get_gear_shifter() != Ok(car_state::GearShifter::Drive)
             || car.get_standstill()
-            || car.get_brake_pressed()
-            || car.get_gas_pressed()
             || car.get_vehicle_navi_map_turn_side() != 0
             || car.get_vehicle_navi_junction_type() != 0
             || route.get_status() != 2
             || route.get_turn_side() != 0
             || epoch == 0
             || stamp <= epoch
-            || !(451..=1200).contains(&hint.get_initial_distance())
+            || !(451..=1500).contains(&hint.get_initial_distance())
             || !(1. ..=225.).contains(&distance)
             || last.checked_sub(stamp)? < SECOND / 20
             || now_ns.checked_sub(last)? <= 45 * SECOND
-            || now_ns.checked_sub(stamp)? > 90 * SECOND
+            || now_ns.checked_sub(stamp)? > 360 * SECOND
             || selected.checked_sub(stamp)? < 10 * SECOND
-            || now_ns.checked_sub(selected)? > 45 * SECOND
+            || now_ns.checked_sub(selected)? > 360 * SECOND
         {
             return None;
         }
@@ -86,10 +84,7 @@ impl Observation {
             },
             distance,
         };
-        if !candidate.driver_allows(
-            [car.get_left_blinker(), car.get_right_blinker()],
-            [false; 2],
-        ) {
+        if !candidate.allows_map(car, None) {
             return None;
         }
         let gps = car.get_vehicle_gps().ok()?;

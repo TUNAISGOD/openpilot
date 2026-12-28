@@ -98,6 +98,41 @@ impl Segment {
     }
 }
 
+impl Input<'_> {
+    fn fresh(&self, stamp: u64) -> bool {
+        stamp != 0
+            && self
+                .last_update
+                .checked_sub(stamp)
+                .is_some_and(|age| age <= 2_000_000_000)
+    }
+
+    pub(crate) fn lane_count(&self) -> u8 {
+        if self.pt_timeout || !self.fresh(self.position_timestamp) {
+            return 0;
+        }
+        self.position
+            .and_then(|p| p.get("MAP_LANE_COUNT"))
+            .and_then(ToPrimitive::to_u8)
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(0)
+    }
+
+    fn route_heartbeat(&self) -> Option<u64> {
+        if self.pt_timeout
+            || !self.fresh(self.hda_timestamp)
+            || !self.fresh(self.position_timestamp)
+        {
+            return None;
+        }
+        let position = self.position?;
+        (position.get("POS_OFFSET")? < &8191.
+            && position.get("POS_RANGE_AVG_SPEED")? < &510.
+            && self.hda?.get("LinkClass")? < &7.)
+            .then_some(self.position_timestamp.min(self.hda_timestamp))
+    }
+}
+
 impl Navigation {
     pub fn profile_allowed(&self, kind: EventType, profile: Profile) -> bool {
         if self.mode == 0 {
@@ -174,7 +209,23 @@ impl Navigation {
                 }
             }
         }
-        let age = i128::from(input.last_update) - i128::from(self.segment_timestamp);
+        // Sparse 4B9 is normal on NX4. Extending a selected path requires
+        // continuous HDA and position data. EV4 does not subscribe to
+        // NEW_MSG_4B4 in parser_inputs.rs, so it has no heartbeat or lane count.
+        if (self.tucson || self.ev4) && self.curve.route_active {
+            if let Some(stamp) = input.route_heartbeat() {
+                let last = self.curve.segment_timestamp.max(self.curve.heartbeat);
+                if stamp > last && stamp - last <= super::curve::ROUTE_TIMEOUT_NS as u64 {
+                    self.curve.heartbeat = stamp;
+                }
+            }
+        }
+        let last = if self.curve.route_active {
+            self.segment_timestamp.max(self.curve.heartbeat)
+        } else {
+            self.segment_timestamp
+        };
+        let age = i128::from(input.last_update) - i128::from(last);
         if self.mode >= 2 && self.route_state == 1 && !(0..=2_000_000_000).contains(&age) {
             self.route_state = 0;
             self.route_path = None;

@@ -1,11 +1,17 @@
 //! The OEM candidate is the authority for a local junction match.
-use openpilot_cereal::car_capnp::car_state::{self, GearShifter};
+use crate::position::NavigationPosition;
+use openpilot_cereal::{
+    car_capnp::car_state::{self, GearShifter},
+    custom_capnp::noo_aux,
+    log_capnp::event,
+};
 
 pub const DISTANCE_TOLERANCE: f64 = 30.;
 pub const MAX_DISTANCE: f64 = 225.;
 pub const MIN_DISTANCE: f64 = 1.;
 pub const MIN_SPEED: f64 = 3.;
-const MAX_AGE_NS: u64 = 45_000_000_000;
+pub const CITY_AGE_NS: u64 = 360_000_000_000;
+pub const RAMP_AGE_NS: u64 = 150_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
@@ -19,6 +25,49 @@ pub struct Turn {
 pub struct Candidate {
     pub turn: Turn,
     pub distance: f64,
+}
+
+/// Model geometry has its own validity bit. Event.valid describes the
+/// optional signal head, which is absent on several deployed models.
+pub fn lane_evidence(event: event::Reader<'_>, now_ns: u64) -> Option<noo_aux::Reader<'_>> {
+    let event::NooAux(Ok(lanes)) = event.which().ok()? else {
+        return None;
+    };
+    (lanes.get_lane_valid() && now_ns.checked_sub(event.get_log_mono_time())? <= 250_000_000)
+        .then_some(lanes)
+}
+
+/// A stopped car can lose its GPS course while retaining fresh coordinates.
+/// Keep only the bearing, never the old position or a different path's course.
+#[derive(Default)]
+pub struct CityCourse(Option<(u64, f64, f64)>);
+
+impl CityCourse {
+    pub fn update(
+        &mut self,
+        epoch: u64,
+        now: f64,
+        fix: Option<NavigationPosition>,
+    ) -> Option<NavigationPosition> {
+        let previous = self
+            .0
+            .take()
+            .filter(|(path, stamp, _)| *path == epoch && (0. ..=60.).contains(&(now - stamp)));
+        if epoch == 0 {
+            return None;
+        }
+        self.0 = previous;
+        let mut fix = fix.filter(|p| (0. ..=2.).contains(&(now - p.fix_time)))?;
+        if (MIN_SPEED..=90.).contains(&fix.speed) && (0. ..=360.).contains(&fix.bearing) {
+            self.0 = Some((epoch, fix.fix_time, fix.bearing));
+        } else if (0. ..MIN_SPEED).contains(&fix.speed) {
+            fix.bearing = previous?.2;
+        } else {
+            self.0 = None;
+            return None;
+        }
+        Some(fix)
+    }
 }
 
 /// Compare the selected 4BF point with the raw zone, even when card has
@@ -56,9 +105,9 @@ impl Candidate {
                 && (route.get_display_status() != 2
                     || selected < turn.epoch
                     || turn.stamp < selected))
-            || !now_ns
+            || now_ns
                 .checked_sub(turn.stamp)
-                .is_some_and(|age| age <= MAX_AGE_NS)
+                .is_none_or(|age| age > if turn.city { CITY_AGE_NS } else { RAMP_AGE_NS })
             || !matches!(turn.side, 1 | 2)
             || !(MIN_DISTANCE..=MAX_DISTANCE).contains(&distance)
         {
@@ -84,9 +133,9 @@ impl Candidate {
             || route.get_display_turn_side() != turn.side
             || route.get_display_turn_mono_time() < selected
             || route.get_display_turn_last_mono_time() < route.get_display_turn_mono_time()
-            || !now_ns
+            || now_ns
                 .checked_sub(route.get_display_turn_last_mono_time())
-                .is_some_and(|age| age <= MAX_AGE_NS)
+                .is_none_or(|age| age > RAMP_AGE_NS)
             || !(1. ..=2_000.).contains(&route.get_display_turn_distance())
             || ramp_distance_conflict(car)
         {
@@ -95,9 +144,45 @@ impl Candidate {
         Some(Self { turn, distance })
     }
 
-    pub fn driver_allows(self, driver: [bool; 2], atc: [bool; 2]) -> bool {
-        let index = usize::from(self.turn.side - 1);
-        !driver[1 - index] && (self.turn.city || driver[index] || (atc[index] && !atc[1 - index]))
+    pub fn allows_map(
+        self,
+        car: car_state::Reader<'_>,
+        lanes: Option<noo_aux::Reader<'_>>,
+    ) -> bool {
+        if self.turn.city {
+            return if self.turn.side == 1 {
+                !car.get_right_blinker()
+            } else {
+                !car.get_left_blinker()
+            };
+        }
+        let epoch = car
+            .get_vehicle_navi_display_route()
+            .get_display_start_mono_time();
+        self.turn.side == 2
+            && !car.get_left_blinker()
+            && !car.get_brake_pressed()
+            && !car.get_gas_pressed()
+            && epoch != 0
+            && lanes.is_some_and(|lane| lane.get_exit_signal_epoch() == epoch)
+    }
+
+    pub fn allows_speed(
+        self,
+        car: car_state::Reader<'_>,
+        lanes: Option<noo_aux::Reader<'_>>,
+    ) -> bool {
+        if car.get_gas_pressed() || car.get_brake_pressed() || !self.allows_map(car, lanes) {
+            return false;
+        }
+        if let Some(lanes) = lanes.filter(|l| self.turn.city && l.get_map_lane_count() >= 2) {
+            return if self.turn.side == 1 {
+                !lanes.get_rightmost_confirmed() || car.get_left_blinker()
+            } else {
+                !lanes.get_leftmost_confirmed() || car.get_right_blinker()
+            };
+        }
+        true
     }
 
     /// Correct the matched map distance with the latest decrement in the
@@ -149,7 +234,7 @@ mod tests {
             ),
             None
         );
-        assert!(Candidate::read(car.reborrow_as_reader(), 46_000_000_000).is_none());
+        assert!(Candidate::read(car.reborrow_as_reader(), CITY_AGE_NS + 102).is_none());
         for status in [3, 1] {
             car.reborrow()
                 .get_vehicle_navi_display_route()
@@ -194,10 +279,10 @@ mod tests {
         car.reborrow()
             .get_vehicle_navi_display_route()
             .set_display_turn_distance(38.);
-        let candidate = Candidate::read(car.reborrow_as_reader(), 200 + MAX_AGE_NS).unwrap();
+        let candidate = Candidate::read(car.reborrow_as_reader(), 200 + RAMP_AGE_NS).unwrap();
         assert_eq!(candidate.distance, 8.);
         assert_eq!(candidate.turn.stamp, 200);
-        assert!(Candidate::read(car.reborrow_as_reader(), 201 + MAX_AGE_NS).is_none());
+        assert!(Candidate::read(car.reborrow_as_reader(), 201 + RAMP_AGE_NS).is_none());
 
         for status in [1, 3, 4] {
             car.reborrow()
@@ -221,8 +306,23 @@ mod tests {
     }
 
     #[test]
-    fn ramp_requires_a_matching_single_blinker() {
-        let candidate = Candidate {
+    fn map_and_speed_have_distinct_driver_and_lane_guards() {
+        let mut message = capnp::message::Builder::new_default();
+        let mut car = message.init_root::<car_state::Builder>();
+        car.reborrow()
+            .init_vehicle_navi_display_route()
+            .set_display_start_mono_time(1);
+        let mut m = capnp::message::Builder::new_default();
+        let mut e = m.init_root::<event::Builder>();
+        e.set_log_mono_time(100);
+        let mut lanes = e.reborrow().init_noo_aux();
+        lanes.set_map_lane_count(3);
+        lanes.set_lane_valid(true);
+        lanes.set_exit_signal_epoch(1);
+        lanes.set_leftmost_confirmed(true);
+        assert!(lane_evidence(e.reborrow_as_reader(), 250_000_101).is_none());
+        let evidence = lane_evidence(e.into_reader(), 101);
+        let mut c = Candidate {
             turn: Turn {
                 epoch: 1,
                 stamp: 2,
@@ -231,10 +331,52 @@ mod tests {
             },
             distance: 80.,
         };
-        assert!(!candidate.driver_allows([false, false], [false, false]));
-        assert!(!candidate.driver_allows([true, false], [false, true]));
-        assert!(!candidate.driver_allows([true, true], [false, true]));
-        assert!(candidate.driver_allows([false, true], [false, false]));
-        assert!(candidate.driver_allows([false, false], [false, true]));
+        car.set_right_blinker(true);
+        assert!(!c.allows_map(car.reborrow_as_reader(), None));
+        assert!(c.allows_speed(car.reborrow_as_reader(), evidence));
+        car.set_left_blinker(true);
+        assert!(!c.allows_map(car.reborrow_as_reader(), evidence));
+        car.set_left_blinker(false);
+        car.set_right_blinker(false);
+        assert!(c.allows_map(car.reborrow_as_reader(), evidence));
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_display_start_mono_time(2);
+        assert!(!c.allows_map(car.reborrow_as_reader(), evidence));
+        c.turn.city = true;
+        assert!(c.allows_map(car.reborrow_as_reader(), evidence));
+        assert!(!c.allows_speed(car.reborrow_as_reader(), evidence));
+        car.set_right_blinker(true);
+        assert!(c.allows_speed(car.reborrow_as_reader(), evidence));
+        car.set_brake_pressed(true);
+        assert!(c.allows_map(car.reborrow_as_reader(), evidence));
+        assert!(!c.allows_speed(car.reborrow_as_reader(), evidence));
+    }
+
+    #[test]
+    fn held_course_needs_fresh_coordinates_and_expires_on_epoch_change() {
+        let mut course = CityCourse::default();
+        let mut fix = NavigationPosition {
+            speed: 8.,
+            bearing: 75.,
+            latitude: 37.,
+            longitude: 127.,
+            time: 1.,
+            fix_time: 1.,
+        };
+        course.update(1, 1., Some(fix)).unwrap();
+        fix.bearing = f64::NAN;
+        fix.speed = 0.;
+        assert!(course.update(1, 4., Some(fix)).is_none());
+        fix.fix_time = 61.;
+        fix.longitude = 127.001;
+        let held = course.update(1, 61., Some(fix)).unwrap();
+        assert_eq!((held.bearing, held.longitude), (75., 127.001));
+        assert!(course.update(1, 61.01, Some(fix)).is_none());
+        fix.speed = 5.;
+        fix.bearing = 42.;
+        course.update(2, 61.5, Some(fix)).unwrap();
+        fix.speed = 1.;
+        assert!(course.update(3, 62., Some(fix)).is_none());
     }
 }

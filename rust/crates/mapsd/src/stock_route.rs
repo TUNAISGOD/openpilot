@@ -17,6 +17,7 @@ const AHEAD: f64 = 192.;
 const DISPLAY_AHEAD: f64 = 500.;
 const DISPLAY_STRAIGHT_DEGREES: f64 = 20.;
 const DISPLAY_CITY_TURN_MIN: f64 = 35.;
+const HIGHWAY_TURN_MIN: f64 = 16.;
 const SHALLOW_TURN_WINDOW: f64 = 15.;
 const SHALLOW_THROUGH_DEGREES: f64 = 15.;
 const DISPLAY_TURN_TAIL: f64 = 90.;
@@ -479,6 +480,30 @@ impl Graph {
         bearing(self.nodes[node].0, self.nodes[after].0)
     }
 
+    // A shallow split needs two distinct one-way roads. An absolute
+    // angle alone cannot distinguish a ramp from a bending mainline.
+    fn shallow_ramp(
+        &self,
+        from: usize,
+        at: usize,
+        choices: &[(f64, usize)],
+        direction: f64,
+    ) -> Option<usize> {
+        if choices.len() != 2 {
+            return None;
+        }
+        let &(through, _) = choices
+            .iter()
+            .find(|&&(_, to)| self.directed_highway(at, to, HighwayRoad::Mainline))?;
+        choices.iter().find_map(|&(angle, to)| {
+            ((6. ..HIGHWAY_TURN_MIN).contains(&(direction * angle))
+                && through.abs() <= 15.
+                && direction * (angle - through) >= 2.
+                && self.is_ramp_fork(from, at, to))
+            .then_some(to)
+        })
+    }
+
     // If the horizon distance fits two junctions on the through road, the
     // selected route cannot distinguish which one the instruction refers to.
     fn competing_junction(
@@ -504,9 +529,11 @@ impl Graph {
                 .map(|id| (turn(incoming, self.outgoing_bearing(to, id)), id))
                 .collect();
             if options.len() > 1
-                && options
+                && (options
                     .iter()
                     .any(|&(a, _)| angles.contains(&(direction * a)))
+                    || (*angles.start() == HIGHWAY_TURN_MIN
+                        && self.shallow_ramp(from, to, &options, direction).is_some()))
             {
                 return true;
             }
@@ -566,6 +593,7 @@ impl Graph {
         let mut traveled = distance(snapped, self.nodes[current].0);
         let mut branch = None;
         let mut branch_at = 0.;
+        let mut highway_exit = false;
         let window = DISTANCE_TOLERANCE;
         let mut required = if long_tail {
             0.
@@ -612,6 +640,15 @@ impl Graph {
                 }
             }
             let verified_tail = traveled - branch_at >= MIN_VERIFIED_TAIL;
+            // Stop at the next unsigned fork. A verified exit and at least
+            // 35 m of its single approach suffice, never guess a toll lane.
+            if highway_exit && choices.len() > 1 && traveled - branch_at >= 35. {
+                points.dedup_by(|a, b| distance(*a, *b) < 0.01);
+                return Some(DisplayPath {
+                    points,
+                    turn: branch,
+                });
+            }
             if branch.is_some()
                 && ((first_junction.is_some() && choices.len() > 1)
                     || (guided && exit.city_turn && choices.len() != 1))
@@ -626,11 +663,19 @@ impl Graph {
             let turn_range = if exit.city_turn {
                 (if guided { DISPLAY_CITY_TURN_MIN } else { 45. })..=135.
             } else {
-                16. ..=115.
+                HIGHWAY_TURN_MIN..=115.
             };
-            let mut side = choices
-                .iter()
-                .filter(|(angle, _)| turn_range.contains(&(direction * angle)));
+            let shallow = if at_exit
+                && !exit.city_turn
+                && (traveled - exit.distance).abs() <= SHALLOW_TURN_WINDOW
+            {
+                self.shallow_ramp(previous, current, &choices, direction)
+            } else {
+                None
+            };
+            let mut side = choices.iter().filter(|(angle, id)| {
+                turn_range.contains(&(direction * angle)) || shallow == Some(*id)
+            });
             // Keep model diagnostics separate from the display-only guidance rules.
             if branch.is_none() && choices.len() >= 2 && traveled >= 1. {
                 if at_exit {
@@ -715,6 +760,14 @@ impl Graph {
                         return None;
                     }
                     *failure = MatchFailure::RoadContinuation;
+                    highway_exit = !exit.city_turn
+                        && !long_tail
+                        && choices.len() == 2
+                        && self.directed_highway(previous, current, HighwayRoad::Mainline)
+                        && through.first().is_some_and(|&(_, id)| {
+                            self.directed_highway(current, id, HighwayRoad::Mainline)
+                        })
+                        && !self.directed_highway(current, next, HighwayRoad::Mainline);
                     branch = Some(point);
                     branch_at = traveled;
                     if long_tail {
@@ -1003,7 +1056,7 @@ impl Graph {
         let angles = if exit.city_turn {
             DISPLAY_CITY_TURN_MIN..=135.
         } else {
-            16. ..=115.
+            HIGHWAY_TURN_MIN..=115.
         };
         for _ in 0..512 {
             if traveled >= exit.distance - DISTANCE_TOLERANCE {
@@ -1020,9 +1073,13 @@ impl Graph {
                 .collect();
             if choices.len() > 1
                 && traveled >= exit.distance - DISPLAY_COMPETING_WINDOW
-                && choices
+                && (choices
                     .iter()
                     .any(|(angle, _)| angles.contains(&(direction * angle)))
+                    || (!exit.city_turn
+                        && self
+                            .shallow_ramp(previous, current, &choices, direction)
+                            .is_some()))
             {
                 return true;
             }
@@ -1126,7 +1183,7 @@ pub(crate) fn synthesize(
     exit: Exit,
     edges: impl Iterator<Item = RoadEdge>,
 ) -> Result<DisplayPath, MatchFailure> {
-    with_local_graph(position, edges, GRAPH_RADIUS, false, |graph, geographic| {
+    with_local_graph(position, edges, GRAPH_RADIUS, |graph, geographic| {
         graph
             .model_path(position.bearing, exit)
             .map(|path| geographic_path(path, geographic))
@@ -1151,22 +1208,16 @@ pub(crate) fn synthesize_guidance(
     covered: bool,
     edges: impl Iterator<Item = RoadEdge>,
 ) -> GuidanceMatch {
-    with_local_graph(
-        position,
-        edges,
-        request.radius(),
-        true,
-        |graph, geographic| {
-            let mut matched = graph.guidance(position.bearing, request, covered);
-            matched.path = matched.path.map(|path| geographic_path(path, geographic));
-            if let Some(ramp) = &mut matched.ramp {
-                for segment in &mut ramp.alternatives {
-                    *segment = segment.map(geographic);
-                }
+    with_local_graph(position, edges, request.radius(), |graph, geographic| {
+        let mut matched = graph.guidance(position.bearing, request, covered);
+        matched.path = matched.path.map(|path| geographic_path(path, geographic));
+        if let Some(ramp) = &mut matched.ramp {
+            for segment in &mut ramp.alternatives {
+                *segment = segment.map(geographic);
             }
-            matched
-        },
-    )
+        }
+        matched
+    })
     .unwrap_or_else(|| GuidanceMatch::failed(MatchFailure::RoadPosition))
 }
 
@@ -1176,7 +1227,7 @@ fn synthesize_path(
     radius: f64,
     trace: impl FnOnce(&Graph) -> Option<DisplayPath>,
 ) -> Option<DisplayPath> {
-    with_local_graph(position, edges, radius, false, |graph, geographic| {
+    with_local_graph(position, edges, radius, |graph, geographic| {
         trace(graph).map(|path| geographic_path(path, geographic))
     })?
 }
@@ -1192,7 +1243,6 @@ fn with_local_graph<T>(
     position: Position,
     edges: impl Iterator<Item = RoadEdge>,
     radius: f64,
-    display: bool,
     trace: impl FnOnce(&Graph, &dyn Fn(Point) -> Point) -> T,
 ) -> Option<T> {
     if !position.longitude.is_finite()
@@ -1281,11 +1331,7 @@ fn with_local_graph<T>(
         if distance(a, b) <= MIN_EDGE_LENGTH {
             continue;
         }
-        let highway = if display {
-            edge.highway
-        } else {
-            HighwayRoad::Other
-        };
+        let highway = edge.highway;
         let mut from = joints[0].unwrap_or_else(|| graph.node(a, edge.level));
         for next in splits {
             let to = graph.node(next, edge.level);
@@ -1339,7 +1385,6 @@ mod tests {
             position,
             roads.iter().copied(),
             DISPLAY_GRAPH_RADIUS,
-            true,
             |g, _| check(g),
         )
         .unwrap()
@@ -1635,6 +1680,49 @@ mod tests {
         let cut = graph.guidance(0., request, true);
         assert_eq!(cut.path.unwrap().points.last(), Some(&[24., 165.]));
         assert!(!cut.ramp.unwrap().merge);
+    }
+
+    #[test]
+    fn shallow_forks_need_direction_class_relative_divergence_and_distance() {
+        let mut g = Graph::default();
+        let from = [0., -10.];
+        let fork = [0., 90.];
+        let out = [30., 300.];
+        let straight = [10., 300.];
+        let exit = |d| Exit::selected(true, 1, 1, 2, d).unwrap();
+        g.road(from, fork, 0, 1, HighwayRoad::Mainline);
+        g.road(fork, out, 0, 1, HighwayRoad::Connector);
+        assert!(g.model_path(0., exit(90.)).is_err());
+        g.road(fork, straight, 0, 1, HighwayRoad::Mainline);
+        assert_eq!(g.model_path(0., exit(90.)).unwrap().turn, Some(fork));
+        assert!(g.model_path(0., exit(106.)).is_err());
+        assert!(g
+            .model_path(0., Exit::selected(true, 1, 1, 1, 90.).unwrap())
+            .is_err());
+        g.highway.clear();
+        assert!(g.model_path(0., exit(90.)).is_err());
+    }
+
+    #[test]
+    fn verified_exit_stops_before_toll_fork_but_short_or_city_tails_fail_closed() {
+        for (split, verified) in [([9., 65.], false), ([30., 95.], true)] {
+            let mut graph = Graph::default();
+            let fork = [0., 50.];
+            graph.road([0., -30.], fork, 0, 1, HighwayRoad::Mainline);
+            graph.road(fork, [0., 260.], 0, 1, HighwayRoad::Mainline);
+            graph.road(fork, split, 0, 1, HighwayRoad::Connector);
+            graph.road(split, [146., 245.], 0, 1, HighwayRoad::Connector);
+            graph.road(split, [180., 237.], 0, 1, HighwayRoad::Connector);
+            let path = graph.model_path(0., Exit::selected(true, 1, 1, 2, 50.).unwrap());
+            assert_eq!(path.is_ok(), verified);
+            if let Ok(path) = path {
+                assert_eq!(path.turn, Some(fork));
+                assert_eq!(path.points.last(), Some(&split));
+            }
+            assert!(graph
+                .model_path(0., Exit::city_turn(2, 50.).unwrap())
+                .is_err());
+        }
     }
 
     #[test]

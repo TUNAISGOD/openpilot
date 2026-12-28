@@ -29,7 +29,7 @@ use openpilot_messaging::{
 };
 use openpilot_navd::{
     position::{CarPark, CarrotFix, GpsFix, NavigationPosition, ParkedPosition, Sample},
-    stock_turn::{Candidate, Turn, MIN_SPEED},
+    stock_turn::{lane_evidence, Candidate, CityCourse, Turn, MIN_SPEED},
 };
 use std::{
     path::{Path, PathBuf},
@@ -347,25 +347,16 @@ fn stock_car(sub: &SubMaster, now: f64) -> Option<car_state::Reader<'_>> {
 }
 
 fn stock_candidate(sub: &SubMaster, now: f64, car: car_state::Reader<'_>) -> Option<Candidate> {
-    if car.get_gas_pressed() || car.get_brake_pressed() {
-        return None;
-    }
-    let candidate = Candidate::read(car, (now * 1e9) as u64)?;
-    let atc = sub.state.topic("carControl").ok().and_then(|topic| {
-        if !topic.seen || !topic.valid || !(0. ..0.25).contains(&(now - topic.receive_time)) {
-            return None;
-        }
-        let event::CarControl(Ok(control)) = topic.event().ok()?.which().ok()? else {
-            return None;
-        };
-        Some([control.get_left_blinker(), control.get_right_blinker()])
-    });
-    candidate
-        .driver_allows(
-            [car.get_left_blinker(), car.get_right_blinker()],
-            atc.unwrap_or_default(),
-        )
-        .then_some(candidate)
+    let now_ns = (now * 1e9) as u64;
+    let candidate = Candidate::read(car, now_ns)?;
+    let lanes = sub
+        .state
+        .topic("nooAux")
+        .ok()
+        .filter(|t| t.seen)
+        .and_then(|t| t.event().ok())
+        .and_then(|e| lane_evidence(e, now_ns));
+    candidate.allows_map(car, lanes).then_some(candidate)
 }
 
 fn exit_for(candidate: Candidate) -> Option<Exit> {
@@ -618,7 +609,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "navRoute",
             "navInstructionCarrot",
             "carState",
-            "carControl",
+            "nooAux",
             "carrotNavi",
         ],
         Options::default(),
@@ -629,6 +620,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tiles = ModelTiles::new(&config)?;
     let mut web_stock = WebStock::default();
     let mut vehicle_display = VehicleDisplay::default();
+    let mut city_course = CityCourse::default();
     let mut invalid_external_route = false;
     let mut coordinates = Vec::new();
     let mut route_id = 0u64;
@@ -833,7 +825,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let stock_input = (stock_allowed && model_stock_available)
             .then(|| stock_car(&sub, now))
             .flatten();
-        let current = motion.zip(stock_input.and_then(|car| stock_candidate(&sub, now, car)));
+        let candidate = stock_input.and_then(|car| stock_candidate(&sub, now, car));
+        let city_fix = city_course.update(
+            stock_input.map_or(0, |car| {
+                car.get_vehicle_navi_display_route()
+                    .get_display_start_mono_time()
+            }),
+            now,
+            fix.filter(|_| !position.held)
+                .or_else(|| stock_input.and_then(|car| vehicle_display::vehicle_fix(car, now))),
+        );
+        let current = candidate.and_then(|candidate| {
+            let moving = motion.or_else(|| {
+                city_fix
+                    .filter(|f| candidate.turn.city && f.speed < MIN_SPEED)
+                    .map(|f| Motion {
+                        pose: Position {
+                            longitude: f.longitude,
+                            latitude: f.latitude,
+                            bearing: f.bearing,
+                        },
+                        speed: f.speed,
+                    })
+            });
+            moving.map(|m| (m, candidate))
+        });
         let observation = if current.is_none()
             && wanted
             && stock_allowed
@@ -920,7 +936,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|path| path.distance(motion))
                     .map(|distance| (candidate, distance));
                 // Stamp the observation, not the end of the lookup.
-                send_match(&mut publisher, now, matched);
+                let control = matched.filter(|_| {
+                    motion.speed >= MIN_SPEED
+                        && stock_input.is_some_and(|car| {
+                            !car.get_standstill()
+                                && !car.get_gas_pressed()
+                                && !car.get_brake_pressed()
+                        })
+                });
+                send_match(&mut publisher, now, control);
                 had_match = false;
             }
         } else {

@@ -59,7 +59,15 @@ impl NooHud {
         } else {
             let measured = text_layout::measure(draw, Font::SemiBold, text, font_size, 0.);
             let available = super::compact::driver_inset(rect)[2] - 4. - 2. * pad_x;
-            font_size * (available / f64::from(measured.x).max(1.)).min(1.)
+            let height_limit = if super::compact::lane_slot(rect).is_some() {
+                22. / f64::from(measured.y).max(1.)
+            } else {
+                1.
+            };
+            font_size
+                * (available / f64::from(measured.x).max(1.))
+                    .min(height_limit)
+                    .min(1.)
         };
         let size = text_layout::measure(draw, Font::SemiBold, text, font_size, 0.0);
         let (width, height) = (

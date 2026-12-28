@@ -24,6 +24,7 @@ pub struct CarState {
     pub vehicle_navi_curve_route_active: bool,
     pub vehicle_navi_curve_route_state: u8,
     pub vehicle_navi_curve_target_speed: f64,
+    pub vehicle_navi_ramp_target_speed: f64,
     pub vehicle_navi_curve_is_ramp: bool,
     pub vehicle_navi_curve_road_allowed: bool,
     pub vehicle_navi_junction_type: u8,

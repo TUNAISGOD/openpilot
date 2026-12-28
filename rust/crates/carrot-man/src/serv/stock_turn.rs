@@ -85,6 +85,7 @@ impl Approach {
 pub struct Profile {
     last: Option<(Turn, f64, f64)>,
     approach: Option<Approach>,
+    ramp: Option<Turn>,
     retired: Option<(Turn, Block)>,
     steering_cancelled: Option<Turn>,
     settings: Option<(u8, f64, f64)>,
@@ -99,12 +100,26 @@ impl super::CarrotServ {
         if steering_only {
             self.stock_turn.steering_cancelled = Some(turn);
         } else {
+            // The edge identifies its own candidate. Do not overwrite it
+            // with the previous tick's approach when observing Driver.
+            self.stock_turn.approach = None;
+            self.stock_turn.ramp = None;
             self.stock_turn.retired = Some((turn, Block::Driver));
         }
     }
 }
 
 impl Profile {
+    fn check_ramp(&mut self, turn: Turn, driver: bool) -> Result<(), Block> {
+        if driver {
+            self.retired = Some((turn, Block::Driver));
+        }
+        if let Some((_, reason)) = self.retired.filter(|(retired, _)| *retired == turn) {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     fn pass(&mut self, old: Approach, steering_allowed: bool) -> Observation {
         self.retired = Some((old.junction.turn, Block::Passed));
         self.passed_after_turn = old.requested && steering_allowed;
@@ -127,6 +142,7 @@ impl Profile {
         self.passed_after_turn = false;
         let mut pass_epoch = self.pass_epoch.take();
         let mut previous = self.approach.take();
+        let previous_ramp = self.ramp.take();
         let mode = settings.stock_atc_mode;
         let steering = matches!(mode, 1 | 2);
         let config = (mode != 0).then_some((
@@ -142,11 +158,23 @@ impl Profile {
                 self.last = None;
             }
         }
-        if mode == 0 || observed.is_ok_and(|m| !m.junction.turn.city) {
-            return observed;
-        }
         if !settings.vehicle_route_drive {
             return Err(RouteOff);
+        }
+        // A Driver observation carries no junction. Use the last matched
+        // ramp even before its speed cap starts, never the city passage logic.
+        let current = observed.ok().map(|m| m.junction.turn);
+        if let Some(turn) = current.or(previous_ramp).filter(|turn| !turn.city) {
+            self.check_ramp(
+                turn,
+                matches!(observed, Err(Driver))
+                    || car.is_some_and(|c| c.gas_pressed || c.brake_pressed),
+            )?;
+            self.ramp = current;
+            return observed;
+        }
+        if mode == 0 {
+            return observed;
         }
         if let Err(reason) = observed {
             if !matches!(reason, NoTurn(_)) {
@@ -259,14 +287,15 @@ impl Profile {
         now: f64,
     ) -> Option<(f64, &'static str)> {
         let previous = self.last.take();
-        let (car, junction) = input.filter(|(car, _)| {
-            settings.vehicle_route_drive
-                && car.can_valid
-                && !car.can_timeout
-                && !car.gas_pressed
-                && !car.brake_pressed
-        })?;
+        let (car, junction) = input
+            .filter(|(car, _)| settings.vehicle_route_drive && car.can_valid && !car.can_timeout)?;
         let city = junction.turn.city;
+        let pedal = car.gas_pressed || car.brake_pressed;
+        if !city {
+            self.check_ramp(junction.turn, pedal).ok()?;
+        } else if pedal {
+            return None;
+        }
         let (target, end_seconds, source) = if city {
             match settings.stock_atc_mode {
                 0 if matches!(settings.auto_turn_control, 2 | 3) => (
@@ -284,15 +313,28 @@ impl Profile {
         } else {
             if !settings.vehicle_curve_control
                 || !settings.vehicle_ramp_curve_control
-                || !car.vehicle_navi_curve_is_ramp
+                || !car.vehicle_navi_curve_road_allowed
+                || !car.vehicle_navi_curve_route_active
+                || car.vehicle_navi_curve_route_state != 1
+                || car.vehicle_navi_junction_type != 1
+                || car.vehicle_navi_junction_side != 2
+                || junction.turn.side != 2
+                || !matches!(car.vehicle_navi_frw_info, 1..=4)
             {
                 return None;
             }
-            (
-                car.vehicle_navi_curve_target_speed,
-                settings.vehicle_curve_control_end,
-                "stock_ramp",
-            )
+            // Only a current, matched exit can supply this profile. Keep
+            // curve-derived limits when present, otherwise use the exit type.
+            let target = if car.vehicle_navi_ramp_target_speed > 0. {
+                car.vehicle_navi_ramp_target_speed
+            } else if car.vehicle_navi_curve_is_ramp {
+                car.vehicle_navi_curve_target_speed
+            } else if car.vehicle_navi_frw_info == 4 {
+                50.
+            } else {
+                60.
+            };
+            (target, 3., "stock_ramp")
         };
         let decel = settings.deceleration.min(COMFORT_DECEL);
         let ratio = if (0.5..=1.2).contains(&car.v_clu_ratio) {
@@ -792,12 +834,132 @@ mod tests {
         serv.settings.vehicle_curve_control = true;
         let car = input.car.as_mut().unwrap();
         car.v_ego = 16.;
+        car.vehicle_navi_curve_route_active = true;
+        car.vehicle_navi_curve_route_state = 1;
+        car.vehicle_navi_curve_road_allowed = true;
+        car.vehicle_navi_junction_type = 1;
+        car.vehicle_navi_junction_side = 2;
+        car.vehicle_navi_frw_info = 2;
         car.vehicle_navi_curve_is_ramp = true;
         car.vehicle_navi_curve_target_speed = 40.;
         let d = serv.tick_with_stock_junction(input, Some(j));
         assert_eq!(d.stock_atc_status, "non_city");
         assert_eq!(d.atc_type, "none");
         assert_eq!(d.source, "stock_ramp");
+    }
+
+    #[test]
+    fn ramp_driver_override_outlives_release_but_not_a_new_turn_or_route() {
+        for mode in [0, 1, 2, 3] {
+            let (mut serv, mut input, mut j) = city(mode);
+            serv.settings.vehicle_curve_control = true;
+            serv.settings.vehicle_ramp_curve_control = true;
+            j.turn.city = false;
+            j.turn.stamp = 100;
+            j.distance = 80.;
+            let car = input.car.as_mut().unwrap();
+            car.v_ego = 25.;
+            car.v_cruise = 110.;
+            car.vehicle_navi_curve_route_active = true;
+            car.vehicle_navi_curve_route_state = 1;
+            car.vehicle_navi_curve_road_allowed = true;
+            car.vehicle_navi_junction_type = 1;
+            car.vehicle_navi_junction_side = 2;
+            car.vehicle_navi_frw_info = 2;
+            assert_eq!(
+                serv.tick_with_stock_junction(input.clone(), Some(j)).source,
+                "stock_ramp"
+            );
+            let mut gap = serv.clone();
+            let d = gap.tick_with_stock_observation(input.clone(), Err(Block::NoMatch));
+            assert_ne!(d.source, "stock_ramp");
+            assert_eq!(
+                gap.tick_with_stock_junction(input.clone(), Some(j)).source,
+                "stock_ramp"
+            );
+            for reason in ["gas", "brake", "driver"] {
+                let mut s = serv.clone();
+                let mut next = input.clone();
+                next.now += 0.05;
+                let car = next.car.as_mut().unwrap();
+                car.gas_pressed = reason == "gas";
+                car.brake_pressed = reason == "brake";
+                let d = if reason == "driver" {
+                    s.tick_with_stock_observation(next.clone(), Err(Block::Driver))
+                } else {
+                    s.tick_with_stock_junction(next.clone(), Some(j))
+                };
+                assert_ne!(d.source, "stock_ramp");
+                next.car = input.car.clone();
+                for offset in [0.10, 0.15, 1., 15., 40.] {
+                    next.now = input.now + offset;
+                    let d = s.tick_with_stock_junction(next.clone(), Some(j));
+                    assert_ne!(d.source, "stock_ramp", "mode {mode}, {reason}, {offset}");
+                    assert!(!d.stock_atc_pass && !d.stock_atc_idle && d.stock_atc_turn.is_none());
+                }
+                for (epoch, stamp) in [(1, 101), (2, 100)] {
+                    let mut new = j;
+                    new.turn.epoch = epoch;
+                    new.turn.stamp = stamp;
+                    assert_eq!(
+                        s.clone()
+                            .tick_with_stock_junction(next.clone(), Some(new))
+                            .source,
+                        "stock_ramp"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_targets_are_bounded_and_lose_authority_on_merge_or_override() {
+        for (frw, curve, target) in [
+            (1, false, 60.),
+            (2, false, 60.),
+            (3, false, 60.),
+            (4, false, 50.),
+            (2, true, 43.),
+        ] {
+            let mut settings = settings();
+            settings.vehicle_curve_control = true;
+            settings.vehicle_ramp_curve_control = true;
+            let (mut car, mut j) = approaching();
+            j.turn.city = false;
+            j.distance = 20.;
+            car.v_ego = 25.;
+            car.v_cruise = 90.;
+            car.vehicle_navi_curve_route_active = true;
+            car.vehicle_navi_curve_route_state = 1;
+            car.vehicle_navi_curve_road_allowed = true;
+            car.vehicle_navi_junction_type = 1;
+            car.vehicle_navi_junction_side = 2;
+            car.vehicle_navi_frw_info = frw;
+            // The regular curve lever latch may already have expired.
+            car.vehicle_navi_ramp_target_speed = if curve { 43. } else { 0. };
+            let mut p = Profile::default();
+            let mut last = 90.;
+            for i in 0..=300 {
+                let cap = p
+                    .update(&settings, Some((&car, j)), f64::from(i) * 0.05)
+                    .map_or(90., |c| c.0);
+                assert!((0. ..=0.180001).contains(&(last - cap)));
+                last = cap;
+            }
+            assert!((last - target).abs() < 1e-6);
+            car.gas_pressed = true;
+            assert!(p.update(&settings, Some((&car, j)), 15.05).is_none());
+            car.gas_pressed = false;
+            car.brake_pressed = true;
+            assert!(p.update(&settings, Some((&car, j)), 15.1).is_none());
+            car.brake_pressed = false;
+            car.v_cruise = 110.;
+            assert!(p.update(&settings, Some((&car, j)), 15.15).is_none());
+            j.turn.stamp += 1;
+            assert!(p.update(&settings, Some((&car, j)), 15.2).is_some());
+            car.vehicle_navi_junction_type = 2;
+            assert!(p.update(&settings, Some((&car, j)), 15.25).is_none());
+        }
     }
 
     #[test]

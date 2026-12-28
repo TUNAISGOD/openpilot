@@ -16,6 +16,7 @@ pub(super) struct VehicleDisplay {
     scale: display::ViewScale,
     last: Option<(u64, f64, Position, f64)>,
     course: SlowCourse,
+    city_course: super::CityCourse,
 }
 
 // Display only. Two successive short steps can establish a course when
@@ -63,7 +64,7 @@ impl SlowCourse {
     }
 }
 
-fn vehicle_fix(car: car_state::Reader<'_>, now: f64) -> Option<NavigationPosition> {
+pub(super) fn vehicle_fix(car: car_state::Reader<'_>, now: f64) -> Option<NavigationPosition> {
     let gps = car.get_vehicle_gps().ok()?;
     let stamp = gps.get_sample_mono_time() as f64 / 1e9;
     let latitude = gps.get_latitude();
@@ -111,6 +112,7 @@ impl VehicleDisplay {
         let previous = self.last.take();
         if !parked && gear != Ok(Drive) {
             self.course = SlowCourse::default();
+            self.city_course = super::CityCourse::default();
             return Target::Off;
         }
         if !fresh
@@ -121,6 +123,7 @@ impl VehicleDisplay {
             || (!parked && !matches!(status, 1 | 2 | 4))
         {
             self.course = SlowCourse::default();
+            self.city_course = super::CityCourse::default();
             return display_target_from_car(car, false, now, None, &mut self.scale);
         }
         let mut vehicle = vehicle_fix(car, now);
@@ -165,6 +168,12 @@ impl VehicleDisplay {
         } else {
             heading_from_vehicle.or(heading_from_fused)
         };
+        let held = self.city_course.update(
+            if active { epoch } else { 0 },
+            now,
+            headed.or(vehicle.as_ref()).or(fused).copied(),
+        );
+        let headed = headed.or_else(|| held.as_ref().filter(|_| nav.get_display_city_turn()));
         let fix = headed.or(vehicle.as_ref()).or(fused);
         let Some(fix) = fix else {
             if let Some((old, stamp, pose, view)) = previous.filter(|(old, stamp, ..)| {

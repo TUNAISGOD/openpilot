@@ -249,8 +249,12 @@ impl CarrotServ {
                 );
                 self.nav.active_carrot = 5;
             }
-            vehicle_curve = self.vehicle_curve_speed(car);
             vehicle_curve_is_ramp = car.vehicle_navi_curve_is_ramp;
+            // With stock route drive, only the lane- and map-verified
+            // profile may brake for a ramp. Keep ordinary curves independent.
+            if !vehicle_curve_is_ramp || !self.settings.vehicle_route_drive {
+                vehicle_curve = self.vehicle_curve_speed(car);
+            }
             if vehicle_curve < 250. {
                 self.nav.active_carrot = 6;
             }

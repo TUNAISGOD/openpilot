@@ -348,6 +348,9 @@ struct CarState {
   parallaxConnection @159 :UInt64; # Grid8 session selected by card, zero for other models. Never enables cruise.
   parallaxProfile @160 :UInt8; # Echo the negotiated Grid8Profile with its connection.
 
+  vehicleNaviLaneCount @161 :UInt8; # fresh stock MAP_LANE_COUNT, 1..8 or zero if unavailable
+  vehicleNaviRampTargetSpeed @162 :Float32; # km/h, candidate only, requires a separately confirmed stock exit
+
   struct TeslaTrafficControl {
     available @0 :Bool;
     valid @1 :Bool;

@@ -37,10 +37,27 @@ pub(crate) fn speed_cells(hud: Rect, cruise_x: f64, gear_y: f64) -> [Option<[f64
     })
 }
 
+/// Physical 536 x 240 MICI has a 476 px cached HUD. Reserve the full
+/// right column between the Jetson outline and NOO, including both strokes.
+pub(crate) fn lane_slot(hud: Rect) -> Option<Rect> {
+    let [left, top, width, _] = driver_inset(hud);
+    (hud.width + RIGHT_GUTTER >= 536.
+        && hud.height >= 240.
+        && width >= 84.
+        && top >= f64::from(hud.y) + 144.)
+        .then_some(Rect {
+            x: left as f32,
+            y: hud.y + 74.,
+            width: 82.,
+            height: 24.,
+        })
+}
+
 /// Align NOO with the camera column. With debug rows, move it up next to
 /// those rows, keeping the lower edge and the outline above the driver.
 pub(crate) fn noo_corner(hud: Rect, top: f64, height: f64) -> (f64, f64) {
     let [left, y, width, _] = driver_inset(hud);
+    let top = lane_slot(hud).map_or(top, |slot| top.max(f64::from(slot.y + slot.height) + 5.));
     (left + width - 2., top.min(y - height - 7.))
 }
 

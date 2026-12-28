@@ -13,7 +13,7 @@ TUNA-RUST a28425f7 이후 추가된 기능이다. 공식 carrot-wip 7bba04cb의 
 | 2 | 방향지시등 및 회전 보조 요청 | 순정 ATC 전용 목표 |
 | 3 | 없음 | 순정 ATC 전용 목표 |
 
-기존 방식으로 돌아가려면 **순정 내비 ATC를 0**으로 돌린다. 모드 키는 TunaStockAtcMode다. 다른 브랜치의 VehicleNaviAtcMode 설정으로 활성화되지 않는다. 전용 목표는 VehicleNaviAtcTurnSpeed 10~60km/h(기본 20), VehicleNaviAtcTurnEnd 0~10초(기본 6)다. 감속 여유 거리는 최소 8m다. 설정 속도는 도달 보장값이 아니다.
+기존 방식으로 돌아가려면 **순정 내비 ATC를 0**으로 돌린다. 모드 키는 TunaStockAtcMode다. 다른 브랜치의 VehicleNaviAtcMode 설정으로 활성화되지 않는다. 전용 목표는 VehicleNaviAtcTurnSpeed 10~60km/h(기본 25), VehicleNaviAtcTurnEnd 0~10초(기본 2)다. 감속 여유 거리는 최소 8m다. 설정 속도는 도달 보장값이 아니다.
 
 ## 사용 조건
 

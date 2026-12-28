@@ -2,7 +2,7 @@
 use super::{ControlState, Input, Panda};
 use crate::Error;
 use openpilot_messaging::state::State;
-pub const SERVICES: [&str; 32] = [
+pub const SERVICES: [&str; 33] = [
     "modelV2",
     "controlsState",
     "onroadEvents",
@@ -27,6 +27,7 @@ pub const SERVICES: [&str; 32] = [
     "rawAudioData",
     "carrotMan",
     "carrotNavi",
+    "nooAux",
     "peripheralState",
     "liveDelay",
     "liveTorqueParameters",

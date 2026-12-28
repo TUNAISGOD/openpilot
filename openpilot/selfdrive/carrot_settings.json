@@ -1670,7 +1670,7 @@
       "cdescr": "模式 2 和 3 的市区转弯目标速度（km/h）。",
       "min": 10,
       "max": 60,
-      "default": 20,
+      "default": 25,
       "unit": 1,
       "risk": "high"
     },
@@ -1687,7 +1687,7 @@
       "cdescr": "模式 2 和 3 提前达到目标速度的秒数。最小余量为 8 米。",
       "min": 0,
       "max": 10,
-      "default": 6,
+      "default": 2,
       "unit": 1,
       "risk": "high"
     },

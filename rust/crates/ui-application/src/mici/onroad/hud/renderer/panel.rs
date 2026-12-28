@@ -117,6 +117,15 @@ impl SpeedRow {
         }
     }
 
+    fn gear_rect(&self, x: f64, width: f64) -> Rect {
+        Rect {
+            x: math::float((x + width - 44.0 - 14.0 + 70.0).trunc()),
+            y: math::float(self.gear_y),
+            width: 44.0,
+            height: 54.0,
+        }
+    }
+
     fn center_y(&self) -> f64 {
         // Keep the value clear of the gear outline (3) and text shadow (3).
         self.gear_y - 8. - SPEED_HEIGHT / 2.
@@ -436,12 +445,7 @@ impl Hud {
         }
         drop(messages);
         let gear = common::gear(&self.context)?;
-        let box_ = Rect {
-            x: math::float((x + width - 44.0 - 14.0 + 70.0).trunc()),
-            y: math::float(row.gear_y),
-            width: 44.0,
-            height: 54.0,
-        };
+        let box_ = row.gear_rect(x, width);
         draw.rounded_segments(box_, 0.2, 8, color(0, 0, 0, 120), false)?;
         draw.rounded_outline(
             box_,
@@ -487,6 +491,7 @@ mod tests {
         images: Vec<ImageDraw>,
         scissor_calls: usize,
         pill: Option<Rect>,
+        strokes: Vec<(Point, Point, f32)>,
     }
 
     impl Measure for Recorder {
@@ -532,6 +537,13 @@ mod tests {
         }
         fn rounded(&mut self, rect: Rect, _: f32, _: u32) -> Result<(), Error> {
             self.pill = Some(rect);
+            Ok(())
+        }
+        fn line(&mut self, a: Point, b: Point, width: f32, _: u32) -> Result<(), Error> {
+            self.strokes.push((a, b, width));
+            Ok(())
+        }
+        fn rounded_outline(&mut self, _: Rect, _: RoundedOutline) -> Result<(), Error> {
             Ok(())
         }
         fn border(&mut self, _: Rect, _: f32, _: u32) -> Result<(), Error> {
@@ -706,15 +718,176 @@ mod tests {
                 ratio,
                 road,
             )?;
-            let (right, top) = compact::noo_corner(rect, bottom + 6., 22. * scale + 10.);
+            let (right, top) = compact::noo_corner(rect, bottom + 6., 32.);
             let sr = draw.ink[ratio];
             let name = draw.ink[road];
             assert!(sr[0] > 233. + 3. && sr[2] < name[0]);
-            assert!(f64::from(name[2]) < right);
+            assert!(f64::from(name[2]) <= right - 82. - 6.);
             assert!(sr[1].min(name[1]) > badge.y + badge.height + 1.);
             assert!(f64::from(sr[3].max(name[3])) < (top - 2.).min(row.label_top() - 1.));
         }
         Ok(())
+    }
+
+    #[test]
+    fn full_mici_hud_has_pairwise_disjoint_ink_including_both_lane_styles() -> Result<(), Error> {
+        use super::super::side::{draw_jetson_diagnostics, LaneBadge};
+        use crate::onroad::hud::{jetson::JetsonHud, noo::NooHud};
+        let bounds = |r: Rect, stroke: f32| {
+            [
+                r.x - stroke,
+                r.y - stroke,
+                r.x + r.width + stroke,
+                r.y + r.height + stroke,
+            ]
+        };
+        let hud = Rect {
+            x: 0.,
+            y: 0.,
+            width: 536. - compact::RIGHT_GUTTER,
+            height: 240.,
+        };
+        let row = SpeedRow::new(hud, 307., 115.);
+        for (index, confirmed, label) in [(1, true, "1/4차로"), (2, false, "2/4 추정")] {
+            for scale in [1., 1.16, 1.242] {
+                let mut draw = Recorder {
+                    scale,
+                    ..Default::default()
+                };
+                row.draw_current(&mut draw, "78", 10., 115.)?;
+                row.draw_set(&mut draw, "123", 1.)?;
+                let mode = DriveMode {
+                    label: "일반",
+                    tint: WHITE,
+                };
+                mode.draw(&mut draw, 10., 115.)?;
+                let pill = draw.pill.unwrap();
+                let (center, span) = compact::junction_cell(10., compact::MODE_WIDTH);
+                let font = fit(&draw, "JC 120m", 19., span, 20.);
+                common::styled(
+                    &mut draw,
+                    "JC 120m",
+                    [center, 116.],
+                    font,
+                    LAVENDER,
+                    Anchor::CenterBottom,
+                )?;
+                for (cell, (name, value)) in row
+                    .centers
+                    .iter()
+                    .zip([("HDA section", "118"), ("Vturn", "139")])
+                {
+                    let (center, width) = cell.unwrap();
+                    row.draw_hint(
+                        &mut draw,
+                        center,
+                        width,
+                        &Slot {
+                            label: name.into(),
+                            value: value.into(),
+                            color_mode: 3,
+                        },
+                    )?;
+                }
+                // Clock and traffic use their maximum fitted widths, including
+                // the outline and shadow. The Jetson panel uses the real painter.
+                let mut jetson = JetsonHud::default();
+                jetson.clock_edge = (324., 85.);
+                let badge = jetson.paint_connected(
+                    &mut draw,
+                    hud,
+                    false,
+                    "jetSON N16 v8",
+                    "Latency 49.9 ms",
+                    GREEN,
+                )?;
+                let bottom = draw_jetson_diagnostics(
+                    &mut draw,
+                    hud,
+                    badge,
+                    215.,
+                    row.label_top(),
+                    "SR: 13.8",
+                    "예시고속도로 진출로",
+                )?;
+                let lane = LaneBadge {
+                    index,
+                    count: 4,
+                    confirmed,
+                };
+                lane.paint(&mut draw, hud, Some(badge))?;
+                let slot = compact::lane_slot(hud).unwrap();
+                let [l, t, r, b] = bounds(slot, 0.);
+                assert_eq!([l, t, r, b], [382., 74., 464., 98.]);
+                assert_eq!(draw.strokes.len() == 4, confirmed);
+                for &(start, end, width) in &draw.strokes {
+                    for p in [start, end] {
+                        assert!(
+                            p.x - width / 2. >= l
+                                && p.x + width / 2. <= r
+                                && p.y - width / 2. >= t
+                                && p.y + width / 2. <= b
+                        );
+                    }
+                }
+                let [x, y, right, base, _] = draw.ink[label];
+                assert!(x > l && y > t && right < r && base < b);
+                let mut noo = NooHud::default();
+                noo.state = Some(openpilot_mapsd::noo::State::Active);
+                noo.paint(&mut draw, hud, Some(badge), false, Some(bottom))?;
+                let mut boxes = vec![
+                    // Clipped envelope of the 100x50 lane icon and the
+                    // steering wheel at full scale and any rotation.
+                    ("wheel", [0., 0., 97., 97.]),
+                    ("clock", [97., 3., 218., 54.]),
+                    ("date", [97., 54., 218., 85.]),
+                    ("traffic", [225., 18., 327., 68.]),
+                    ("jetson", bounds(badge, 1.)),
+                    ("lane", bounds(slot, 0.)),
+                    ("noo", bounds(draw.pill.unwrap(), 2.)),
+                    ("dm", [382., 144., 466., 228.]),
+                    ("gear", bounds(row.gear_rect(10., 307.), 3.)),
+                    ("mode", bounds(pill, 0.)),
+                ];
+                for key in [
+                    "78",
+                    "123",
+                    "JC 120m",
+                    "HDA section",
+                    "118",
+                    "Vturn",
+                    "139",
+                    "SR: 13.8",
+                    "예시고속도로 진출로",
+                ] {
+                    let [l, t, r, b, _] = draw.ink[key];
+                    boxes.push((key, [l, t, r, b]));
+                }
+                for (i, (a, [l, t, r, b])) in boxes.iter().copied().enumerate() {
+                    assert!(l >= 0. && t >= 0. && r <= 536. && b <= 240., "{a}");
+                    for &(name, [x, y, end, base]) in &boxes[..i] {
+                        assert!(
+                            r <= x || end <= l || b <= y || base <= t,
+                            "{a} overlaps {name} at {scale}: {boxes:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_or_short_viewport_never_moves_lane_badge_over_speed() {
+        for (width, height) in [(475., 240.), (476., 239.), (410., 200.)] {
+            assert!(compact::lane_slot(Rect {
+                x: 0.,
+                y: 0.,
+                width,
+                height
+            })
+            .is_none());
+        }
     }
 
     #[test]

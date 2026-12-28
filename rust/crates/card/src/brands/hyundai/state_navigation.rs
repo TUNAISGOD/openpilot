@@ -296,6 +296,7 @@ pub fn update(
         ret.set_vehicle_navi_section_active(output.section_active);
         ret.set_vehicle_navi_speed(float32(output.speed)?);
         ret.set_vehicle_navi_available(output.available);
+        ret.set_vehicle_navi_lane_count(input.lane_count());
         ret.set_vehicle_navi_curve_distance(float32(output.curve.distance)?);
         ret.set_vehicle_navi_curve_speed(float32(output.curve.speed)?);
         ret.set_vehicle_navi_curve_curvature(float32(output.curve.curvature)?);
@@ -303,6 +304,7 @@ pub fn update(
         ret.set_vehicle_navi_curve_route_state(output.curve.route_state);
         ret.set_vehicle_navi_curve_target_speed(float32(output.curve.target_speed)?);
         ret.set_vehicle_navi_curve_is_ramp(output.curve.is_ramp);
+        ret.set_vehicle_navi_ramp_target_speed(float32(output.curve.ramp_target_speed)?);
         ret.set_vehicle_navi_curve_road_allowed(output.curve.road_allowed);
         ret.set_vehicle_navi_junction_type(output.curve.junction_type);
         ret.set_vehicle_navi_junction_side(output.curve.junction_side);

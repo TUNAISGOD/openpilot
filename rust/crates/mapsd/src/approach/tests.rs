@@ -144,7 +144,7 @@ fn age_intent_primary_guidance_and_vehicle_validity_are_mandatory() {
             11 => car
                 .reborrow()
                 .get_vehicle_navi_approach()
-                .set_selection_mono_time(19 * SECOND),
+                .set_selection_mono_time(11 * SECOND),
             12 => car
                 .reborrow()
                 .get_vehicle_navi_approach()
@@ -174,7 +174,11 @@ fn age_intent_primary_guidance_and_vehicle_validity_are_mandatory() {
                 .set_distance(f32::NAN),
             _ => car.set_standstill(true),
         }
-        assert!(read(car.reborrow_as_reader(), 65.).is_none(), "case {case}");
+        assert_eq!(
+            read(car.reborrow_as_reader(), 65.).is_some(),
+            matches!(case, 3 | 4),
+            "case {case}"
+        );
     }
 }
 

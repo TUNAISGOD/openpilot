@@ -331,6 +331,43 @@ mod ev4_tests {
     }
 
     #[test]
+    fn sparse_route_needs_both_heartbeats_and_cannot_revive_after_expiry() {
+        let route = segment([0, 0, 0x41, 0, 0, 0, 0, 0]);
+        let padding = segment([255; 8]);
+        for ev4 in [false, true] {
+            let mut nav = Navigation::with(false, ev4, 3., 3, false);
+            nav.tucson = !ev4;
+            nav.mode = 3;
+            let pos = Values::from([
+                ("POS_OFFSET".into(), 1.),
+                ("POS_RANGE_AVG_SPEED".into(), 10.),
+                ("MAP_LANE_COUNT".into(), 4.),
+            ]);
+            let hda = Values::from([("LinkClass".into(), 1.)]);
+            let mut frame = input(Some(&route), 1, 1);
+            frame.last_update = 1;
+            nav.update_route(&frame).unwrap();
+            frame.segment = Some(&padding);
+            frame.position = Some(&pos);
+            frame.hda = Some(&hda);
+            for second in 1..=7 {
+                let now = 1 + second * 1_000_000_000;
+                frame.segment_timestamp = now;
+                frame.last_update = now;
+                frame.hda_timestamp = now;
+                if second <= 3 || second == 7 {
+                    frame.position_timestamp = now;
+                }
+                nav.update_route(&frame).unwrap();
+                assert_eq!(nav.curve.segment_timestamp, 1);
+                assert_eq!(nav.curve.route_active, second <= 5);
+                assert_eq!(nav.route_state == 1, second <= 5);
+                assert_eq!(frame.lane_count(), if second == 6 { 0 } else { 4 });
+            }
+        }
+    }
+
+    #[test]
     fn tucson_padding_keeps_the_curve_route_alive() {
         // Valid 0x4B9 (route 1, path 8) then the FF padding the Tucson sends.
         let route = segment([0, 0, 0x41, 0, 0, 0, 0, 0]);

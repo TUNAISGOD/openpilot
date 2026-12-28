@@ -2,7 +2,7 @@
 use super::{
     curve::{STUB_EXIT_BRANCH_TYPE, STUB_MERGE_BRANCH_TYPE},
     display_route::Route,
-    selected_turn::{ApproachEvidence, ROUTE_AGE},
+    selected_turn::{ApproachEvidence, MOVING_AGE, RAMP_AGE, ROUTE_AGE},
 };
 use openpilot_can::Packet;
 use openpilot_cereal::car_capnp::car_state::vehicle_navi_display_route;
@@ -36,6 +36,7 @@ struct Selection {
 
 #[derive(Clone, Copy)]
 struct Point {
+    moving: u64,
     target: f64,
     first_seen: u64,
     last_seen: u64,
@@ -95,14 +96,14 @@ impl Preview {
         self.status == 2
             && self.epoch != 0
             && stamp >= self.epoch
-            && fresh(self.now, stamp, ROUTE_AGE)
+            && fresh(self.now, stamp, RAMP_AGE)
             && distance >= 1.
             && matches!(side, 1 | 2)
             && self.turn.as_ref().is_some_and(|turn| {
                 !turn.city
                     && turn.side == side
                     && turn.first_seen >= self.epoch
-                    && fresh(self.now, turn.last_seen, ROUTE_AGE)
+                    && fresh(self.now, turn.last_seen, RAMP_AGE)
                     && (turn.distance as f32 - distance).abs() <= EXIT_AGREEMENT_METERS
             })
     }
@@ -166,6 +167,11 @@ impl DisplayTurns {
         }
         if let Some(tick) = self.tick {
             if fresh(now, tick, MAX_GAP) {
+                if speed >= 1. {
+                    for point in &mut self.points {
+                        point.moving += now - tick;
+                    }
+                }
                 self.odometer += speed.max(0.) * (now - tick) as f64 / SECOND as f64;
             } else {
                 *self = Self {
@@ -251,6 +257,13 @@ impl DisplayTurns {
                 _ => {}
             }
         }
+        self.points.retain(|point| {
+            if point.city {
+                point.moving <= MOVING_AGE && fresh(now, point.first_seen, ROUTE_AGE)
+            } else {
+                fresh(now, point.last_seen, RAMP_AGE)
+            }
+        });
     }
 
     fn live(&self, now: u64) -> bool {
@@ -387,6 +400,7 @@ impl DisplayTurns {
             }
         } else {
             self.points.push(Point {
+                moving: 0,
                 target,
                 first_seen: stamp,
                 last_seen: stamp,
@@ -679,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn closest_city_turn_stays_visible_through_control_candidate_expiry() {
+    fn closest_city_turn_stays_visible_through_sparse_route_updates() {
         let mut driver = Driver::default();
         let mut control = super::super::selected_turn::SelectedTurn::default();
         for i in 0..93 {
@@ -698,7 +712,7 @@ mod tests {
                 .update(&packets, 0, now, 4., true, driver.route.route());
             let published = control.update(&packets, 0, now, 4., true);
             if i == 92 {
-                assert_eq!(published, None);
+                assert_eq!(published, Some((2, 27.)));
                 let turn = driver
                     .turns
                     .preview(driver.route.route(), 0, 0., None)
@@ -884,8 +898,12 @@ mod tests {
             assert_eq!(turn.first_seen, 1500 * MS);
             assert_eq!(turn.connectable, expected, "offset {offset}");
             if offset > 450 {
-                let turn = driver.drive(u64::from(offset - 225 - 30), 2.).turn.unwrap();
-                assert_eq!(turn.distance, 225.);
+                // Reach the junction before the moving-time deadline.
+                let turn = driver
+                    .drive(100, f64::from(offset - 225 - 30) / 50.)
+                    .turn
+                    .unwrap();
+                assert!((turn.distance - 225.).abs() < 1e-6);
                 assert!(!turn.connectable, "offset {offset}");
             }
         }
@@ -939,7 +957,7 @@ mod tests {
         driver.drive(28, 2.);
         assert!(driver.drive(1, 2.).turn.unwrap().connectable);
         // Stop refreshing the selection until ROUTE_AGE lapses.
-        for _ in 0..90 {
+        for _ in 0..720 {
             driver.tick(driver.ms + 500, 0., vec![]);
         }
         let expired = driver.tick(driver.ms + 500, 0., vec![]);
@@ -976,27 +994,21 @@ mod tests {
         driver.tick(1_000, 0., vec![frame(0x4B9, ACTIVE)]);
         driver.tick(1_500, 0., vec![stub(0x49, -7, 1_984, true)]);
         driver.drive(65, 18.);
-        for _ in 0..90 {
-            driver.tick(driver.ms + 500, 18., vec![]);
+        while driver.ms < 151_500 {
+            driver.tick(driver.ms + 500, 0., vec![]);
         }
-        let now = driver.ms;
         let last = driver.turns.preview(driver.route.route(), 0, 0., None);
-        // The display is live, but the original stub is already too old
-        // for control. A new zone alone must not refresh that evidence.
-        assert!(!last.permits_exit(1, 589., 1_500 * MS));
-        assert!(!last.permits_exit(1, 589., now * MS));
-        assert_eq!(last.turn.unwrap().distance, 589.);
-        let expired = driver.tick(now + 1, 18., vec![]);
-        assert_eq!(expired.status, 1);
-        assert!(expired.continuity_lost && expired.turn.is_none());
-        assert!(!expired.permits_exit(1, 589., 1_500 * MS));
-        let resumed = driver.tick(now + 250, 18., vec![frame(0x4B9, ACTIVE)]);
-        assert!(resumed.continuity_lost && resumed.turn.is_none());
-        let fresh = driver.tick(now + 500, 18., vec![stub(0x49, -7, 580, true)]);
-        assert!(fresh.continuity_lost);
+        assert!(last.permits_exit(1, 1399., 1_500 * MS));
+        let expired = driver.tick(151_501, 0., vec![]);
+        assert_eq!(expired.status, 2);
+        assert!(expired.turn.is_none());
+        assert!(driver
+            .tick(152_000, 0., vec![frame(0x4B9, ACTIVE)])
+            .turn
+            .is_none());
+        let fresh = driver.tick(152_500, 0., vec![stub(0x49, -7, 580, true)]);
         assert!(!fresh.permits_exit(1, 580., 1_500 * MS));
-        assert!(fresh.permits_exit(1, 580., (now + 500) * MS));
-        assert_eq!(fresh.turn.unwrap().first_seen, (now + 500) * MS);
+        assert!(fresh.permits_exit(1, 580., 152_500 * MS));
     }
 
     #[test]
@@ -1217,12 +1229,12 @@ mod tests {
             .turn
             .is_none());
         assert!(driver.tick(5500, 0., vec![city(64, 100)]).turn.is_some());
-        for _ in 0..89 {
+        for _ in 0..719 {
             assert!(driver.tick(driver.ms + 500, 0., vec![]).turn.is_some());
         }
-        assert_eq!(driver.tick(50_500, 0., vec![city(64, 100)]).status, 1);
+        assert_eq!(driver.tick(365_500, 0., vec![city(64, 100)]).status, 1);
         assert!(driver
-            .tick(51_000, 0., vec![frame(0x4B9, ACTIVE)])
+            .tick(366_000, 0., vec![frame(0x4B9, ACTIVE)])
             .turn
             .is_none());
     }
@@ -1230,10 +1242,10 @@ mod tests {
     fn expired_selection(speed: f64) -> Driver {
         let mut driver = Driver::default();
         driver.tick(1000, 0., vec![frame(0x4B9, ACTIVE), city(64, 100)]);
-        for _ in 0..90 {
+        for _ in 0..720 {
             driver.tick(driver.ms + 500, speed, vec![]);
         }
-        let expired = driver.tick(46_500, speed, vec![]);
+        let expired = driver.tick(361_500, speed, vec![]);
         assert_eq!(expired.status, 1);
         assert!(expired.turn.is_none());
         assert_eq!(expired.continuity_lost, speed == 0.);
@@ -1244,14 +1256,14 @@ mod tests {
     #[test]
     fn expired_approach_identity_has_a_fixed_deadline_and_no_turn() {
         let mut driver = expired_selection(0.);
-        while driver.ms < 58_000 {
+        while driver.ms < 373_000 {
             let preview = driver.tick(driver.ms + 500, 0., vec![city(64, 100)]);
             assert_eq!(preview.epoch, 1_000 * MS);
             assert!(preview.continuity_lost);
             assert!(preview.turn.is_none());
             assert!(preview.merge.is_none());
         }
-        let preview = driver.tick(58_500, 0., vec![city(64, 100)]);
+        let preview = driver.tick(373_500, 0., vec![city(64, 100)]);
         assert_eq!(preview.epoch, 0);
         assert!(!preview.continuity_lost);
         assert!(preview.turn.is_none());
@@ -1262,9 +1274,9 @@ mod tests {
         use openpilot_cereal::car_capnp::car_state;
 
         let mut driver = expired_selection(0.);
-        driver.tick(47_000, 0., vec![frame(0x4B9, u64::MAX)]);
-        let preview = driver.tick(47_500, 0., vec![frame(0x4B9, ACTIVE)]);
-        assert_eq!(preview.epoch, 47_500 * MS);
+        driver.tick(362_000, 0., vec![frame(0x4B9, u64::MAX)]);
+        let preview = driver.tick(362_500, 0., vec![frame(0x4B9, ACTIVE)]);
+        assert_eq!(preview.epoch, 362_500 * MS);
         assert!(preview.turn.is_none());
         assert!(preview.continuity_lost);
         let mut message = capnp::message::Builder::new_default();
@@ -1278,14 +1290,14 @@ mod tests {
         assert_eq!(display.get_display_turn_mono_time(), 0);
         assert_eq!(display.get_display_turn_distance(), 0.);
 
-        let far = driver.tick(48_000, 0., vec![city(64, 1997)]);
+        let far = driver.tick(363_000, 0., vec![city(64, 1997)]);
         assert!(far.continuity_lost);
         assert!(!far.turn.unwrap().connectable);
-        driver.tick(48_500, 0., vec![city(64, 140)]);
+        driver.tick(363_500, 0., vec![city(64, 140)]);
         let near = driver.drive(2, 0.);
         assert!(near.continuity_lost); // The display worker must verify the map match.
         let turn = near.turn.unwrap();
-        assert_eq!(turn.first_seen, 48_500 * MS);
+        assert_eq!(turn.first_seen, 363_500 * MS);
         assert!(turn.connectable);
     }
 
@@ -1293,33 +1305,33 @@ mod tests {
     fn reroute_path_change_and_signal_loss_break_display_continuity() {
         for reset in [PATH, RECALCULATING, 1 << 22 | 9 << 13] {
             let mut driver = expired_selection(0.);
-            driver.tick(47_000, 0., vec![frame(0x4B9, reset)]);
-            let same_path = driver.tick(47_500, 0., vec![frame(0x4B9, ACTIVE)]);
+            driver.tick(362_000, 0., vec![frame(0x4B9, reset)]);
+            let same_path = driver.tick(362_500, 0., vec![frame(0x4B9, ACTIVE)]);
             assert!(!same_path.continuity_lost);
             assert!(same_path.turn.is_none());
         }
         let mut driver = expired_selection(0.);
-        for ms in [47_000, 47_500, 48_000] {
+        for ms in [362_000, 362_500, 363_000] {
             driver.feed(ms, 0., vec![frame(0x4A3, 0)], true);
         }
-        let recovered = driver.tick(48_500, 0., vec![frame(0x4B9, ACTIVE)]);
+        let recovered = driver.tick(363_500, 0., vec![frame(0x4B9, ACTIVE)]);
         assert!(!recovered.continuity_lost);
         assert!(recovered.turn.is_none());
 
         let mut driver = expired_selection(0.);
-        driver.feed(47_000, 0., vec![], false);
-        let recovered = driver.tick(47_500, 0., vec![frame(0x4B9, ACTIVE)]);
+        driver.feed(362_000, 0., vec![], false);
+        let recovered = driver.tick(362_500, 0., vec![frame(0x4B9, ACTIVE)]);
         assert!(!recovered.continuity_lost);
 
         let mut driver = expired_selection(0.);
-        let recovered = driver.tick(47_100, 0., vec![frame(0x4B9, ACTIVE)]);
+        let recovered = driver.tick(362_100, 0., vec![frame(0x4B9, ACTIVE)]);
         assert!(!recovered.continuity_lost);
     }
 
     #[test]
     fn an_already_passed_turn_does_not_require_a_display_hold() {
         let mut driver = expired_selection(10.);
-        let resumed = driver.tick(47_000, 10., vec![frame(0x4B9, ACTIVE)]);
+        let resumed = driver.tick(362_000, 10., vec![frame(0x4B9, ACTIVE)]);
         assert_eq!(resumed.status, 2);
         assert!(resumed.turn.is_none());
         assert!(!resumed.continuity_lost);

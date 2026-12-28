@@ -229,6 +229,7 @@ pub fn run(
     ));
     let mut frame_count = 0u64;
     let mut noo_aux_filter = noo_aux::Filter::default();
+    let mut lane_estimator = noo_aux::lane::Estimator::default();
     let mut parallax_sampler = openpilot_jetlink::parallax::SideSampler::default();
     // Set while frames are answered by the peer model only.
     let mut internal_stale = false;
@@ -373,9 +374,7 @@ pub fn run(
         let noo_vector = noo_inputs.as_ref().map(noo::vector);
         if let Some(inputs) = noo_inputs.as_ref() {
             noo_aux_filter.set_turn(noo_aux::turn(inputs), noo_now);
-            let lanes = inputs.navi.as_ref().and_then(|n| n.lanes.as_ref());
-            noo_aux_filter
-                .set_map_lanes(lanes.map_or(0, |l| l.count), lanes.map_or(0, |l| l.current));
+            noo_aux_filter.update_lane_source(inputs, sources.car.get_vehicle_navi_lane_count());
         }
         let navigation = navigation_input
             .update(
@@ -758,7 +757,7 @@ pub fn run(
             // Use the current lines for desire, but commit the filter only once
             // this frame has passed the same publication deadline as modelV2.
             let mut noo_line_block = [false; 2];
-            let pending_aux = prediction.noo_aux.as_ref().map(|aux| {
+            let mut pending_aux = prediction.noo_aux.as_ref().map(|aux| {
                 let aux_now = process::monotonic();
                 let mut next = noo_aux_filter.clone();
                 let out = next.update(aux, v_ego, aux_now);
@@ -842,26 +841,17 @@ pub fn run(
                 .model
                 .get_root_as_reader::<event::Reader>()?
                 .get_valid();
-            let mut fresh = true;
-            if let Some((aux, next, mut out, mono_ns, boot_ns)) = pending_aux {
-                fresh = external.valid_at_publish()
-                    && (!bounded_fallback || before_deadline())
-                    && standby_publishable();
-                out.valid &= model_valid && fresh;
-                if out.valid {
-                    noo_aux_filter = next;
-                }
-                publishers.send(
-                    "nooAux",
-                    &noo_aux::message(aux, &out, frame.metadata.frame_id, mono_ns, boot_ns)?,
-                )?;
-            }
-            fresh = fresh && external.valid_at_publish();
+            let mut fresh = external.valid_at_publish();
             jetlink::persist(&params, &mut external_stored, &external.status)?;
             fresh = fresh && (!bounded_fallback || before_deadline()) && standby_publishable();
             // A Jetlink frame may expire while publication is built.
             model_valid &= fresh;
             if model_valid {
+                if let Some((_, next, out, ..)) = pending_aux.as_mut() {
+                    if out.valid {
+                        std::mem::swap(&mut noo_aux_filter, next);
+                    }
+                }
                 noo_aux_filter.lane_change(
                     match publication.desire.lane_change_state {
                         openpilot_desire::types::State::Off => 0,
@@ -972,6 +962,26 @@ pub fn run(
             publishers.send(
                 "cameraOdometry",
                 &capnp::serialize::write_message_to_words(&messages.pose),
+            )?;
+            // Publish after the latency-critical model and pose. A model
+            // without an auxiliary head supplies only lane evidence. Its
+            // signal/stop-line event stays invalid, with no fabricated logits.
+            let (raw, mut out, mono_ns, boot_ns) = pending_aux.map_or_else(
+                || (&[][..], noo_aux::Output::default(), now, noo_aux::boot_ns()),
+                |(aux, _, out, mono, boot)| (&aux[..], out, mono, boot),
+            );
+            out.valid &= model_valid;
+            out.map_lanes = noo_aux_filter.map_lanes();
+            out.position = lane_estimator.observe(
+                messages.model.get_root_as_reader::<event::Reader>()?,
+                sources.car,
+                out.map_lanes[0],
+                model_valid && subscribers.state.topic("carState")?.fresh(desire_now, 0.25),
+                now,
+            );
+            publishers.send(
+                "nooAux",
+                &noo_aux::message(raw, &out, frame.metadata.frame_id, mono_ns, boot_ns)?,
             )?;
             // A turn-intent candidate goes to the next frame's desire update
             // (LeverTurnIntent), which takes it only where the gates allow.

@@ -16,6 +16,99 @@ use openpilot_ui_framework::{
     text_layout,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaneBadge {
+    pub(super) index: i8,
+    pub(super) count: i8,
+    pub(super) confirmed: bool,
+}
+
+impl LaneBadge {
+    pub(super) fn read(context: &Context) -> Option<Self> {
+        use openpilot_cereal::log_capnp::event;
+        let sm = context.messages.borrow();
+        let topic = sm.state.topic("nooAux").ok()?;
+        let now = (context.now_monotonic)();
+        if !topic.seen || !(0. ..=0.25).contains(&(now - topic.log_mono_time as f64 * 1e-9)) {
+            return None;
+        }
+        let event::NooAux(Ok(lanes)) = topic.event().ok()?.which().ok()? else {
+            return None;
+        };
+        let (index, count) = (lanes.get_lane_index(), lanes.get_map_lane_count());
+        (lanes.get_lane_valid()
+            && (1..=count).contains(&index)
+            && matches!(lanes.get_lane_confidence(), 1 | 2))
+        .then_some(Self {
+            index,
+            count,
+            confirmed: lanes.get_lane_confidence() == 2,
+        })
+    }
+
+    pub(super) fn paint(
+        self,
+        draw: &mut dyn Draw,
+        rect: Rect,
+        model: Option<Rect>,
+    ) -> Result<(), Error> {
+        let Some(slot) = compact::lane_slot(rect) else {
+            return Ok(());
+        };
+        if model.is_some_and(|r| r.y + r.height + 2. >= slot.y) {
+            return Ok(());
+        }
+        let (tint, suffix) = if self.confirmed {
+            (color(48, 255, 221, 255), "차로")
+        } else {
+            (color(255, 190, 64, 255), " 추정")
+        };
+        let label = format!("{}/{}{}", self.index, self.count, suffix);
+        draw.rounded(slot, 0.25, color(0, 0, 0, 195))?;
+        // Strokes are inset so the occupied rectangle is exactly the slot.
+        for (x, y, dx, dy) in [
+            (1., 1., 80., 0.),
+            (1., 23., 80., 0.),
+            (1., 1., 0., 22.),
+            (81., 1., 0., 22.),
+        ] {
+            let length: f32 = dx + dy;
+            let point = |t: f32| Point {
+                x: slot.x + x + dx * t / length,
+                y: slot.y + y + dy * t / length,
+            };
+            let mut at = 0.;
+            while at < length {
+                let end = if self.confirmed {
+                    length
+                } else {
+                    (at + 5_f32).min(length)
+                };
+                draw.line(point(at), point(end), 2., tint)?;
+                at = end + 3.;
+            }
+        }
+        let size = fit(draw, &label, 17., 74., 18.);
+        style::text(
+            draw,
+            Text {
+                value: &label,
+                position: [
+                    f64::from(slot.x + slot.width / 2.),
+                    f64::from(slot.y + slot.height / 2.),
+                ],
+                size,
+                font: Font::Display,
+                color: tint,
+                anchor: Anchor::Center,
+                border: 0.,
+                shadow: 0.,
+                y_offset: 0.,
+            },
+        )
+    }
+}
+
 // SR and the road share the strip between Jetson and the speed labels.
 // Reserve the full NOO height even if its measured width makes it shrink.
 pub(super) fn draw_jetson_diagnostics(
@@ -27,12 +120,14 @@ pub(super) fn draw_jetson_diagnostics(
     ratio: &str,
     road: &str,
 ) -> Result<f64, Error> {
-    let (noo_right, noo_top) =
-        compact::noo_corner(rect, f64::INFINITY, 22. * draw.font_scale() + 10.);
+    let [noo_left, ..] = compact::driver_inset(rect);
     let mut left = (f64::from(rect.x) + 240.).max(clock_right + 6.);
-    let top = f64::from(badge.y) + f64::from(badge.height) + 3.;
-    let right = noo_right - 6.;
-    let bottom = (label_top - 4.).min(noo_top - 5.);
+    let top = (f64::from(badge.y) + f64::from(badge.height) + 3.).max(f64::from(rect.y) + 74.);
+    let right = noo_left - 7.; // Include the 1 px text outline in the 6 px clearance.
+    let bottom = label_top - 4.;
+    if right - left < 24. || bottom - top < 5. {
+        return Ok(bottom);
+    }
     let height = (bottom - top).max(1.);
     let ratio_width = (right - left) * 0.4;
     for (text, width) in [(ratio, ratio_width), (road, right - left)] {
@@ -68,7 +163,9 @@ impl Hud {
         position: [f64; 2],
     ) -> Result<(bool, f64, f64, f64), Error> {
         let [x, y] = position;
-        let time_x = x + f64::from(wheel.width) / 2.0 + 15.0;
+        // The wide wheel-lane icon reaches x+50. Leave room for the
+        // outline while keeping the clock's right edge at or before 215.
+        let time_x = x + f64::from(wheel.width) + 5.0;
         let mut right = time_x;
         let ui = self.context.ui.borrow();
         let date_mode = ui.slow.show_date_time;
@@ -82,11 +179,17 @@ impl Hud {
         let mut bottom = y;
         match date_mode {
             1 => {
-                let time_font = (f64::from(wheel.height) * 1.05).trunc();
-                let date_font = (time_font * 0.58).trunc().max(18.0);
+                let time_font = fit(
+                    draw,
+                    &time,
+                    (f64::from(wheel.height) * 1.05).trunc(),
+                    117.,
+                    46.,
+                );
+                let date_font = fit(draw, &date, 30., 117., 26.);
                 let time_size = text_layout::measure(draw, Font::Display, &time, time_font, 0.0);
                 let date_size = text_layout::measure(draw, Font::Display, &date, date_font, 0.0);
-                let gap = (time_font * 0.02).trunc().max(2.0);
+                let gap = 5.;
                 let total = f64::from(time_size.y) + gap + f64::from(date_size.y);
                 let base_y = y - total / 2.0;
                 let width = f64::from(time_size.x.max(date_size.x));
@@ -126,6 +229,7 @@ impl Hud {
                         color(255, 255, 255, 220),
                     )
                 };
+                let size = fit(draw, text, size, 117., 72.);
                 let measured = text_layout::measure(draw, Font::Display, text, size, 0.0);
                 common::styled(
                     draw,
@@ -158,7 +262,7 @@ impl Hud {
         label_top: f64,
     ) -> Result<Option<f64>, Error> {
         let debug = self.context.ui.borrow().slow.show_debug_ui;
-        if traffic_drawn || debug == 0 {
+        if (traffic_drawn && self.jetson.last_badge.is_none()) || debug == 0 {
             return Ok(None);
         }
         let messages = self.context.messages.borrow();
@@ -343,35 +447,37 @@ impl Hud {
                     "right" => ("->", color(0, 255, 100, 240)),
                     _ => ("U", color(255, 220, 80, 240)),
                 };
+                let size = fit(draw, text, 48., 44., 44.);
                 style::text(
                     draw,
                     Text {
                         value: text,
                         position: [x + 24.0, y],
-                        size: 48.0,
+                        size,
                         font: Font::Display,
                         color: tint,
                         anchor: Anchor::Center,
                         border: 1.0,
-                        shadow: 8.0,
+                        shadow: 3.0,
                         y_offset: 0.0,
                     },
                 )?;
             }
             _ => return Ok(None),
         }
-        let size = text_layout::measure(draw, Font::SemiBold, remain, 28.0, 0.0);
+        let font = fit(draw, remain, 28., 44., 36.);
+        let size = text_layout::measure(draw, Font::Display, remain, font, 0.0);
         style::text(
             draw,
             Text {
                 value: remain,
                 position: [x + 24.0 + 24.0 + 5.0, (y - f64::from(size.y) / 2.0).trunc()],
-                size: 28.0,
+                size: font,
                 font: Font::Display,
                 color: color(255, 255, 255, 235),
                 anchor: Anchor::LeftTop,
                 border: 1.0,
-                shadow: 8.0,
+                shadow: 3.0,
                 y_offset: 0.0,
             },
         )?;

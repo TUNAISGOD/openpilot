@@ -32,6 +32,7 @@ pub struct Snapshot {
 type TrafficInfo = (String, String, Option<f64>);
 type OverlayKey = (
     Option<crate::overlay_state::Key>,
+    Option<side::LaneBadge>,
     Option<TrafficInfo>,
     bool,
     bool,
@@ -240,8 +241,10 @@ impl Widget for Hud {
                 catalog.language(),
             )
         });
+        let lane = side::LaneBadge::read(&self.context);
         let key = (
             state.key.clone(),
+            lane,
             self.traffic.clone(),
             self.top_icons,
             self.critical,
@@ -282,6 +285,9 @@ impl Widget for Hud {
                 let jetson_bottom = self.jetson.last_badge.map(|badge| {
                     debug_bottom.unwrap_or(f64::from(badge.y) + f64::from(badge.height))
                 });
+                if let Some(lane) = lane {
+                    lane.paint(draw, rect, model)?;
+                }
                 self.noo
                     .paint(draw, rect, model, self.context.big, jetson_bottom)
             },

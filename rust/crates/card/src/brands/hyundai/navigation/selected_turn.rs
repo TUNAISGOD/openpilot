@@ -7,8 +7,11 @@ use super::{
 use openpilot_can::Packet;
 
 const SECOND: u64 = 1_000_000_000;
-pub(super) const ROUTE_AGE: u64 = 45 * SECOND;
-const APPROACH_AGE: u64 = 90 * SECOND;
+pub(super) const ROUTE_AGE: u64 = 360 * SECOND;
+pub(super) const MOVING_AGE: u64 = 180 * SECOND;
+pub(super) const RAMP_AGE: u64 = 150 * SECOND;
+// A distant initial A9 must still go through the independent approach matcher.
+const DIRECT_AGE: u64 = 45 * SECOND;
 const MIN_APPROACH_REPEAT: u64 = 50_000_000;
 const MIN_SELECTION_RECONFIRMATION: u64 = 10 * SECOND;
 const SAME_TURN_DISTANCE: f64 = 15.;
@@ -28,6 +31,7 @@ pub(crate) struct ApproachEvidence {
 }
 
 struct ApproachPoint {
+    moving: u64,
     target: f64,
     angle: f64,
     initial_distance: u16,
@@ -71,7 +75,7 @@ impl Approach {
             return;
         }
         let in_initial_range =
-            (451..=1200).contains(&offset) && (60. ..=120.).contains(&angle.abs());
+            (451..=1500).contains(&offset) && (45. ..=135.).contains(&angle.abs());
         match &mut self.progress {
             ApproachProgress::Waiting => {
                 if !self.route.includes(stamp)
@@ -84,6 +88,7 @@ impl Approach {
                     return;
                 }
                 self.progress = ApproachProgress::First(ApproachPoint {
+                    moving: 0,
                     target,
                     angle,
                     initial_distance: offset,
@@ -95,13 +100,13 @@ impl Approach {
                 let gap = target - point.target;
                 if gap.abs() < SAME_TURN_DISTANCE {
                     if (point.angle - angle).abs() > APPROACH_ANGLE_TOLERANCE
-                        || !(60. ..=120.).contains(&angle.abs())
+                        || !(45. ..=135.).contains(&angle.abs())
                     {
                         self.reject();
                     } else if in_initial_range
                         && f64::from(point.initial_distance.abs_diff(offset)) < SAME_TURN_DISTANCE
                         && stamp > point.last_seen
-                        && fresh(stamp, point.first_seen, ROUTE_AGE)
+                        && fresh(stamp, point.first_seen, DIRECT_AGE)
                     {
                         point.last_seen = stamp;
                     }
@@ -119,6 +124,8 @@ impl Approach {
 
 #[derive(Clone, Copy)]
 struct Point {
+    moving: u64,
+    near: bool,
     target: f64,
     angle: f64,
     stamp: u64,
@@ -157,8 +164,9 @@ impl SelectedTurn {
         let (path, selection_stamp) = self.selection?;
         let distance = point.target - self.odometer;
         (control_side == 0
-            && self.tick.checked_sub(point.last_seen)? > ROUTE_AGE
-            && fresh(self.tick, point.first_seen, APPROACH_AGE)
+            && self.tick.checked_sub(point.last_seen)? > DIRECT_AGE
+            && fresh(self.tick, point.first_seen, ROUTE_AGE)
+            && point.moving <= MOVING_AGE
             && (1. ..=225.).contains(&distance)
             && point.last_seen - point.first_seen >= MIN_APPROACH_REPEAT
             && selection_stamp.checked_sub(point.first_seen)? >= MIN_SELECTION_RECONFIRMATION
@@ -195,6 +203,15 @@ impl SelectedTurn {
             self.reset();
         }
         if self.tick != 0 {
+            if speed >= 1. {
+                let delta = now - self.tick;
+                for point in &mut self.points {
+                    point.moving += delta;
+                }
+                if let ApproachProgress::First(point) = &mut self.approach.progress {
+                    point.moving += delta;
+                }
+            }
             self.odometer += speed.max(0.) * (now - self.tick) as f64 / SECOND as f64;
         }
         self.tick = now;
@@ -229,16 +246,20 @@ impl SelectedTurn {
         }
         if let ApproachProgress::First(point) = &self.approach.progress {
             let unconfirmed = point.last_seen - point.first_seen < MIN_APPROACH_REPEAT;
-            if !fresh(now, point.first_seen, APPROACH_AGE)
-                || (unconfirmed && !fresh(now, point.first_seen, ROUTE_AGE))
+            if !fresh(now, point.first_seen, ROUTE_AGE)
+                || point.moving > MOVING_AGE
+                || (unconfirmed && !fresh(now, point.first_seen, DIRECT_AGE))
                 || point.target - self.odometer < 1.
             {
                 self.approach.reject();
             }
         }
         // Keep a just-passed/ambiguous turn as a blocker while traversing it.
-        self.points
-            .retain(|p| fresh(now, p.stamp, ROUTE_AGE) && p.target >= self.odometer - 20.);
+        self.points.retain(|p| {
+            fresh(now, p.stamp, if p.near { ROUTE_AGE } else { DIRECT_AGE })
+                && p.moving <= MOVING_AGE
+                && p.target >= self.odometer - 20.
+        });
         let p = self.points.first()?;
         let remaining = p.target - self.odometer;
         (!p.ambiguous
@@ -357,10 +378,13 @@ impl SelectedTurn {
                     .iter_mut()
                     .find(|p| (p.target - target).abs() < 15.)
                 {
+                    point.near |= offset <= 450;
                     point.ambiguous |= point.angle.signum() != angle.signum();
                     return;
                 }
                 let mut point = Point {
+                    moving: 0,
+                    near: offset <= 450,
                     target,
                     angle,
                     stamp,
@@ -513,6 +537,17 @@ mod tests {
     }
 
     #[test]
+    fn city_deadlines_include_stops_only_in_wall_time() {
+        for (speed, limit) in [(1., 180_000), (0., 360_000)] {
+            let mut decoder = start(city(-64, 210), city(-64, 210), 100);
+            continue_driving(&mut decoder, FIRST + limit, speed, true);
+            assert_eq!(decoder.candidate_stamp(), FIRST * MS);
+            continue_driving(&mut decoder, FIRST + limit + 101, speed, true);
+            assert_eq!(decoder.candidate_stamp(), 0);
+        }
+    }
+
+    #[test]
     fn approach_keeps_only_the_original_first_turn_past_legacy_expiry() {
         let mut decoder = start(city(-65, 1058), city(-65, 1058), 39);
         drive(&mut decoder, LAST, 0., vec![city(-65, 1058)]);
@@ -552,8 +587,8 @@ mod tests {
             (city(-65, 1058), city(-51, 1058), 87),
             (city(-65, 1058), city(65, 1058), 87),
             (city(-65, 450), city(-65, 450), 87),
-            (city(-65, 1201), city(-65, 1201), 87),
-            (city(-42, 1058), city(-42, 1058), 87),
+            (city(-65, 1501), city(-65, 1501), 87),
+            (city(-31, 1058), city(-31, 1058), 87),
         ] {
             let mut decoder = start(first, repeat, delay);
             continue_driving(&mut decoder, 55_000, 16., true);
@@ -567,16 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn approach_age_window_starts_at_last_observation_expiry_and_ends_at_first_plus_90s() {
+    fn approach_age_window_starts_at_last_observation_expiry_and_ends_at_first_plus_360s() {
         let mut decoder = start(city(-65, 1058), city(-65, 1058), LAST - FIRST);
         continue_driving(&mut decoder, LAST + 45_000, 20., true);
         assert_eq!(decoder.candidate_stamp(), 0);
         assert!(decoder.approach_evidence(0).is_none());
         continue_driving(&mut decoder, LAST + 45_001, 20., true);
         assert!(decoder.approach_evidence(0).is_some());
-        continue_driving(&mut decoder, FIRST + 90_000, 0., true);
+        continue_driving(&mut decoder, FIRST + 360_000, 0., true);
         assert!(decoder.approach_evidence(0).is_some());
-        continue_driving(&mut decoder, FIRST + 90_001, 0., true);
+        continue_driving(&mut decoder, FIRST + 360_001, 0., true);
         assert!(decoder.approach_evidence(0).is_none());
     }
 
@@ -627,11 +662,11 @@ mod tests {
         }
 
         let mut decoder = start(city(-65, 1058), city(-65, 1058), LAST - FIRST);
-        continue_driving(&mut decoder, 46_101, 0., false);
-        drive(&mut decoder, 46_300, 0., vec![frame(0x4B9, ACTIVE)]);
-        drive(&mut decoder, 46_400, 0., vec![city(-65, 1058)]);
-        drive(&mut decoder, 46_500, 0., vec![city(-65, 1058)]);
-        continue_driving(&mut decoder, 100_000, 16., true);
+        continue_driving(&mut decoder, 361_101, 0., false);
+        drive(&mut decoder, 361_300, 0., vec![frame(0x4B9, ACTIVE)]);
+        drive(&mut decoder, 361_400, 0., vec![city(-65, 1058)]);
+        drive(&mut decoder, 361_500, 0., vec![city(-65, 1058)]);
+        continue_driving(&mut decoder, 415_000, 16., true);
         assert!(decoder.approach_evidence(0).is_none());
     }
 }

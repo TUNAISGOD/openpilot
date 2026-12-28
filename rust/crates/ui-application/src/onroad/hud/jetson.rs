@@ -343,6 +343,19 @@ impl JetsonHud {
                 top = top.max(self.clock_edge.1 + 8.0);
             }
         }
+        if !big {
+            if let Some(slot) = super::compact::lane_slot(rect) {
+                let total = sizes.iter().map(|(_, h)| h).sum::<f64>() + 14. * scale;
+                let fit = ((f64::from(slot.y) - top - 4.) / total)
+                    .min(room.max(1.) / width)
+                    .min(1.);
+                if fit > 0. && fit < 1. {
+                    scale *= fit;
+                    sizes = measure(scale);
+                    width = panel_width(&sizes, scale);
+                }
+            }
+        }
         let gap = 2.0 * scale;
         let pad = 5.0 * scale;
         let height = sizes.iter().map(|(_, height)| height).sum::<f64>();

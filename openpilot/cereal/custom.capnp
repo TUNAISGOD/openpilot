@@ -294,16 +294,24 @@ struct NooAux @0x80ae746ee2596b11 {
 	# Smoothed probabilities: left solid, left dashed, right solid, right dashed, left yellow, right yellow, blue.
 	lineProbs @22 :List(Float32);
 	# Estimated lane from the left (1-based, 0 unknown): yellow line on the left = 1, right edge = TMAP count,
-	# then counted lane changes.  Logged only.
+	# then counted lane changes. Geometry takes precedence when available.
 	laneIndex @23 :Int8;
-	# 0 none, 1 left yellow, 2 right edge, 3 counted lane change.
+	# 0 none, 1 left yellow, 2 right edge, 3 counted lane change, 4 model road edges.
 	laneIndexSource @24 :UInt8;
 	laneIndexAge @25 :Float32;
-	# TMAP lane count and lane (carrotNavi.laneCurrent), 0 unknown.
+	# TMAP lane count (stock fallback) and TMAP lane (carrotNavi.laneCurrent), 0 unknown.
 	mapLaneCount @26 :Int8;
 	mapLane @27 :Int8;
 	# Lane changes completed this drive (left negative), as counted by drivingd.
 	laneChanges @28 :Int16;
+	# Geometry from the published modelV2, independent of the optional signal head.
+	laneConfidence @29 :UInt8; # 0 unknown, 1 estimated, 2 confirmed
+	leftmostConfirmed @30 :Bool;
+	rightmostConfirmed @31 :Bool;
+	dedicatedExitLane @32 :Bool;
+	# Selected-path epoch of a right signal with recent right edge evidence.
+	exitSignalEpoch @33 :UInt64;
+	laneValid @34 :Bool; # independent of Event.valid (auxiliary signal head)
 }
 
 # plannerd stop-line decision from `nooAux` (NooSignalStop 1).
