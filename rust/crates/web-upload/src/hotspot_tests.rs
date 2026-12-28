@@ -28,6 +28,7 @@ thread_local! {
 
 #[derive(Default)]
 struct Shared {
+    statuses: Mutex<std::collections::VecDeque<u16>>,
     requests: Mutex<Vec<(String, usize)>>,
     /// Tunnels that break after this many request bytes, in order.
     cuts: Mutex<Vec<usize>>,
@@ -137,7 +138,7 @@ fn tunnel(
     Ok(())
 }
 
-/// The body, or None if the connection ended early. Files are sent in chunks.
+/// The body, or None if the connection ended early.
 fn body(reader: &mut impl BufRead, headers: &HashMap<String, String>) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     if let Some(size) = headers.get("content-length") {
@@ -183,6 +184,15 @@ fn serve(mut socket: TcpStream, state: &Shared) {
         .lock()
         .unwrap()
         .push((line.trim_end().to_owned(), size));
+    if line.starts_with("PUT ") {
+        assert_eq!(headers["content-length"], size.to_string());
+        assert_eq!(headers["x-file-size"], size.to_string());
+        assert!(!headers.contains_key("transfer-encoding"));
+    }
+    if let Some(status) = state.statuses.lock().unwrap().pop_front() {
+        let _ = write!(socket, "HTTP/1.1 {status} Error\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops");
+        return;
+    }
     let reply = if line.contains("/session ") {
         r#"{"ok":true,"token":"issued"}"#.to_owned()
     } else {
@@ -216,6 +226,10 @@ fn log_folder(size: usize) -> tempfile::TempDir {
 #[test]
 fn every_policy_uses_the_phone_only_for_public_hosts_on_the_hotspot() {
     let fixture = Fixture::new(&[]);
+    assert!(crate::uses_hotspot_route(&fixture.base));
+    for host in ["192.168.1.20", "100.85.0.1", "nas.ts.net", "localhost"] {
+        assert!(!crate::uses_hotspot_route(&format!("https://{host}")));
+    }
     let select = |policy, host: &str| {
         let url = url::Url::parse(&format!("https://{host}/api")).unwrap();
         let clients = agent(policy);
@@ -236,6 +250,7 @@ fn every_policy_uses_the_phone_only_for_public_hosts_on_the_hotspot() {
     }
     // Ordinary Wi-Fi: the real gateway check finds no registered hotspot.
     drop(fixture);
+    assert!(!crate::uses_hotspot_route("https://upload.invalid"));
     assert!(!select(socket, HOST).0);
 }
 
@@ -303,7 +318,7 @@ fn a_cut_put_is_repeated_from_the_start_on_the_phone() {
 }
 
 #[test]
-fn a_put_is_sent_twice_at_most() {
+fn transport_failures_allow_three_attempts_at_most() {
     let fixture = Fixture::new(&[CHUNK_SIZE; 5]);
     let folder = log_folder(6 * CHUNK_SIZE);
     let error = upload(&fixture.base, folder.path(), "segment--0").unwrap_err();
@@ -311,7 +326,7 @@ fn a_put_is_sent_twice_at_most() {
         panic!("{error}");
     };
     assert!(matches!(*source, Error::UploadTransport(_)));
-    assert_eq!(fixture.tunnels(), 2);
+    assert_eq!(fixture.tunnels(), 3);
     assert!(fixture.requests().is_empty());
     assert_eq!(fixture.hotspot.cached(), Some(true));
 }
@@ -390,4 +405,115 @@ fn a_cut_post_is_never_repeated() {
     let body = vec![1; 6 * CHUNK_SIZE];
     assert!(post_bytes_socket(&fixture.base, "text/plain", body, 12).is_err());
     assert_eq!(fixture.tunnels(), 1);
+}
+
+#[test]
+fn streamed_put_replays_only_transient_responses_with_fixed_length() {
+    let size = CHUNK_SIZE + 13;
+    let folder = log_folder(size);
+    for (statuses, attempts, success) in [
+        (vec![502, 503], 3, true),
+        (vec![429; 3], 4, true),
+        (vec![429; 4], 4, false),
+        (vec![502; 3], 3, false),
+        (vec![429, 502, 503], 3, false),
+        (vec![502, 429, 429], 4, true),
+        (vec![403], 1, false),
+        (vec![404], 1, false),
+    ] {
+        let fixture = Fixture::new(&[]);
+        *fixture.shared.statuses.lock().unwrap() = statuses.into();
+        assert_eq!(
+            upload(&fixture.base, folder.path(), "segment--0").is_ok(),
+            success
+        );
+        assert_eq!(fixture.tunnels(), attempts);
+        assert_eq!(fixture.requests().len(), attempts);
+        assert!(fixture.requests().iter().all(|(_, bytes)| *bytes == size));
+    }
+}
+
+#[test]
+fn empty_put_checks_the_file_even_if_the_client_never_reads_the_body() {
+    let fixture = Fixture::new(&[]);
+    let folder = log_folder(0);
+    let upload = FolderUpload {
+        local_folder: folder.path(),
+        directory: "device",
+        remote_path: "segment--0",
+        base_url: &fixture.base,
+        token: "token",
+        filenames: None,
+    };
+    let mut starts = 0;
+    let mut progress = |event: Progress<'_>| {
+        assert_eq!((event.sent, event.size, event.chunk), (0, 0, 0));
+        starts += 1;
+        if starts == 2 {
+            std::fs::write(folder.path().join(event.filename), b"new data")?;
+        }
+        Ok(())
+    };
+    let mut observer = Observer {
+        cancel: None,
+        progress: Some(&mut progress),
+    };
+    assert!(upload.run(&mut observer).unwrap());
+    let err = upload.run(&mut observer).unwrap_err();
+    assert!(err.to_string().contains("upload file size changed"));
+    assert_eq!(starts, 2);
+    assert_eq!(fixture.tunnels(), 1);
+    assert_eq!(fixture.requests().len(), 1);
+    assert_eq!(fixture.requests()[0].1, 0);
+}
+
+#[test]
+fn canceling_an_empty_upload_sends_nothing() {
+    let fixture = Fixture::new(&[]);
+    let folder = log_folder(0);
+    let result = FolderUpload {
+        local_folder: folder.path(),
+        directory: "device",
+        remote_path: "segment--0",
+        base_url: &fixture.base,
+        token: "token",
+        filenames: None,
+    }
+    .run(&mut Observer {
+        cancel: None,
+        progress: Some(&mut |_| Err(Error::Canceled)),
+    });
+    assert!(matches!(result, Err(Error::Canceled)));
+    assert_eq!(fixture.tunnels(), 0);
+}
+
+#[test]
+fn broken_pipe_during_streaming_restarts_the_whole_file() {
+    let fixture = Fixture::new(&[]);
+    let folder = log_folder(2 * CHUNK_SIZE);
+    let mut starts = 0;
+    let mut progress = |event: Progress<'_>| {
+        if event.sent == 0 {
+            starts += 1;
+        } else if starts == 1 {
+            return Err(Error::Io(io::ErrorKind::BrokenPipe.into()));
+        }
+        Ok(())
+    };
+    FolderUpload {
+        local_folder: folder.path(),
+        directory: "device",
+        remote_path: "segment--0",
+        base_url: &fixture.base,
+        token: "token",
+        filenames: None,
+    }
+    .run(&mut Observer {
+        cancel: None,
+        progress: Some(&mut progress),
+    })
+    .unwrap();
+    assert_eq!(starts, 2);
+    assert_eq!(fixture.requests().len(), 1);
+    assert_eq!(fixture.requests()[0].1, 2 * CHUNK_SIZE);
 }

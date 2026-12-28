@@ -31,6 +31,15 @@ pub use targets::{
 };
 pub use webdav::{LocalFiles, RouteSegment, WebDav, WebDavError};
 
+/// Use the same gateway, DNS and private-address checks as a file PUT.
+pub fn uses_hotspot_route(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|url| {
+        transport::agent(transport::Policy::File)
+            .select(&url)
+            .via_phone
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]

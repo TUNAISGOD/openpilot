@@ -132,10 +132,26 @@ pub(crate) fn run(
         Err(error) => Err(error),
     }
 }
+fn upload_concurrency(
+    configured: usize,
+    explicit: Option<&str>,
+    hotspot: impl FnOnce() -> bool,
+) -> usize {
+    match explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => worker::concurrency(Some(value)),
+        None if hotspot() => 1,
+        None => configured.clamp(1, 6),
+    }
+}
+
 fn execute(context: Arc<Context>) -> Result<Value, Error> {
     context.check()?;
     let total = context.segments.len();
-    let concurrency = context.settings.concurrency.clamp(1, 6);
+    let explicit = std::env::var("CARROT_WEB_UPLOAD_CONCURRENCY").ok();
+    let concurrency = upload_concurrency(context.settings.concurrency, explicit.as_deref(), || {
+        context.webdav.is_none()
+            && openpilot_web_upload::uses_hotspot_route(&context.settings.base_url)
+    });
     let prepare = context.clone();
     let receiver = pool(total, concurrency, move |index| match &prepare.selection {
         Selection::Configured(all) => {
@@ -259,5 +275,20 @@ mod tests {
         let report = result["shareText"].as_str().unwrap();
         assert!(report.starts_with("원본전송 완료 여부를 확인하지 못했습니다."));
         assert!(report.ends_with("route--0 OK"));
+    }
+
+    #[test]
+    fn web_and_pin_workers_respect_explicit_concurrency_before_route_defaults() {
+        assert_eq!(upload_concurrency(3, None, || true), 1);
+        assert_eq!(upload_concurrency(3, Some(""), || true), 1);
+        assert_eq!(upload_concurrency(3, Some(" "), || true), 1);
+        assert_eq!(upload_concurrency(4, Some(" \t"), || false), 4);
+        assert_eq!(upload_concurrency(3, None, || false), 3);
+        for value in ["1", "3", " 5 ", "12"] {
+            assert_eq!(
+                upload_concurrency(3, Some(value), || panic!()),
+                worker::concurrency(Some(value))
+            );
+        }
     }
 }

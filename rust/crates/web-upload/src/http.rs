@@ -10,6 +10,7 @@ use std::{
 use ureq::RequestExt;
 
 pub(crate) trait Replayable: Read {
+    fn size(&self) -> u64;
     fn restart(&mut self) -> io::Result<()>;
 }
 
@@ -82,8 +83,8 @@ impl Client {
         let started = Instant::now();
         let limit = if self.requests { 30 } else { 10 };
         let mut count = 0;
-        let mut retry_connection =
-            !self.requests && matches!(method, ureq::http::Method::GET | ureq::http::Method::PUT);
+        // FolderUpload owns the retry budget for streamed PUTs.
+        let mut retry_connection = !self.requests && method == ureq::http::Method::GET;
         loop {
             let mut builder = ureq::http::Request::builder()
                 .method(method.clone())
@@ -91,15 +92,13 @@ impl Client {
             for (name, value) in &headers {
                 builder = builder.header(name, value);
             }
-            let length = match &body {
-                Body::Empty => Some(0),
-                Body::Bytes(cursor) => Some(cursor.get_ref().len()),
-                Body::Stream(_) => None,
-            };
-            if let Some(length) = length {
-                if method != ureq::http::Method::GET {
-                    builder = builder.header("Content-Length", length);
-                }
+            if method != ureq::http::Method::GET {
+                let length = match &body {
+                    Body::Empty => 0,
+                    Body::Bytes(cursor) => cursor.get_ref().len() as u64,
+                    Body::Stream(stream) => stream.size(),
+                };
+                builder = builder.header("Content-Length", length);
             }
             let route = self.agent.select(&url);
             let total = self

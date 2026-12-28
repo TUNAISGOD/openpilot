@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek},
     path::Path,
+    time::Duration,
 };
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -133,8 +134,8 @@ impl FolderUpload<'_> {
                 Some((_, size)) => *size,
                 None => fs::metadata(&path)?.len(),
             };
-            let mut last_error = None;
-            for _ in 0..2 {
+            let mut attempt = 0;
+            loop {
                 observer.check()?;
                 let mut stream = Stream::new(&path, observer, &filename, size);
                 if let Some((file, _)) = source {
@@ -145,24 +146,27 @@ impl FolderUpload<'_> {
                     file.rewind()?;
                     stream.file = Some(file);
                 }
+                // With Content-Length: 0 the HTTP client need never read the body.
+                let ready = if size == 0 { stream.start() } else { Ok(()) };
                 let mut headers = auth(self.token);
                 headers.insert("Content-Type".into(), "application/octet-stream".into());
                 headers.insert("X-File-Size".into(), size.to_string());
-                let response = client.request(
-                    Request {
-                        url: &url,
-                        method: ureq::http::Method::PUT,
-                        headers,
-                    },
-                    Body::Stream(&mut stream),
-                );
+                let response = ready.and_then(|()| {
+                    client.request(
+                        Request {
+                            url: &url,
+                            method: ureq::http::Method::PUT,
+                            headers,
+                        },
+                        Body::Stream(&mut stream),
+                    )
+                });
                 let sent = stream.sent;
-                // The server replaces the whole file, so a broken PUT may be sent once
-                // more from the start. The next request selects its route again.
                 let response = match stream.error.take() {
                     Some(error) => Err(error),
                     None => response,
                 };
+                let delay = retry_delay(&response, attempt);
                 let result = response.and_then(|response| {
                     let (text, body) = response.mapping()?;
                     if !(200..300).contains(&response.status) || !body.get("ok").is_some_and(truth)
@@ -187,28 +191,61 @@ impl FolderUpload<'_> {
                     }
                     Ok(())
                 });
-                match result {
-                    Ok(()) => {
-                        last_error = None;
-                        break;
-                    }
-                    Err(error) => {
-                        observer.check()?;
-                        last_error = Some(error);
-                    }
+                let Err(source) = result else { break };
+                if matches!(source, Error::Canceled) {
+                    return Err(Error::Canceled);
                 }
-            }
-            if let Some(source) = last_error {
-                return Err(Error::File {
-                    filename,
-                    source: Box::new(source),
-                });
+                observer.check()?;
+                let Some(delay) = delay else {
+                    return Err(Error::File {
+                        filename,
+                        source: Box::new(source),
+                    });
+                };
+                wait_for_retry(observer, delay)?;
+                attempt += 1;
             }
             observer.check()?;
         }
         Ok(true)
     }
 }
+// Count all previous attempts, even if the failure changes between requests.
+fn retry_delay(response: &Result<crate::Response, Error>, attempt: usize) -> Option<Duration> {
+    let seconds = match response {
+        Ok(response) if response.status == 429 => {
+            let fallback = *[5, 12, 20].get(attempt)?;
+            response
+                .headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value.clamp(1, 30))
+                .unwrap_or(fallback)
+        }
+        Ok(crate::Response {
+            status: 408 | 502..=504,
+            ..
+        })
+        | Err(Error::Io(_) | Error::Http(_) | Error::UploadTransport(_)) => *[2, 5].get(attempt)?,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+fn wait_for_retry(observer: &mut Observer<'_>, mut delay: Duration) -> Result<(), Error> {
+    while !delay.is_zero() {
+        observer.check()?;
+        let slice = delay.min(Duration::from_millis(100));
+        #[cfg(not(test))]
+        std::thread::sleep(slice);
+        delay -= slice;
+    }
+    observer.check()
+}
+
 struct Stream<'a, 'b> {
     path: &'a Path,
     file: Option<File>,
@@ -221,6 +258,10 @@ struct Stream<'a, 'b> {
     error: Option<Error>,
 }
 impl Replayable for Stream<'_, '_> {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn restart(&mut self) -> io::Result<()> {
         if let Some(error) = &self.error {
             return Err(io::Error::other(error.to_string()));
@@ -249,22 +290,42 @@ impl<'a, 'b> Stream<'a, 'b> {
         }
     }
 
+    fn start(&mut self) -> Result<(), Error> {
+        self.observer.progress(Progress {
+            filename: self.filename,
+            sent: 0,
+            size: self.size,
+            chunk: 0,
+        })?;
+        self.observer.check()?;
+        if self.file.is_none() {
+            self.file = Some(File::open(self.path)?);
+        }
+        self.started = true;
+        if self.size == 0 {
+            self.check_size()?;
+            self.ended = true;
+        }
+        Ok(())
+    }
+
+    fn check_size(&self) -> Result<(), Error> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| Error::Source("upload file unavailable".into()))?;
+        if file.metadata()?.len() != self.size {
+            return Err(Error::Source("upload file size changed".into()));
+        }
+        Ok(())
+    }
+
     fn read_chunk(&mut self, output: &mut [u8]) -> Result<usize, Error> {
         if self.ended || output.is_empty() {
             return Ok(0);
         }
         if !self.started {
-            self.started = true;
-            self.observer.progress(Progress {
-                filename: self.filename,
-                sent: 0,
-                size: self.size,
-                chunk: 0,
-            })?;
-            self.observer.check()?;
-            if self.file.is_none() {
-                self.file = Some(File::open(self.path)?);
-            }
+            self.start()?;
         }
         self.observer.check()?;
         let file = self
@@ -274,15 +335,21 @@ impl<'a, 'b> Stream<'a, 'b> {
         let remaining = usize::try_from(self.size - self.sent).unwrap_or(usize::MAX);
         let size = output.len().min(CHUNK_SIZE).min(remaining);
         if size == 0 {
-            if file.metadata()?.len() != self.size {
-                return Err(Error::Source("upload file size changed".into()));
-            }
             self.ended = true;
             return Ok(0);
         }
-        file.read_exact(&mut output[..size])?;
+        if let Err(error) = file.read_exact(&mut output[..size]) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(Error::Source("upload file size changed".into()));
+            }
+            return Err(error.into());
+        }
         self.sent +=
             u64::try_from(size).map_err(|_| Error::Source("chunk length overflow".into()))?;
+        // A fixed-length sender can finish without one more read for EOF.
+        if self.sent == self.size {
+            self.check_size()?;
+        }
         self.observer.progress(Progress {
             filename: self.filename,
             sent: self.sent,
@@ -366,12 +433,80 @@ mod tests {
         let path = root.path().join("rlog");
         fs::write(&path, b"abc").unwrap();
         for size in [2, 4] {
-            let mut observer = Observer::default();
+            let mut updates = Vec::new();
+            let mut progress = |event: Progress<'_>| {
+                updates.push(event.sent);
+                Ok(())
+            };
+            let mut observer = Observer {
+                cancel: None,
+                progress: Some(&mut progress),
+            };
             let mut stream = Stream::new(&path, &mut observer, "rlog", size);
             let mut bytes = Vec::new();
             assert!(stream.read_to_end(&mut bytes).is_err());
             assert!(bytes.len() <= size as usize);
             assert!(stream.restart().is_err());
+            assert_eq!(updates, [0]);
         }
+    }
+
+    #[test]
+    fn retry_budget_and_retry_after_are_bounded() {
+        let delays = |status, header: &str| {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("retry-after", header.parse().unwrap());
+            let response = Ok(crate::Response {
+                status,
+                headers,
+                body: vec![],
+            });
+            (0..5)
+                .filter_map(|n| retry_delay(&response, n).map(|d| d.as_secs()))
+                .collect::<Vec<_>>()
+        };
+        for status in [408, 502, 503, 504] {
+            assert_eq!(delays(status, "15"), [2, 5]);
+        }
+        for status in [200, 400, 401, 403, 404, 413, 500] {
+            assert!(delays(status, "15").is_empty());
+        }
+        for invalid in ["", "-1", "+2", "1.5", "tomorrow"] {
+            assert_eq!(delays(429, invalid), [5, 12, 20]);
+        }
+        for (header, seconds) in [("0", 1), ("9", 9), ("200", 30)] {
+            assert_eq!(delays(429, header), [seconds; 3]);
+        }
+        let broken = Err(Error::Io(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(retry_delay(&broken, 0), Some(Duration::from_secs(2)));
+        assert_eq!(retry_delay(&broken, 1), Some(Duration::from_secs(5)));
+        assert_eq!(retry_delay(&broken, 2), None);
+        for error in [
+            Error::Canceled,
+            Error::MissingSession,
+            Error::InvalidFilename,
+            Error::MissingFile("rlog".into()),
+            Error::Source("size mismatch".into()),
+        ] {
+            assert_eq!(retry_delay(&Err(error), 0), None);
+        }
+    }
+
+    #[test]
+    fn cancellation_interrupts_backoff_between_slices() {
+        let mut polls = 0;
+        let mut cancel = || {
+            polls += 1;
+            polls == 3
+        };
+        let mut observer = Observer {
+            cancel: Some(&mut cancel),
+            progress: None,
+        };
+        assert!(matches!(
+            wait_for_retry(&mut observer, Duration::from_secs(30)),
+            Err(Error::Canceled)
+        ));
+        assert_eq!(polls, 3);
     }
 }
