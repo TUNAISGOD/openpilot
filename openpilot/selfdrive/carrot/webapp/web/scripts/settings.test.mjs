@@ -1,20 +1,38 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { transformWithOxc } from 'vite';
 
 // Use the same client signals and extensionless TypeScript imports as the device app.
 const settings = new URL('../apps/web/src/device/settings/', import.meta.url);
+// Capture JSX props and click handlers without mounting a DOM or opening the input dialog.
+const fields = new Map();
+for (const url of [new URL('ValueField.tsx', settings), new URL('../packages/ui/src/NumberField.tsx', import.meta.url)]) {
+  const { code } = await transformWithOxc(readFileSync(url, 'utf8'), url.pathname, {
+    jsx: { runtime: 'classic', pragma: 'element', pragmaFrag: 'element' },
+  });
+  fields.set(url.href, 'const element = (type, props, ...children) => ({ type, props, children });\n' + code);
+}
 const hooks = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === '@/shared/lib/setting-controls') return next(new URL('../../shared/lib/setting-controls/index.ts', settings).href);
+    if (specifier === '@carrot/ui' || specifier === './Button' || specifier === './Dialog')
+      return next('data:text/javascript,export const NumberField=1,SegmentedControl=2,SelectField=3,Switch=4,Button=5,Dialog=6');
     if (specifier === 'solid-js')
       return next(specifier, { ...context, parentURL: settings.href, conditions: [...context.conditions, 'browser'] });
     if (context.parentURL?.startsWith(settings.href) && /^\.\/\w+$/.test(specifier)) specifier += '.ts';
     return next(specifier, context);
   },
+  load(url, context, next) {
+    return fields.has(url) ? { shortCircuit: true, format: 'module', source: fields.get(url) } : next(url, context);
+  },
 });
 const { createRoot, flush } = await import('solid-js');
 const { createSettingsSource } = await import(new URL('source.ts', settings));
+const { ValueField, validValue } = await import(new URL('ValueField.tsx', settings));
+const { NumberField } = await import(new URL('../packages/ui/src/NumberField.tsx', import.meta.url));
 hooks.deregister();
 
 const name = 'brightness';
@@ -25,6 +43,55 @@ const snapshot = (value = 30, version = 'before') => ({
   values: { [name]: value }, versions: { [name]: version },
 });
 const receipt = { name, value: 70, version: 'after', history_failed: false };
+
+const numeric = { min: 0, max: 300, default: 100, unit: 10, unit_sentinels: [] };
+function field(item, change, index = 0, metric = true) {
+  const data = { ...snapshot(100), is_metric: metric, items: { [name]: item },
+    unit_cycle: [1, 2, 5, 10, 50, 100], unit_indices: { [name]: index } };
+  return ValueField({ name, label: name, locale: 'en', snapshot: data, value: 100, change, onMultiplierChange() {} }).children[0];
+}
+
+test('numeric unit 10 uses the displayed multiplier once, including the half-span limit', () => {
+  createRoot(dispose => {
+    for (const [index, delta] of [1, 2, 5, 10, 50, 100].entries()) {
+      const changes = [];
+      const control = field({ ...numeric, max: 200 }, value => changes.push(value), index);
+      const group = NumberField(control.props).children[0];
+      const buttons = group.children[1].children;
+      buttons.at(-1).props.onClick();
+      buttons[0].props.onClick();
+      assert.deepEqual(changes, [100 + delta, 100 - delta]);
+      assert.ok(changes.every(value => validValue(numeric, name, value)));
+    }
+    dispose();
+  });
+});
+
+test('imperial increments round to raw integers and fractional steps survive', () => {
+  createRoot(dispose => {
+    for (const [display_unit, max, unit, step, expected] of [
+      ['speedKph', 300, 'mph', 1, 102], ['distanceCm', 300, 'ft', 1, 130],
+      ['distanceM', 300, 'ft', 3.281, 101], ['distanceM', 3000, 'mi', 0.01, 116],
+    ]) {
+      const changes = [];
+      const { props } = field({ ...numeric, display_unit, max }, v => changes.push(v), 0, false);
+      assert.equal(props.unit, unit);
+      assert.equal(props.step, step);
+      props.onChange(props.value + props.step);
+      assert.deepEqual(changes, [expected]);
+    }
+    assert.equal(field({ ...numeric, unit: 0.25 }).props.step, 0.25);
+    dispose();
+  });
+});
+
+test('select options retain catalog spacing and reject intermediate values', () => {
+  const item = { ...numeric, min: 90, max: 120, options: { en: ['A', 'B', 'C', 'D'] } };
+  const { options } = field(item).props.fallback.props;
+  assert.deepEqual(options.map(o => [o.value, o.label]), [['90', 'A'], ['100', 'B'], ['110', 'C'], ['120', 'D']]);
+  assert.ok(validValue(item, name, 100));
+  assert.equal(validValue(item, name, 101), false);
+});
 
 async function visit(t, ...replies) {
   globalThis.location = new URL('http://localhost:7000/settings');

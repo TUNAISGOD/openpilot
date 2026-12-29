@@ -71,8 +71,8 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
         );
     }
     let onroad = ONROAD.load(Ordering::Relaxed);
-    let mut inputs = bus::read(&sub.state, gps)?;
     let mono = clock::monotonic();
+    let mut inputs = bus::read(&sub.state, gps, mono)?;
     network_connected.store(inputs.network_connected, Ordering::Relaxed);
     let navd_updated = inputs.navd_route.is_some();
     if let Some(route) = &inputs.navd_route {

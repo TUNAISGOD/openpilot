@@ -55,6 +55,86 @@ fn text(value: capnp::text::Reader<'_>) -> Result<String, Error> {
         .map(str::to_owned)
         .map_err(|_| Error::Contract("invalid cereal UTF-8"))
 }
+
+// Use the physical point for the whole countdown. A map match is evidence
+// of the exit, but switching odometers when the driver takes over causes jumps.
+fn fork_distance(
+    car: car_state::Reader<'_>,
+    now: u64,
+    lanes: Option<openpilot_cereal::custom_capnp::noo_aux::Reader<'_>>,
+    matched: Option<Junction>,
+) -> Option<f64> {
+    let side = car.get_vehicle_navi_junction_side();
+    let distance = f64::from(car.get_vehicle_navi_fork_distance());
+    if !car.get_can_valid()
+        || car.get_can_timeout()
+        || car.get_gear_shifter() != Ok(car_state::GearShifter::Drive)
+        || !car.get_vehicle_navi_curve_road_allowed()
+        || car.get_vehicle_navi_junction_type() != 1
+        || !matches!(side, 1 | 2)
+        || !(0. ..=600.).contains(&distance)
+    {
+        return None;
+    }
+    if car.get_vehicle_navi_fork_on_ramp()
+        || matched.is_some_and(|j| {
+            !j.turn.city && j.turn.side == side && (1. ..=600.).contains(&j.distance)
+        })
+    {
+        return Some(distance);
+    }
+
+    // Frwinfo and the control point can disappear in the final metres.
+    // A selected, same-side display point and live lane evidence are still
+    // required on the mainline. This branch never returns a speed candidate.
+    let lanes = lanes?;
+    let route = car.get_vehicle_navi_display_route();
+    let epoch = route.get_display_start_mono_time();
+    let first = route.get_display_turn_mono_time();
+    let last = route.get_display_turn_last_mono_time();
+    let preview = f64::from(route.get_display_turn_distance());
+    if !car.get_vehicle_navi_curve_route_active()
+        || car.get_vehicle_navi_curve_route_state() != 1
+        || route.get_status() != 2
+        || route.get_start_mono_time() == 0
+        || route.get_display_status() != 2
+        || epoch < route.get_start_mono_time()
+        || first < epoch
+        || last < first
+        || now.checked_sub(last)? > RAMP_AGE_NS
+        || route.get_display_city_turn()
+        || route.get_display_turn_side() != side
+        || !(1. ..=2_000.).contains(&preview)
+        || (preview - distance).abs() > 3.
+    {
+        return None;
+    }
+    // At <1 m card retires the control point and caps the preview at 1 m.
+    // Only the independently measured, unpassed HUD point can show entry.
+    if distance >= 1.
+        && (!route.get_turn_connectable()
+            || route.get_city_turn()
+            || route.get_turn_side() != side
+            || route.get_turn_mono_time() < epoch
+            || now.checked_sub(route.get_turn_mono_time())? > RAMP_AGE_NS
+            || f64::from(route.get_turn_distance()) != distance)
+    {
+        return None;
+    }
+    let confirmed = side == 2 && !car.get_left_blinker() && lanes.get_exit_signal_epoch() == epoch;
+    let ambiguous = lanes.get_map_lane_count() > 1
+        && lanes.get_leftmost_confirmed()
+        && lanes.get_rightmost_confirmed();
+    let signalling = !ambiguous
+        && car.get_left_blinker() != car.get_right_blinker()
+        && if side == 1 {
+            car.get_left_blinker() && lanes.get_leftmost_confirmed()
+        } else {
+            car.get_right_blinker() && lanes.get_rightmost_confirmed()
+        };
+    (confirmed || signalling).then_some(distance)
+}
+
 pub fn car(reader: car_state::Reader<'_>) -> Result<CarState, Error> {
     Ok(CarState {
         v_ego: f64::from(reader.get_v_ego()),
@@ -85,6 +165,7 @@ pub fn car(reader: car_state::Reader<'_>) -> Result<CarState, Error> {
         vehicle_navi_junction_side: reader.get_vehicle_navi_junction_side(),
         vehicle_navi_junction_distance: f64::from(reader.get_vehicle_navi_junction_distance()),
         vehicle_navi_junction_lane: reader.get_vehicle_navi_junction_lane(),
+        vehicle_navi_fork_distance: None,
         vehicle_navi_frw_info: reader.get_vehicle_navi_frw_info(),
         gas_pressed: reader.get_gas_pressed(),
         brake_pressed: reader.get_brake_pressed(),
@@ -304,11 +385,7 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
             return Err(Stale);
         }
         if !topic.valid {
-            return Err(if name == "mapRenderState" {
-                NoMatch
-            } else {
-                Invalid
-            });
+            return Err(Invalid);
         }
         Ok(topic)
     };
@@ -399,7 +476,23 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
         // Missing exit evidence can recover. It is not a driver cancellation.
         return Err(if candidate.turn.city { Driver } else { NoMatch });
     }
-    let event = fresh("mapRenderState", 0.8)?.event().map_err(|_| Invalid)?;
+    Ok(Matched {
+        junction: map_junction(state, now, candidate)?,
+        turn_block,
+    })
+}
+
+fn map_junction(state: &State, now: f64, candidate: Candidate) -> Result<Junction, Block> {
+    use Block::*;
+    let topic = state.topic("mapRenderState").map_err(|_| Invalid)?;
+    if !topic.seen || !(0. ..=0.8).contains(&(now - topic.receive_time)) {
+        return Err(Stale);
+    }
+    if !topic.valid {
+        return Err(NoMatch);
+    }
+    let now_ns = (now * 1e9) as u64;
+    let event = topic.event().map_err(|_| Invalid)?;
     let observed = event.get_log_mono_time();
     if observed < candidate.turn.stamp || now_ns.checked_sub(observed).ok_or(Stale)? > 800_000_000 {
         return Err(Stale);
@@ -421,17 +514,32 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
             f64::from(matched.get_stock_distance()),
         )
         .ok_or(NoMatch)?;
-    Ok(Matched {
-        junction: Junction { turn, distance },
-        turn_block,
-    })
+    Ok(Junction { turn, distance })
 }
 
-pub fn read(state: &State, gps_service: &str) -> Result<Inputs, Error> {
+fn display_fork(state: &State, car: car_state::Reader<'_>, now: f64) -> Option<f64> {
+    let now_ns = (now * 1e9) as u64;
+    let lanes = state
+        .topic("nooAux")
+        .ok()
+        .filter(|t| t.seen)
+        .and_then(|t| t.event().ok())
+        .and_then(|e| lane_evidence(e, now_ns));
+    let matched = Candidate::read(car, now_ns)
+        .filter(|candidate| !candidate.turn.city)
+        .and_then(|candidate| map_junction(state, now, candidate).ok());
+    fork_distance(car, now_ns, lanes, matched)
+}
+
+pub fn read(state: &State, gps_service: &str, now: f64) -> Result<Inputs, Error> {
     let car_topic = state.topic("carState")?;
     let car = if car_topic.alive {
-        let mut sample = car(topic!(state, "carState", CarState))?;
+        let reader = topic!(state, "carState", CarState);
+        let mut sample = car(reader)?;
         sample.can_valid &= car_topic.valid;
+        if sample.vehicle_navi_junction_type == 1 && car_topic.fresh(now, 0.25) {
+            sample.vehicle_navi_fork_distance = display_fork(state, reader, now);
+        }
         Some(sample)
     } else {
         None
@@ -690,6 +798,7 @@ mod stock_tests {
             c.set_vehicle_navi_junction_type(1);
             c.set_vehicle_navi_junction_side(2);
             c.set_vehicle_navi_junction_distance(80.);
+            c.set_vehicle_navi_fork_distance(80.);
             c.set_vehicle_navi_frw_info(2);
             let mut r = c.reborrow().init_vehicle_navi_display_route();
             r.set_status(2);
@@ -707,6 +816,172 @@ mod stock_tests {
                 change(c);
             }
         })
+    }
+
+    #[test]
+    fn fork_badge_needs_a_selected_exit_and_a_signal_at_the_matching_edge() {
+        for side in [1, 2] {
+            for fault in 0..=6 {
+                let bytes = ramp_frame(1, &|mut car| {
+                    car.set_vehicle_navi_junction_side(side);
+                    car.set_left_blinker(if fault == 1 {
+                        side == 2
+                    } else {
+                        side == 1 || fault == 2
+                    });
+                    car.set_right_blinker(if fault == 1 {
+                        side == 1
+                    } else {
+                        side == 2 || fault == 2
+                    });
+                    let mut route = car.reborrow().get_vehicle_navi_display_route();
+                    route.set_turn_side(side);
+                    route.set_display_turn_side(side);
+                    route.set_turn_connectable(fault != 3);
+                    if fault == 4 {
+                        route.set_status(3);
+                    }
+                });
+                let msg = capnp::serialize::read_message_from_flat_slice(
+                    &mut &bytes[..],
+                    Default::default(),
+                )
+                .unwrap();
+                let event::CarState(Ok(car)) =
+                    msg.get_root::<event::Reader>().unwrap().which().unwrap()
+                else {
+                    panic!()
+                };
+                let mut aux = capnp::message::Builder::new_default();
+                let mut lane = aux.init_root::<openpilot_cereal::custom_capnp::noo_aux::Builder>();
+                lane.set_map_lane_count(3);
+                lane.set_leftmost_confirmed((side == 1 && fault != 5) || fault == 6);
+                lane.set_rightmost_confirmed((side == 2 && fault != 5) || fault == 6);
+                let lane = lane.into_reader();
+                assert_eq!(
+                    fork_distance(car, 10_000_000_000, Some(lane), None).is_some(),
+                    fault == 0
+                );
+                assert!(fork_distance(car, 200_000_000_000, Some(lane), None).is_none());
+                if fault == 0 {
+                    assert!(!Candidate::read(car, 10_000_000_000)
+                        .unwrap()
+                        .allows_map(car, Some(lane)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ramp_forks_and_latched_entry_are_display_only() -> Result<(), Error> {
+        let (mut serv, mut input) = setup(2)?;
+        for (ramp, epoch, distance, expected) in [
+            (true, 0, 217., (1, 1, 217)),
+            (true, 0, 0.8, (1, 1, 0)),
+            (false, 0, 217., (0, 0, 0)),
+            (false, 99, 40., (0, 0, 0)),
+            (false, 100, 40., (1, 2, 40)),
+            (false, 100, 0.8, (1, 2, 0)),
+            (false, 100, 0., (1, 2, 0)),
+            (false, 100, -1., (0, 0, 0)),
+        ] {
+            let mut state = State::new(
+                &["carState", "nooAux", "mapRenderState"],
+                Options::default(),
+            )?;
+            let sample = ramp_frame(1, &|mut c| {
+                c.set_vehicle_navi_fork_on_ramp(ramp);
+                c.set_vehicle_navi_fork_distance(distance);
+                c.set_vehicle_navi_junction_side(if ramp { 1 } else { 2 });
+                c.set_vehicle_navi_frw_info(0);
+                c.set_vehicle_navi_junction_distance(distance.max(0.));
+                let mut route = c.reborrow().get_vehicle_navi_display_route();
+                route.set_display_turn_distance(distance.max(1.));
+                route.set_turn_connectable(!ramp && distance >= 1.);
+                route.set_turn_distance(distance);
+                if distance < 1. {
+                    route.set_turn_side(0);
+                    route.set_turn_distance(0.);
+                    route.set_turn_mono_time(0);
+                }
+            });
+            let aux = frame(|e| {
+                let mut lanes = e.init_noo_aux();
+                lanes.set_lane_valid(true);
+                lanes.set_exit_signal_epoch(epoch);
+            });
+            state.update(10., &[sample, aux])?;
+            let reader = topic!(state, "carState", CarState);
+            assert!(Candidate::read(reader, 10_000_000_000).is_none());
+            let mut sample = car(reader)?;
+            sample.vehicle_navi_fork_distance = display_fork(&state, reader, 10.);
+            input.car = Some(sample);
+            let d = serv.tick_with_stock_observation(input.clone(), Err(Inactive));
+            assert_eq!(d.vehicle_junction_display, expected);
+            assert_ne!(d.source, "stock_ramp");
+            assert!(display_fork(&state, reader, 10.26).is_none() || ramp);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn driver_and_inactive_longitudinal_keep_only_the_fresh_matched_badge() -> Result<(), Error> {
+        let (mut serv, mut input) = setup(2)?;
+        serv.settings.vehicle_curve_control = true;
+        serv.settings.vehicle_ramp_curve_control = true;
+        let mut state = State::new(
+            &[
+                "carState",
+                "carControl",
+                "navInstruction",
+                "nooAux",
+                "mapRenderState",
+            ],
+            Options::default(),
+        )?;
+        let map = |side, stamp, valid| {
+            frame(|mut e| {
+                e.set_valid(valid);
+                let mut j = e.init_map_render_state().init_stock_junction();
+                j.set_route_start_mono_time(100);
+                j.set_turn_mono_time(stamp);
+                j.set_side(side);
+                j.set_stock_distance(80.);
+                j.set_distance(80.);
+            })
+        };
+        for (pressed, reason) in [(true, Driver), (false, Inactive)] {
+            let latest = ramp_frame(1, &|c| {
+                if pressed {
+                    c.init_button_events(1).get(0).set_type(Type::MainCruise);
+                }
+            });
+            let control = frame(|e| e.init_car_control().set_long_active(pressed));
+            input.now += 0.02;
+            state.update(input.now, &[latest, control, map(2, 200, true)])?;
+            let reader = topic!(state, "carState", CarState);
+            let mut sample = car(reader)?;
+            sample.vehicle_navi_fork_distance = display_fork(&state, reader, input.now);
+            input.car = Some(sample);
+            let obs = stock_junction(&state, input.now, 2);
+            assert_eq!(obs.unwrap_err(), reason);
+            let d = serv.tick_with_stock_observation(input.clone(), obs);
+            assert_eq!(d.vehicle_junction_display, (1, 2, 80));
+            let bytes = crate::wire::carrot(&serv, &d, "", 1, "")?;
+            let msg = capnp::serialize::read_message(&bytes[..], Default::default())?;
+            let event::CarrotMan(Ok(man)) = msg.get_root::<event::Reader>()?.which()? else {
+                panic!()
+            };
+            assert_eq!(man.get_vehicle_navi_junction_type(), 1);
+            assert_eq!(man.get_stock_junction_target_speed(), 0.);
+            assert!(display_fork(&state, reader, 10.9).is_none());
+        }
+        for invalid in [map(1, 200, true), map(2, 201, true), map(2, 200, false)] {
+            input.now += 0.02;
+            state.update(input.now, &[invalid])?;
+            assert!(display_fork(&state, topic!(state, "carState", CarState), input.now).is_none());
+        }
+        Ok(())
     }
 
     // Exercise the real non-conflated reader without opening the carState endpoint.
@@ -806,6 +1081,7 @@ mod stock_tests {
             );
         };
         for button in [
+            Type::MainCruise,
             Type::AccelCruise,
             Type::DecelCruise,
             Type::SetCruise,

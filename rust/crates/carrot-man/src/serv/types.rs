@@ -31,6 +31,8 @@ pub struct CarState {
     pub vehicle_navi_junction_side: u8,
     pub vehicle_navi_junction_distance: f64,
     pub vehicle_navi_junction_lane: u8,
+    /// HUD only. Remaining distance to a verified fork, including entry.
+    pub vehicle_navi_fork_distance: Option<f64>,
     pub vehicle_navi_frw_info: u8,
     pub gas_pressed: bool,
     pub brake_pressed: bool,

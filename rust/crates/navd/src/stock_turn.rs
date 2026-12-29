@@ -71,8 +71,30 @@ impl CityCourse {
     }
 }
 
-/// Compare the selected 4BF point with the raw zone, even when card has
-/// already withheld the turn. The preview must never supply a control distance.
+/// A directional point can follow its taper. A larger gap is accepted only
+/// when card separately published that nose as the control target, on the
+/// selected path. Never compute a control distance from the display preview.
+fn ramp_agrees(car: car_state::Reader<'_>) -> bool {
+    let route = car.get_vehicle_navi_display_route();
+    let nose = f64::from(route.get_turn_distance());
+    let zone = f64::from(car.get_vehicle_navi_junction_distance());
+    let point = f64::from(route.get_display_turn_distance());
+    if !(0. ..=600.).contains(&zone) || !(MIN_DISTANCE..=2_000.).contains(&point) {
+        return false;
+    }
+    if route.get_turn_distance() == car.get_vehicle_navi_junction_distance() {
+        return (point - zone).abs() <= DISTANCE_TOLERANCE;
+    }
+    // The two decoders integrate distance on different clocks. Require
+    // agreement to within 3 m and a bounded, forward-only taper lead.
+    route.get_turn_connectable()
+        && route.get_turn_side() == car.get_vehicle_navi_junction_side()
+        && route.get_display_turn_side() == route.get_turn_side()
+        && (0. ..=150.).contains(&(nose - zone))
+        && (point - nose).abs() <= 3.
+}
+
+/// Also diagnose a withheld turn when the zone contradicts the selected stub.
 pub fn ramp_distance_conflict(car: car_state::Reader<'_>) -> bool {
     let route = car.get_vehicle_navi_display_route();
     let point = f64::from(route.get_display_turn_distance());
@@ -83,6 +105,7 @@ pub fn ramp_distance_conflict(car: car_state::Reader<'_>) -> bool {
         && car.get_vehicle_navi_junction_type() == 1
         && matches!(car.get_vehicle_navi_junction_side(), 1 | 2)
         && (point - zone).abs() > DISTANCE_TOLERANCE
+        && !ramp_agrees(car)
 }
 
 impl Turn {
@@ -138,7 +161,7 @@ impl Candidate {
             || car.get_vehicle_navi_junction_side() != turn.side
             // Recheck older carState producers as well. The taper and the
             // directional point can have different first-observation stamps.
-            || car.get_vehicle_navi_junction_distance() != route.get_turn_distance()
+            || !ramp_agrees(car)
             || route.get_display_status() != 2
             || route.get_display_city_turn()
             || route.get_display_turn_side() != turn.side
@@ -147,8 +170,6 @@ impl Candidate {
             || now_ns
                 .checked_sub(route.get_display_turn_last_mono_time())
                 .is_none_or(|age| age > RAMP_AGE_NS)
-            || !(1. ..=2_000.).contains(&route.get_display_turn_distance())
-            || ramp_distance_conflict(car)
         {
             return None;
         }
@@ -314,6 +335,59 @@ mod tests {
             .set_display_turn_side(2);
         car.set_vehicle_navi_junction_distance(7.);
         assert!(Candidate::read(car.reborrow_as_reader(), 300).is_none());
+    }
+
+    #[test]
+    fn forward_taper_needs_a_matching_independent_nose() {
+        let mut message = capnp::message::Builder::new_default();
+        let mut car = message.init_root::<car_state::Builder>();
+        car.set_can_valid(true);
+        car.set_gear_shifter(GearShifter::Drive);
+        car.set_vehicle_navi_curve_route_active(true);
+        car.set_vehicle_navi_curve_route_state(1);
+        car.set_vehicle_navi_curve_road_allowed(true);
+        car.set_vehicle_navi_frw_info(2);
+        car.set_vehicle_navi_junction_type(1);
+        car.set_vehicle_navi_junction_side(2);
+        for (zone, point, nose, valid) in [
+            (573., 653., 653., true),
+            (300., 445., 445., true),
+            (0., 80., 80., true),
+            // The HUD reaches entry, but the speed candidate stops at 1 m.
+            (0., 1., 1., true),
+            (0., 1., 0.999, true),
+            (0., 1., 0., true),
+            (8., 329., 329., false),
+            (300., 260., 260., false),
+            (200., 280., 200., false),
+            (200., 280., 275., false),
+            (200., 350., 351., false),
+        ] {
+            car.set_vehicle_navi_junction_distance(zone);
+            let mut r = car.reborrow().init_vehicle_navi_display_route();
+            r.set_status(2);
+            r.set_start_mono_time(100);
+            r.set_display_start_mono_time(100);
+            r.set_display_status(2);
+            r.set_turn_side(2);
+            r.set_turn_distance(nose);
+            r.set_turn_mono_time(200);
+            r.set_display_turn_side(2);
+            r.set_display_turn_distance(point);
+            r.set_display_turn_mono_time(201);
+            r.set_display_turn_last_mono_time(205);
+            r.set_turn_connectable(true);
+            assert_eq!(ramp_distance_conflict(car.reborrow_as_reader()), !valid);
+            let candidate = Candidate::read(car.reborrow_as_reader(), 300);
+            assert_eq!(
+                candidate.map(|c| c.distance),
+                (valid && (1. ..=450.).contains(&nose)).then_some(f64::from(nose))
+            );
+            car.reborrow()
+                .get_vehicle_navi_display_route()
+                .set_turn_connectable(false);
+            assert!(Candidate::read(car.reborrow_as_reader(), 300).is_none());
+        }
     }
 
     #[test]

@@ -175,11 +175,21 @@ fn turn_guide_needs_a_turn_or_a_goal() {
 }
 
 #[test]
-fn junction_reads_like_the_legacy_badge() {
+fn junction_shows_the_direction_and_suppresses_the_freeway_hint() {
     let mut bench = Bench::driving();
-    for (kind, side, distance, text) in
-        [(1, 1, 350, "<- FORK 350m"), (1, 2, 0, "FORK -> NOW"), (2, 0, 90, "MERGE 90m"), (0, 1, 90, "")]
-    {
+    for (kind, side, distance, text) in [
+        (1, 1, 350, "← 분기 350m"),
+        (1, 2, 300, "분기 300m →"),
+        (1, 2, 0, "분기 진입 →"),
+        (1, 1, 0, "← 분기 진입"),
+        (2, 1, 200, "← 합류 200m"),
+        (2, 2, 200, "합류 200m →"),
+        (2, 1, 0, "← 합류 진입"),
+        (2, 2, 0, "합류 진입 →"),
+        (2, 0, 90, "합류 90m"),
+        (1, 0, 500, ""),
+        (0, 1, 90, ""),
+    ] {
         // Supply a fresh frame for each independent case.
         bench.car_state(|_| {});
         bench.send(Service::CarrotMan, |e| {

@@ -81,6 +81,7 @@ pub(super) fn font_points(name: &str) -> Vec<i32> {
             .map(|c| c as i32),
     );
     if matches!(name, "unifont" | "KaiGenGothicKR-Bold") {
+        points.extend(['←' as i32, '→' as i32]);
         points.extend(0xAC00..0xD7A4);
         points.extend(0x1100..0x1200);
         points.extend(0x3130..0x3190);
@@ -94,4 +95,15 @@ pub(super) fn font_points(name: &str) -> Vec<i32> {
 
 fn use_display(locale: bool, available: bool, text: &str) -> bool {
     available && (locale || text.chars().any(|c|matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7a3}')))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn display_atlas_includes_directional_junction_labels() {
+        let points = super::font_points("KaiGenGothicKR-Bold");
+        for ch in "← 좌측 분기 우측 합류 진입 600m →".chars() {
+            assert!(points.binary_search(&(ch as i32)).is_ok(), "{ch}");
+        }
+    }
 }

@@ -130,6 +130,27 @@ pub(crate) fn versioned(
 }
 
 #[test]
+fn numeric_edits_need_not_be_multiples_of_the_catalog_unit() {
+    let name = "LateralTorqueFriction";
+    let item = catalog()
+        .unwrap()
+        .params
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap();
+    assert_eq!(item.spec.unit, Some(10));
+    for value in [101, 102, 105] {
+        let patch = SettingPatch {
+            name: name.into(),
+            expected_version: "v".into(),
+            value: SettingValue::Number(value),
+            source: None,
+        };
+        assert!(valid_patch(&patch, true));
+    }
+}
+
+#[test]
 fn research_can_only_be_turned_on_directly() {
     use carrot_protocol::settings::EditSource;
     let patch = |name: &str, value, source| SettingPatch {

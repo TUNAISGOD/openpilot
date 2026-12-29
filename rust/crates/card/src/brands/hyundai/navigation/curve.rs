@@ -21,6 +21,8 @@ pub const CURVE_TARGET_LAT_ACCEL: f64 = 1.9;
 pub const STUB_EXIT_BRANCH_TYPE: u32 = 0x49;
 pub const STUB_MERGE_BRANCH_TYPE: u32 = 0x01;
 pub const JUNCTION_MAX_DISTANCE: f64 = 2500.0;
+/// Upper bound on a positive taper-to-nose offset, also checked by navd.
+const MAX_TAPER_LEAD: f64 = 150.;
 pub const MAX_JUNCTIONS: usize = 16;
 pub const HDA_TIMEOUT_NS: i128 = 2_000_000_000;
 pub const ROUTE_TIMEOUT_NS: i128 = 2_000_000_000;
@@ -125,14 +127,39 @@ pub struct DecodedJunction {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Junction {
-    /// Oldest signal contributing to this junction, for the web map only.
+    /// Oldest contributing observation. Also identifies a retired stock turn.
     pub display_stamp: u64,
     pub start: f64,
     pub end: f64,
+    // Absolute, independently decoded directional 4BF point. Keep the raw
+    // PROSHORT zone for assist and for vetoing contradictory observations.
+    exit_nose: Option<f64>,
     pub kind: u8,
     pub side: u8,
     pub lane: u8,
     pub source: JunctionSource,
+}
+
+impl Junction {
+    fn accepts_stub(kind: u8, start: f64, point: f64) -> bool {
+        if kind == 1 {
+            (0. ..=MAX_TAPER_LEAD).contains(&(point - start))
+        } else {
+            // Keep the original bidirectional matching window for merges.
+            (point - start).abs() <= 350.
+        }
+    }
+
+    fn valid_nose(&self) -> Option<f64> {
+        self.exit_nose.filter(|&nose| {
+            self.end > self.start && (0. ..=MAX_TAPER_LEAD).contains(&(nose - self.start))
+        })
+    }
+
+    fn retain_end(&self) -> f64 {
+        self.valid_nose()
+            .map_or(self.end, |nose| self.end.max(nose))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -151,12 +178,16 @@ pub struct CurveOutput {
     pub junction_side: u8,
     pub junction_distance: f64,
     pub junction_lane: u8,
+    /// Unpassed physical distance and fresh LinkClass == 2 for the HUD only.
+    #[serde(skip)]
+    pub display_fork: Option<(f32, bool)>,
     pub frw_info: u8,
 }
 
 #[derive(Debug)]
 pub struct CurveState {
     pub display_junction_stamp: u64,
+    pub exit_distance: Option<f32>,
     pub config: CurveConfig,
     pub curves: Vec<CurvePoint>,
     pub ramp_curves: Vec<CurvePoint>,
@@ -184,6 +215,7 @@ impl Default for CurveState {
     fn default() -> Self {
         Self {
             display_junction_stamp: 0,
+            exit_distance: None,
             config: CurveConfig::default(),
             curves: Vec::new(),
             ramp_curves: Vec::new(),
@@ -429,6 +461,7 @@ impl CurveState {
         };
         let end = target + min_len.max(junction.length);
         let kind = junction.kind;
+        let mut exit_nose = None;
         if junction.source == JunctionSource::Stub {
             if let Some(nearest_taper) = self
                 .junctions
@@ -436,7 +469,7 @@ impl CurveState {
                 .filter(|j| {
                     j.kind == kind
                         && j.source == JunctionSource::Taper
-                        && (j.start - target).abs() <= 350.0
+                        && Junction::accepts_stub(kind, j.start, target)
                 })
                 .min_by(|a, b| {
                     (a.start - target)
@@ -444,11 +477,20 @@ impl CurveState {
                         .total_cmp(&(b.start - target).abs())
                 })
             {
-                if matches!(junction.side, 1 | 2) {
-                    nearest_taper.side = junction.side;
-                    nearest_taper.display_stamp = nearest_taper.display_stamp.min(stamp);
+                if !matches!(junction.side, 1 | 2) {
+                    return;
                 }
-                return;
+                if let Some(nose) = nearest_taper.valid_nose().filter(|&nose| target > nose) {
+                    // Do not create a second identity for a repeated stub.
+                    if target - nose <= 50. && nearest_taper.side == junction.side {
+                        return;
+                    }
+                } else {
+                    nearest_taper.side = junction.side;
+                    nearest_taper.exit_nose = (kind == 1).then_some(target);
+                    nearest_taper.display_stamp = nearest_taper.display_stamp.min(stamp);
+                    return;
+                }
             }
             if let Some(existing) = self.junctions.iter_mut().find(|j| {
                 j.kind == kind
@@ -464,55 +506,70 @@ impl CurveState {
                 return;
             }
         } else {
-            let mut nearby_stubs: Vec<_> = self
+            // The stub may arrive first. Keep distinct exit points and
+            // their observation times independent of the paired one.
+            let existing = self.junctions.iter().position(|j| {
+                j.kind == kind
+                    && j.source == JunctionSource::Taper
+                    && (j.start - target).abs() <= 50.
+            });
+            let nose = existing.and_then(|i| self.junctions[i].valid_nose());
+            let closest = self
                 .junctions
                 .iter()
-                .filter(|j| {
+                .enumerate()
+                .filter(|(_, j)| {
                     j.kind == kind
                         && j.source == JunctionSource::Stub
-                        && (j.start - target).abs() <= 350.0
+                        && matches!(j.side, 1 | 2)
+                        && Junction::accepts_stub(kind, target, j.start)
+                        && nose.is_none_or(|point| j.start <= point)
                 })
-                .map(|j| ((j.start - target).abs(), j.side, j.display_stamp))
-                .collect();
-            nearby_stubs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let inherited_side = nearby_stubs
-                .iter()
-                .find_map(|&(_, side, source)| matches!(side, 1 | 2).then_some((side, source)))
-                .map_or(0, |(side, source)| {
-                    stamp = stamp.min(source);
-                    side
-                });
-            if !nearby_stubs.is_empty() {
+                .min_by(|(_, a), (_, b)| {
+                    (a.start - target)
+                        .abs()
+                        .total_cmp(&(b.start - target).abs())
+                })
+                .map(|(i, j)| (i, *j));
+            if let Some((_, stub)) = closest {
+                stamp = stamp.min(stub.display_stamp);
+                exit_nose = (kind == 1).then_some(stub.start);
+                junction.side = stub.side;
+            }
+            if let Some(i) = existing {
+                let taper = &mut self.junctions[i];
+                taper.start = target;
+                taper.end = taper.end.max(end);
+                if junction.lane != 0 {
+                    taper.lane = junction.lane;
+                }
+                if junction.side != 0 {
+                    taper.side = junction.side;
+                    taper.exit_nose = exit_nose;
+                }
+                taper.display_stamp = taper.display_stamp.min(stamp);
+            }
+            if kind == 2 {
+                // A merge can have several nearby stubs with opposite signs.
+                // Preserve the original grouping: a repeated zone must not
+                // inherit a different side from a leftover merge stub.
                 self.junctions.retain(|j| {
                     !(j.kind == kind
                         && j.source == JunctionSource::Stub
-                        && (j.start - target).abs() <= 350.0)
+                        && Junction::accepts_stub(kind, target, j.start))
                 });
+            } else if let Some((i, _)) = closest {
+                self.junctions.remove(i);
             }
-            if let Some(existing) = self.junctions.iter_mut().find(|j| {
-                j.kind == kind
-                    && j.source == JunctionSource::Taper
-                    && (j.start - target).abs() <= 50.0
-            }) {
-                existing.start = target;
-                existing.end = existing.end.max(end);
-                if junction.lane != 0 {
-                    existing.lane = junction.lane;
-                }
-                if inherited_side != 0 {
-                    existing.side = inherited_side;
-                }
-                existing.display_stamp = existing.display_stamp.min(stamp);
+            if existing.is_some() {
                 return;
-            }
-            if inherited_side != 0 {
-                junction.side = inherited_side;
             }
         }
         self.junctions.push(Junction {
             display_stamp: stamp,
             start: target,
             end,
+            exit_nose,
             kind,
             side: junction.side,
             lane: junction.lane,
@@ -623,6 +680,7 @@ impl CurveState {
         blinkers: [bool; 2],
     ) -> CurveOutput {
         self.display_junction_stamp = 0;
+        self.exit_distance = None;
         let (link_class, frw_info, hda_fresh) = match hda {
             Some(values)
                 if hda_timestamp > 0
@@ -640,7 +698,7 @@ impl CurveState {
 
         self.curves.retain(|c| c.target >= total_distance);
         self.ramp_curves.retain(|c| c.target >= total_distance);
-        self.junctions.retain(|j| j.end >= total_distance);
+        self.junctions.retain(|j| j.retain_end() >= total_distance);
 
         let road_allowed = hda_fresh && matches!(link_class, 1 | 2);
         let mut out = CurveOutput {
@@ -681,19 +739,20 @@ impl CurveState {
             } else {
                 latched_side
             };
-            let expected_exit_side = self
-                .junctions
-                .iter()
-                .filter(|j| {
-                    j.kind == 1 && j.end >= total_distance && j.start - total_distance <= 600.0
-                })
-                .find_map(|j| matches!(j.side, 1 | 2).then_some(j.side))
-                .unwrap_or(0);
+            let mut exits = self.junctions.iter().filter(|j| {
+                j.kind == 1 && matches!(j.side, 1 | 2) && j.start - total_distance <= 600.
+            });
+            // Retention extends the independently gated stock candidate, not
+            // the window for the legacy blinker-driven curve controller.
+            let route_exit_side = exits.clone().next().map_or(0, |j| j.side);
+            let expected_exit_side = exits
+                .find(|j| j.end >= total_distance)
+                .map_or(0, |j| j.side);
             let ramp_ready = self.config.ramp_control && matches!(frw_info, 1..=4);
             // Route drive validates its own indicator onset and map match.
             // Keep the curve available through that independent latch without
             // arming the legacy curve control or applying its pre-arm floor.
-            if ramp_ready && self.route_active && expected_exit_side == 2 {
+            if ramp_ready && self.route_active && route_exit_side == 2 {
                 out.ramp_target_speed = self
                     .ramp_curves
                     .iter()
@@ -755,7 +814,9 @@ impl CurveState {
             if let Some(best) = self
                 .junctions
                 .iter()
-                .filter(|j| j.start - total_distance <= 600.0)
+                // A mainline car passes incoming traffic. Exclude that merge
+                // before it can hide the next fork in a weaving section.
+                .filter(|j| j.start - total_distance <= 600.0 && (j.kind != 2 || link_class == 2))
                 .min_by(|a, b| {
                     let da = (a.start - total_distance).max(0.0);
                     let db = (b.start - total_distance).max(0.0);
@@ -766,18 +827,22 @@ impl CurveState {
             {
                 out.junction_type = best.kind;
                 self.display_junction_stamp = best.display_stamp;
+                let nose = best.valid_nose();
+                self.exit_distance = nose.map(|point| (point - total_distance).max(0.) as f32);
+                if best.kind == 1 && matches!(best.side, 1 | 2) {
+                    // Stubs remain in the deduplication queue for 30 m after
+                    // passage. Never show that tail as a stationary 0 m exit.
+                    let distance = nose.unwrap_or(best.start) - total_distance;
+                    if (0. ..=600.).contains(&distance) {
+                        out.display_fork = Some((distance as f32, link_class == 2));
+                    }
+                }
                 out.junction_side = best.side;
                 out.junction_distance = (best.start - total_distance).max(0.0);
                 out.junction_lane = best.lane;
-                return out;
             }
         }
-        if hda_fresh && matches!(link_class, 1..=3) && matches!(frw_info, 1..=4) {
-            out.junction_type = 1;
-            out.junction_side = 0;
-            out.junction_distance = 500.0;
-            out.junction_lane = 0;
-        }
+        // Frwinfo remains available independently of a decoded junction.
         out
     }
 }
@@ -1020,12 +1085,212 @@ mod tests {
         assert!(!out.is_ramp);
     }
     #[test]
-    fn hda_frwinfo_fallback_emits_diverge_when_no_junction_buffered() {
+    fn freeway_hint_is_not_a_decoded_junction() {
         let mut state = CurveState::default();
         let hda = map(&[("LinkClass", 1.0), ("Frwinfo", 1.0)]);
         let out = state.update_outputs(0.0, Some(&hda), 300, 400, [false, false]);
-        assert_eq!(out.junction_type, 1);
-        assert_eq!(out.junction_side, 0);
-        assert_eq!(out.junction_distance, 500.0);
+        assert_eq!(out.frw_info, 1);
+        assert_eq!(out.junction_type, 0);
+    }
+
+    #[test]
+    fn merge_direction_is_relative_to_the_ramp_car_only() {
+        for (angle, side) in [(-158.90625, 1), (168.75, 2)] {
+            let mut state = CurveState::default();
+            state.apply_segment(&MAIN, 100);
+            state.consume_stub(
+                &map(&[
+                    ("STUB_OFFSET", 140.),
+                    ("STUB_PATH_INDEX", 8.),
+                    ("STUB_BRANCH_TYPE", 1.),
+                    ("STUB_TURN_ANGLE", angle),
+                ]),
+                200,
+                0,
+                0.,
+            );
+            let at = |s: &mut CurveState, link| {
+                s.update_outputs(0., Some(&map(&[("LinkClass", link)])), 300, 400, [false; 2])
+            };
+            assert_eq!(at(&mut state, 1.).junction_type, 0);
+            let ramp = at(&mut state, 2.);
+            assert_eq!((ramp.junction_type, ramp.junction_side), (2, side));
+            assert_eq!(at(&mut state, 1.).junction_type, 0);
+        }
+    }
+
+    fn exit_pair(gap: f64) -> (DecodedJunction, DecodedJunction) {
+        let taper = DecodedJunction {
+            offset: 100.,
+            path_index: 8,
+            kind: 1,
+            length: 52.,
+            lane: 3,
+            side: 0,
+            source: JunctionSource::Taper,
+        };
+        let stub = DecodedJunction {
+            offset: 100. + gap,
+            side: 2,
+            length: 0.,
+            source: JunctionSource::Stub,
+            ..taper
+        };
+        (taper, stub)
+    }
+
+    #[test]
+    fn taper_and_nose_keep_the_same_turn_through_passage_in_either_order() {
+        let hda = map(&[("LinkClass", 1.)]);
+        for first_stub in [true, false] {
+            for gap in [60., 80., 145., 150.] {
+                let mut state = CurveState::default();
+                state.apply_segment(&MAIN, 100);
+                let (taper, stub) = exit_pair(gap);
+                let pair = if first_stub {
+                    [stub, taper]
+                } else {
+                    [taper, stub]
+                };
+                state.add_junction(0., pair[0], 200);
+                state.add_junction(0., pair[1], 300);
+                let nose = 100. + gap;
+                for traveled in [0., 100., 145., 152., 153., nose - 0.5, nose] {
+                    if traveled == 153. {
+                        // A repeat after the zone end cannot revive a retired turn.
+                        state.add_junction(
+                            traveled,
+                            DecodedJunction {
+                                offset: nose - traveled,
+                                ..stub
+                            },
+                            350,
+                        );
+                    }
+                    let out = state.update_outputs(traveled, Some(&hda), 300, 400, [false; 2]);
+                    assert_eq!(state.junctions.len(), 1);
+                    assert_eq!(state.junctions[0].end, 152.);
+                    assert_eq!(state.display_junction_stamp, 200);
+                    assert_eq!((out.junction_type, out.junction_side), (1, 2));
+                    assert_eq!(out.junction_distance, (100. - traveled).max(0.));
+                    assert_eq!(state.exit_distance, Some((nose - traveled) as f32));
+                    assert_eq!(out.display_fork, Some(((nose - traveled) as f32, false)));
+                }
+                let out = state.update_outputs(nose + 0.1, Some(&hda), 300, 400, [false; 2]);
+                assert_eq!(out.junction_type, 0);
+                assert_eq!(state.display_junction_stamp, 0);
+                assert!(state.exit_distance.is_none() && out.display_fork.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_stubs_stay_separate_and_cannot_move_an_exit_nose() {
+        for gap in [-40., 151., 320.] {
+            for first_stub in [true, false] {
+                let mut state = CurveState::default();
+                let (taper, other) = exit_pair(gap);
+                let other = DecodedJunction { side: 1, ..other };
+                let pair = if first_stub {
+                    [other, taper]
+                } else {
+                    [taper, other]
+                };
+                state.add_junction(0., pair[0], 100);
+                state.add_junction(0., pair[1], 200);
+                assert_eq!(state.junctions.len(), 2);
+                assert!(state.junctions.iter().all(|j| j.exit_nose.is_none()));
+                let (_, stub) = exit_pair(80.);
+                state.add_junction(0., stub, 300);
+                state.add_junction(0., other, 400);
+                state.add_junction(0., taper, 500);
+                assert_eq!(state.junctions.len(), 2);
+                let exit = state
+                    .junctions
+                    .iter()
+                    .find(|j| j.source == JunctionSource::Taper)
+                    .unwrap();
+                assert_eq!((exit.side, exit.valid_nose()), (2, Some(180.)));
+                assert!(state
+                    .junctions
+                    .iter()
+                    .any(|j| j.start == other.offset && j.side == 1));
+            }
+        }
+        let mut state = CurveState::default();
+        let (taper, stub) = exit_pair(80.);
+        state.add_junction(0., taper, 100);
+        state.add_junction(0., stub, 200);
+        state.add_junction(0., exit_pair(140.).1, 300);
+        state.add_junction(0., taper, 400);
+        assert_eq!(state.junctions[0].valid_nose(), Some(180.));
+        assert_eq!(state.junctions[1].start, 240.);
+    }
+
+    #[test]
+    fn repeating_a_merge_zone_cannot_flip_the_ramp_direction() {
+        let mut state = CurveState::default();
+        state.apply_segment(&MAIN, 50);
+        let (taper, stub) = exit_pair(80.);
+        let merge = DecodedJunction { kind: 2, ..taper };
+        state.add_junction(
+            0.,
+            DecodedJunction {
+                kind: 2,
+                side: 1,
+                ..stub
+            },
+            100,
+        );
+        state.add_junction(
+            0.,
+            DecodedJunction {
+                kind: 2,
+                side: 2,
+                offset: 340.,
+                ..stub
+            },
+            200,
+        );
+        for stamp in [300, 400] {
+            state.add_junction(0., merge, stamp);
+            let out =
+                state.update_outputs(0., Some(&map(&[("LinkClass", 2.)])), 400, 500, [false; 2]);
+            assert_eq!((out.junction_type, out.junction_side), (2, 1));
+            assert_eq!(state.display_junction_stamp, 100);
+            assert_eq!(state.junctions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn mainline_merge_does_not_hide_the_next_fork() {
+        let mut state = CurveState::default();
+        state.apply_segment(&MAIN, 50);
+        let (_, fork) = exit_pair(150.);
+        state.add_junction(
+            0.,
+            DecodedJunction {
+                kind: 2,
+                offset: 100.,
+                ..fork
+            },
+            100,
+        );
+        state.add_junction(0., fork, 200);
+        let main = map(&[("LinkClass", 1.)]);
+        let ramp = map(&[("LinkClass", 2.)]);
+        let out = state.update_outputs(0., Some(&main), 300, 400, [false; 2]);
+        assert_eq!((out.junction_type, out.junction_distance), (1, 250.));
+        assert_eq!(state.display_junction_stamp, 200);
+        let out = state.update_outputs(0., Some(&ramp), 300, 400, [false; 2]);
+        assert_eq!((out.junction_type, out.junction_distance), (2, 100.));
+        for traveled in [249.5, 250., 250.1] {
+            let out = state.update_outputs(traveled, Some(&ramp), 300, 400, [false; 2]);
+            assert_eq!(out.junction_type, 1);
+            assert_eq!(
+                out.display_fork,
+                (traveled <= 250.).then_some(((250. - traveled) as f32, true))
+            );
+        }
     }
 }

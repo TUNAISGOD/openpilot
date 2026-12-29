@@ -59,16 +59,20 @@ impl Input {
             .filter(|speed| *speed > 0.0 && *speed < 250.0 && !state.external_nav_active);
         state.vehicle_navi_curve_is_ramp = state.vehicle_navi_curve_speed_kph.is_some()
             && man.flag("vehicleNaviCurveIsRamp", false);
-        state.vehicle_navi_junction_badge = if state.external_nav_active {
+        let kind = man.field("vehicleNaviJunctionType").uint().unwrap_or(0);
+        let side = man.field("vehicleNaviJunctionSide").uint().unwrap_or(0);
+        let distance = man
+            .field("vehicleNaviJunctionDistance")
+            .float()
+            .unwrap_or(f64::NAN);
+        // Older producers used a directionless 500 m fork as a highway hint.
+        state.vehicle_navi_junction_badge = if state.external_nav_active
+            || !(0. ..=600.).contains(&distance)
+            || (kind, side, distance) == (1, 0, 500.)
+        {
             String::new()
         } else {
-            presentation::vehicle_navi_junction(
-                man.field("vehicleNaviJunctionType").uint().unwrap_or(0),
-                man.field("vehicleNaviJunctionSide").uint().unwrap_or(0),
-                man.field("vehicleNaviJunctionDistance")
-                    .float()
-                    .unwrap_or(0.0),
-            )
+            presentation::vehicle_navi_junction(kind, side, distance)
         };
         let plan = self.subscriber.state.topic("longitudinalPlan")?;
         state.driving_mode = state

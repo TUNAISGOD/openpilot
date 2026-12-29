@@ -145,13 +145,22 @@ impl CarrotServ {
             return (0, 0, 0);
         }
         let jtype = car.vehicle_navi_junction_type;
-        if !matches!(jtype, 1 | 2) {
+        let jside = car.vehicle_navi_junction_side;
+        // The selected path also contains side roads the driver will pass.
+        // Never turn a raw branch or a directionless highway hint into a badge.
+        let distance = match jtype {
+            1 => car.vehicle_navi_fork_distance.unwrap_or(-1.),
+            2 => car.vehicle_navi_junction_distance,
+            _ => return (0, 0, 0),
+        };
+        if !matches!(jside, 1 | 2) || !(0. ..=600.).contains(&distance) {
             return (0, 0, 0);
         }
-        let jside = car.vehicle_navi_junction_side;
-        let jdist = num_traits::ToPrimitive::to_i32(&car.vehicle_navi_junction_distance.round())
-            .unwrap_or(0)
-            .max(0);
+        let jdist = if jtype == 1 && distance < 1. {
+            0
+        } else {
+            num_traits::ToPrimitive::to_i32(&distance.round()).unwrap_or(0)
+        };
         (jtype, jside, jdist)
     }
     pub fn vehicle_display(&self, car: Option<&CarState>) -> (bool, i64, bool) {
@@ -351,16 +360,32 @@ mod vehicle_curve_tests {
 
     #[test]
     fn junction_display_yields_to_routes_but_not_speed_only_owners() {
-        let car = CarState {
+        let mut car = CarState {
             vehicle_navi_junction_type: 1,
             vehicle_navi_junction_side: 2,
             vehicle_navi_junction_distance: 149.6,
             ..CarState::default()
         };
         let mut s = serv(true, true, true);
+        assert_eq!(s.vehicle_junction_display(Some(&car)), (0, 0, 0));
+        for distance in [0., 0.25, 0.999] {
+            car.vehicle_navi_fork_distance = Some(distance);
+            assert_eq!(s.vehicle_junction_display(Some(&car)), (1, 2, 0));
+        }
+        for distance in [-1., 601., f64::NAN] {
+            car.vehicle_navi_fork_distance = Some(distance);
+            assert_eq!(s.vehicle_junction_display(Some(&car)), (0, 0, 0));
+        }
+        car.vehicle_navi_fork_distance = Some(149.6);
         assert_eq!(s.vehicle_junction_display(Some(&car)), (1, 2, 150));
         s.speed.external_active = true;
-        assert_eq!(s.vehicle_junction_display(Some(&car)), (1, 2, 150));
+        car.vehicle_navi_junction_side = 1;
+        assert_eq!(s.vehicle_junction_display(Some(&car)), (1, 1, 150));
+        car.vehicle_navi_junction_type = 2;
+        assert_eq!(s.vehicle_junction_display(Some(&car)), (2, 1, 150));
+        car.vehicle_navi_junction_side = 0;
+        assert_eq!(s.vehicle_junction_display(Some(&car)), (0, 0, 0));
+        car.vehicle_navi_junction_side = 1;
         let mut route = crate::navigation::NavigationRuntime::default()
             .select(1., None)
             .unwrap();

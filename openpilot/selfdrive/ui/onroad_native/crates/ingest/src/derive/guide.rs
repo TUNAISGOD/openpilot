@@ -85,23 +85,26 @@ const fn source_name(external: bool, vehicle: bool) -> &'static str {
     }
 }
 
-/// `carrot/deceleration_source.py` `format_vehicle_navi_junction`
+/// Keep the arrow on the side of the maneuver, including during entry.
 pub(super) fn junction(out: &mut String, man: &CarrotMan) {
     out.clear();
+    if (man.junction_kind, man.junction_side, man.junction_distance) == (1, 0, 500) {
+        return;
+    }
     let kind = match man.junction_kind {
-        1 => "FORK",
-        2 => "MERGE",
+        1 => "분기",
+        2 => "합류",
         _ => return,
     };
     let (before, after) = match man.junction_side {
-        1 => ("<- ", ""),
-        2 => ("", " ->"),
+        1 => ("← ", ""),
+        2 => ("", " →"),
         _ => ("", ""),
     };
     // String 에 쓰는 것은 실패하지 않는다.
     let _ = match man.junction_distance {
-        ..=0 => write!(out, "{before}{kind}{after} NOW"),
-        distance => write!(out, "{before}{kind}{after} {distance}m"),
+        ..=0 => write!(out, "{before}{kind} 진입{after}"),
+        distance => write!(out, "{before}{kind} {distance}m{after}"),
     };
 }
 

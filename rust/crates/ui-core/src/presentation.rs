@@ -97,30 +97,43 @@ pub fn reason(source: &str, provider: &str, vehicle_navi_active: bool) -> (Strin
     }
     (text, mode)
 }
-/// `format_vehicle_navi_junction`: the stock-navi fork/merge badge, or empty.
+/// Full label for the remote HUD.
 #[must_use]
-pub fn vehicle_navi_junction(junction_type: u64, side: u64, distance_m: f64) -> String {
-    let kind = match junction_type {
-        1 => "FORK",
-        2 => "MERGE",
+pub fn vehicle_navi_junction(kind: u64, side: u64, distance_m: f64) -> String {
+    junction_label(kind, side, distance_m, false)
+}
+
+/// MICI shares this row with the driving mode, leaving as little as 105 px.
+#[must_use]
+pub fn compact_vehicle_navi_junction(kind: u64, side: u64, distance_m: f64) -> String {
+    junction_label(kind, side, distance_m, true)
+}
+
+fn junction_label(kind: u64, side: u64, distance_m: f64, compact: bool) -> String {
+    if !distance_m.is_finite() || side > 2 || (kind == 1 && side == 0 && distance_m == 500.) {
+        return String::new();
+    }
+    let name = match kind {
+        1 => "분기",
+        2 => "합류",
         _ => return String::new(),
     };
-    let rounded = if distance_m.is_finite() {
-        distance_m.round_ties_even().max(0.0)
-    } else {
-        0.0
-    };
-    let distance = if rounded == 0.0 {
-        "NOW".to_owned()
+    let rounded = distance_m.round_ties_even();
+    let distance = if rounded <= 0. {
+        "진입".to_owned()
     } else {
         format!("{rounded:.0}m")
     };
-    match side {
-        1 => format!("<- {kind} {distance}"),
-        2 => format!("{kind} -> {distance}"),
-        _ => format!("{kind} {distance}"),
-    }
+    let prefix = match (side, compact) {
+        (1, false) => "← 좌측 ",
+        (2, false) => "우측 ",
+        (1, true) => "← ",
+        _ => "",
+    };
+    let suffix = if side == 2 { " →" } else { "" };
+    format!("{prefix}{name} {distance}{suffix}")
 }
+
 pub struct Navigation<'a> {
     pub vehicle_available: bool,
     pub external_active: bool,
@@ -206,5 +219,28 @@ impl SetSpeed<'_> {
             speed_color_mode: ColorMode::Default.code(),
             force_persist: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+
+    #[test]
+    fn arrow_follows_the_maneuver_in_both_widths() {
+        for (kind, side, full, short, entering) in [
+            (1, 1, "← 좌측 분기 250m", "← 분기 250m", "← 좌측 분기 진입"),
+            (1, 2, "우측 분기 250m →", "분기 250m →", "우측 분기 진입 →"),
+            (2, 1, "← 좌측 합류 250m", "← 합류 250m", "← 좌측 합류 진입"),
+            (2, 2, "우측 합류 250m →", "합류 250m →", "우측 합류 진입 →"),
+            (2, 0, "합류 250m", "합류 250m", "합류 진입"),
+        ] {
+            assert_eq!(vehicle_navi_junction(kind, side, 250.), full);
+            assert_eq!(compact_vehicle_navi_junction(kind, side, 250.), short);
+            assert_eq!(vehicle_navi_junction(kind, side, 0.), entering);
+        }
+        assert!(vehicle_navi_junction(1, 0, 500.).is_empty());
+        assert!(compact_vehicle_navi_junction(1, 0, 500.).is_empty());
+        assert!(vehicle_navi_junction(1, 1, f64::NAN).is_empty());
     }
 }

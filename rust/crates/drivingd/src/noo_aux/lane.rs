@@ -138,9 +138,10 @@ impl Estimator {
         {
             self.signal = None;
         } else if onset {
-            // Snapshot the preceding samples. A later right edge cannot
-            // validate an inner-lane change while the indicator stays on.
-            self.signal = recent(5).then_some((epoch, now, true));
+            // Check the edge only at onset. A recent vote may still
+            // refer to the lane we left to pass.
+            let at_edge = rightmost && (!leftmost || count == 1) && near(1);
+            self.signal = (at_edge && recent(5)).then_some((epoch, now, true));
         } else if let Some((selected, last_on, stayed)) = self.signal {
             let age = now - last_on;
             let stayed = stayed && (on || recent(5) || right <= 5.5);
@@ -231,6 +232,47 @@ mod tests {
                     !inner && (61..=100 + until * 20).contains(&i),
                     "frame {i}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn overtaking_return_to_lane_two_cannot_arm_an_exit_after_signal_cancels() {
+        for (count, quick_return) in [(2, false), (2, true), (3, false), (3, true)] {
+            let mut m = capnp::message::Builder::new_default();
+            let mut c = m.init_root::<car_state::Builder>();
+            car(c.reborrow());
+            c.set_vehicle_navi_junction_type(1);
+            c.set_vehicle_navi_junction_side(2);
+            c.set_vehicle_navi_frw_info(4);
+            let mut route = c.reborrow().get_vehicle_navi_display_route();
+            route.set_turn_connectable(true);
+            route.set_turn_side(2);
+            route.set_display_turn_side(2);
+            route.set_turn_mono_time(2);
+            route.set_display_turn_mono_time(2);
+            route.set_turn_distance(300.);
+            let mut e = Estimator::default();
+            for i in 1..=320 {
+                // Also cover a recent edge vote left over from before passing.
+                c.set_right_blinker((101..=140).contains(&i));
+                let inner = if count == 2 { 2. } else { 5.8 };
+                let edges = match i {
+                    1..=40 if quick_return => [inner + 3.5, 3.],
+                    1..=120 => [inner, 6.5],
+                    121..=140 => [inner, 5.],
+                    _ => [inner + 3.5, 3.],
+                };
+                let pos = e.update(c.reborrow_as_reader(), count, i * STEP, edges, [0.02; 2]);
+                if i == 101 {
+                    assert_eq!(pos.index, count - 1);
+                    assert!(!pos.rightmost);
+                }
+                if i >= 180 {
+                    assert!(pos.rightmost);
+                    assert_eq!(pos.index, count);
+                }
+                assert_eq!(pos.exit_signal_epoch, 0, "{count} lanes, frame {i}");
             }
         }
     }

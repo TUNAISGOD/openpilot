@@ -9,7 +9,7 @@ use scene::{Painter, Point, Rect, Rgba};
 
 use crate::layout::{CompactTop, Layout, Row, row};
 use crate::tokens::font::weight;
-use crate::tokens::link_status;
+use crate::tokens::{link_status, turn_guide};
 use crate::{Look, Ui, round};
 
 pub const GREEN: Rgba = Rgba::hex(0x35D07F);
@@ -34,7 +34,13 @@ pub fn runs(ui: &Ui<'_>) -> bool {
     get(ui).is_some_and(|tuna| !tuna.model.is_empty())
 }
 
-pub fn draw_top(ui: &Ui<'_>, top: &CompactTop, compact_vision: bool, p: &mut Painter<'_>) {
+pub fn draw_top(
+    ui: &Ui<'_>,
+    top: &CompactTop,
+    compact_vision: bool,
+    junction: Option<Rect>,
+    p: &mut Painter<'_>,
+) {
     let Some(tuna) = get(ui) else { return };
     let start = top.start;
     if runs(ui) {
@@ -105,7 +111,10 @@ pub fn draw_top(ui: &Ui<'_>, top: &CompactTop, compact_vision: bool, p: &mut Pai
         Some(badge) if badge.lines(ui).second.is_some() => 88.0,
         Some(_) => 79.0,
     };
-    draw_third(ui, tuna, (start, below), compact_vision, p);
+    if let Some(area) = junction {
+        draw_junction(ui, area, p);
+    }
+    draw_third(ui, tuna, (start, below), compact_vision, junction.is_none(), p);
 }
 
 /// 첫 줄이 제한속도 표지판에 닿지 않게 줄이는 정도. 경고는 따로 줄을 바꾼다.
@@ -126,6 +135,7 @@ fn draw_third(
     tuna: &Tuna,
     (start, below): (f32, f32),
     compact_vision: bool,
+    show_junction: bool,
     p: &mut Painter<'_>,
 ) {
     // 원본 두 줄을 그대로 쓸 때는 연산 장치 배지 아래에 놓는다.
@@ -171,7 +181,9 @@ fn draw_third(
         put(&label, color);
         label
     });
-    put(&navigation.junction, PURPLE);
+    if show_junction {
+        put(&navigation.junction, PURPLE);
+    }
     put(source, if source == "vNAVI" { PURPLE } else { ORANGE });
     let main = items.len();
     put_road(&mut items, &navigation.road_name);
@@ -183,12 +195,15 @@ fn draw_third(
             ui.text_width(text, SIZE, if emphasized(text) { weight::VALUE } else { weight::TEXT })
         })
         .sum();
-    let gaps = 9.0 * main.saturating_sub(1) as f32;
-    let size = SIZE * ((limit - x - gaps) / width.max(1.0)).clamp(0.75, 1.0);
-    for (text, color) in &items {
-        if limit - x > 24.0 {
+    // 회전 안내 중에는 VIS가 이 줄로 올라온다. 하단 바가 있으면 내비 이름까지 맞춘다.
+    let gap = if !show_junction && compact_vision { 4.0 } else { 9.0 };
+    let gaps = gap * main.saturating_sub(1) as f32;
+    let minimum = if show_junction { 0.75 } else { 0.0 };
+    let size = SIZE * ((limit - x - gaps) / width.max(1.0)).clamp(minimum, 1.0);
+    for (index, (text, color)) in items.iter().enumerate() {
+        if (!show_junction && index < main) || limit - x > 24.0 {
             let look = if emphasized(text) { Look::value(size, *color) } else { Look::text(size, *color) };
-            x += ui.text(p, text, x, y, look.within(limit - x)) + 9.0;
+            x += ui.text(p, text, x, y, look.within(limit - x)) + gap;
         }
     }
 }
@@ -201,6 +216,61 @@ fn put_road(items: &mut ArrayVec<(Row, Rgba), 6>, name: &str) {
 
 pub(crate) fn has_turn(ui: &Ui<'_>) -> bool {
     ui.now.navigation.turn.as_ref().is_some_and(|turn| turn.turn_distance > 0.0)
+}
+
+/// C4 전용. 다른 안내 문구와 방향을 모르는 안내는 원래 상태줄에 둔다.
+fn junction_label(text: &str) -> Option<(Row, Rgba, Rgba)> {
+    let (prefix, body, suffix) = if let Some(body) = text.strip_prefix("← ") {
+        ("← 좌측 ", body, "")
+    } else {
+        ("우측 ", text.strip_suffix(" →")?, " →")
+    };
+    let (fill, border) = match body.split_once(' ')?.0 {
+        "분기" => (0x2B124C, PURPLE),
+        "합류" => (0x0B2E48, VISION),
+        _ => return None,
+    };
+    Some((row([prefix, body, suffix]), Rgba::hex(fill).alpha(0.92), border))
+}
+
+pub(crate) fn junction_area(ui: &Ui<'_>, layout: &Layout) -> Option<Rect> {
+    let tuna = get(ui)?;
+    junction_label(&ui.now.navigation.junction)?;
+    // 정차 유지 문구는 앞차 거리에 따라 아래로 이동한다.
+    if crate::road::phase_label::resolve(ui).is_some() {
+        return None;
+    }
+    let speed = &layout.speed;
+    let end =
+        speed.gap.map_or(speed.mode.right() + 5.0, |gap| gap.rect.right() + crate::tokens::gap_bar::C4.grow);
+    let left = 178.0_f32.max(end.ceil() + 4.0);
+    let right = if let Some(turn) = ui.now.navigation.turn.as_ref().filter(|turn| turn.turn_distance > 0.0) {
+        // 짧은 거리에서는 폭을 고정하고 긴 거리만 실제 회전 안내 너비만큼 비워 둔다.
+        let t = turn_guide::C4;
+        let distance = ui.distance(turn.turn_distance);
+        let width = ui.text_width(&distance, t.distance_size, weight::VALUE).min(t.max_width);
+        ui.width() - 146.0_f32.max(turn_guide::c4::TEXT_INSET + width + 8.0)
+    } else if tuna.lane.is_some() && lane_area(ui, layout) == Some(CARD) {
+        CARD.x - 6.0
+    } else {
+        ui.width() - 110.0
+    };
+    // 세 자리 속도의 외곽선 아래에 둔다. 99↔100에서 가로 위치도 그대로다.
+    let area = Rect::new(left, 198.0, right - left, 36.0);
+    let rim = area.grown(2.0);
+    let blocked = area.w < 128.0
+        || layout.cards.rects.iter().any(|r| rim.overlaps(r))
+        || layout.plot.as_ref().is_some_and(|plot| rim.overlaps(&plot.area));
+    (!blocked).then_some(area)
+}
+
+fn draw_junction(ui: &Ui<'_>, area: Rect, p: &mut Painter<'_>) {
+    let Some((text, fill, border)) = junction_label(&ui.now.navigation.junction) else { return };
+    let size = 21.0_f32.min((area.w - 14.0) / ui.text_width(&text, 1.0, weight::VALUE).max(1.0));
+    p.fill_rounded(area, 9.0, fill);
+    p.stroke_rounded(area, 9.0, 2.5, border);
+    let center = area.center();
+    ui.text(p, &text, center.x, center.y + size * 0.36, Look::value(size, PLAIN).plain().centered());
 }
 
 /// 회전 안내가 없을 때 오른쪽 아래에 놓는 VISION 카드.
@@ -408,5 +478,243 @@ mod tests {
         let layout = Layout::new(&view, &mut Memory::default());
         assert!(layout.cards.is_small());
         assert_eq!(lane_area(&view, &layout), None);
+    }
+    #[test]
+    fn junction_words_and_colors_follow_the_maneuver() {
+        for (kind, fill, border) in [("분기", 0x2B124C, PURPLE), ("합류", 0x0B2E48, VISION)] {
+            for distance in ["300m", "120m", "진입"] {
+                let body = format!("{kind} {distance}");
+                for (input, expected) in [
+                    (format!("← {body}"), format!("← 좌측 {body}")),
+                    (format!("{body} →"), format!("우측 {body} →")),
+                ] {
+                    let (label, bg, line) = junction_label(&input).unwrap();
+                    assert_eq!(label.as_str(), expected);
+                    assert_eq!((bg, line), (Rgba::hex(fill).alpha(0.92), border));
+                }
+            }
+        }
+        for other in ["", "분기 100m", "삼성역 분기", "← 진출 100m"] {
+            assert!(junction_label(other).is_none());
+        }
+    }
+
+    #[test]
+    fn junction_clears_the_mode_gap_lane_vision_turn_and_plots() {
+        use model::DrivingMode::*;
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.car.gear.push('D');
+        now.car.gap = Some(4);
+        now.navigation.junction = "분기 300m →".into();
+        for mode in [Eco, Safe, Normal, High] {
+            now.car.driving_mode = Some(mode);
+            for vision in [false, true] {
+                now.tuna = Some(Tuna {
+                    model: "model".into(),
+                    lane: Some(LanePosition { index: 3, count: 3, confirmed: true }),
+                    vision: vision.then(Default::default),
+                    ..Tuna::default()
+                });
+                for turn in [false, true] {
+                    now.navigation.turn =
+                        turn.then(|| TurnGuide { turn_distance: 230.0, turn: 2, ..Default::default() });
+                    for plot in 0..=8 {
+                        now.plot = Some(PlotSample { mode: plot, ..Default::default() });
+                        let view = ui(&now, Device::C4, 0.0, &fonts);
+                        let layout = Layout::new(&view, &mut Memory::default());
+                        let gap = layout.speed.gap.unwrap().rect.grown(crate::tokens::gap_bar::C4.grow);
+                        let lane = lane_area(&view, &layout).unwrap();
+                        let right = if turn {
+                            let t = turn_guide::C4;
+                            let width = view.text_width("230m", t.distance_size, weight::VALUE);
+                            (view.width() - turn_guide::c4::TEXT_INSET - width - 8.0).min(330.0)
+                        } else if lane == CARD {
+                            350.0
+                        } else {
+                            366.0
+                        };
+                        let want = Rect::new(178.0, 198.0, right - 178.0, 36.0);
+                        assert!(
+                            layout.speed.mode.right() + 5.0 < want.x && gap.right() < want.x,
+                            "{mode:?} {gap:?}"
+                        );
+                        let blocked = layout.plot.as_ref().is_some_and(|p| p.area.overlaps(&want.grown(2.0)));
+                        assert_eq!(
+                            junction_area(&view, &layout),
+                            (!blocked).then_some(want),
+                            "{mode:?} {gap:?} {plot}"
+                        );
+                        assert!(!want.overlaps(&lane));
+                        assert!(!want.overlaps(&Rect::new(372.0, 132.0, 92.0, 78.0)));
+                        if turn {
+                            assert!(!want.overlaps(&Rect::new(336.0, 136.0, 180.0, 150.0)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn junction_stays_below_three_digits_without_moving_at_a_hundred() {
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.settings.metric = true;
+        now.tuna = Some(Tuna::default());
+        now.navigation.junction = "분기 300m →".into();
+        let mut memory = Memory::default();
+        for kph in [99.0, 100.0, 99.0, 108.0, 200.0, 888.0] {
+            now.car.speed_kph = kph;
+            let view = ui(&now, Device::C4, 0.0, &fonts);
+            let layout = Layout::new(&view, &mut memory);
+            let bar = junction_area(&view, &layout).unwrap();
+            assert_eq!(bar, Rect::new(178.0, 198.0, 188.0, 36.0));
+            if layout.speed.slots == 3 {
+                assert!(bar.y - 1.25 > layout.speed.speed.y + 3.1);
+            }
+        }
+    }
+
+    #[test]
+    fn junction_reserves_long_turn_distances_and_returns_to_the_third_row() {
+        use scene::{Item, Scene};
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.tuna = Some(Tuna { model: "model".into(), ..Default::default() });
+        now.navigation.junction = "분기 300m →".into();
+        for (metric, meters, text) in [
+            (true, 9900.0, "9.9km"),
+            (true, 12300.0, "12.3km"),
+            (false, 1608.0, "5275ft"),
+            (true, 123000.0, "123.0km"),
+        ] {
+            now.settings.metric = metric;
+            now.navigation.turn = Some(TurnGuide { turn: 2, turn_distance: meters, ..Default::default() });
+            let view = ui(&now, Device::C4, 0.0, &fonts);
+            let layout = Layout::new(&view, &mut Memory::default());
+            assert_eq!(view.distance(meters).as_str(), text);
+            let t = turn_guide::C4;
+            let width = view.text_width(text, t.distance_size, weight::VALUE).min(t.max_width);
+            let edge = view.width() - turn_guide::c4::TEXT_INSET - width;
+            let area = junction_area(&view, &layout);
+            assert_eq!(area.is_some(), edge - 8.0 - 178.0 >= 128.0, "{text}");
+            if meters == 123000.0 {
+                assert!(area.is_none());
+            }
+            if let Some(bar) = area {
+                assert!(bar.right() <= edge - 7.99 && bar.w >= 128.0);
+                continue;
+            }
+            let mut scene = Scene::default();
+            draw_top(&view, layout.compact_top.as_ref().unwrap(), true, None, &mut Painter::new(&mut scene));
+            let expected = fonts.shape(&now.navigation.junction, weight::TEXT);
+            assert!(
+                scene.items.iter().any(|item| {
+                    let Item::Text(t) = item else { return false };
+                    let glyphs = &scene.glyphs[t.glyphs.start as usize..t.glyphs.end as usize];
+                    (glyphs[0].y - ROWS[2]).abs() < 1.0
+                        && glyphs.iter().map(|g| g.id).eq(expected.glyphs.iter().map(|g| g.id))
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn junction_yields_to_alerts_signals_and_holds() {
+        use model::{Alert, AlertSize, AlertStatus};
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.tuna = Some(Tuna::default());
+        now.navigation.junction = "← 합류 120m".into();
+        for alert in [false, true] {
+            now.navigation.indicator =
+                (!alert).then(|| Indicator { text1: "우 · 준비".into(), ..Default::default() });
+            now.drive.alert = alert.then(|| Alert {
+                text1: "핸들을 잡으세요".into(),
+                size: AlertSize::Mid,
+                status: AlertStatus::UserPrompt,
+                ..Default::default()
+            });
+            let mut memory = Memory::default();
+            for frame in 0..=10 {
+                let view = ui(&now, Device::C4, f64::from(frame) * 0.05, &fonts);
+                let mut layout = Layout::new(&view, &mut memory);
+                assert!(!layout.cards.rects.is_empty());
+                if let Some(area) = junction_area(&view, &layout) {
+                    assert!(layout.cards.rects.iter().all(|card| !card.overlaps(&area)));
+                }
+                layout.cards.rects[0] = Rect::new(200.0, 180.0, 80.0, 30.0);
+                assert!(junction_area(&view, &layout).is_none());
+            }
+        }
+        now.drive.alert = None;
+        for brake in [false, true] {
+            now.car.brake_hold = brake;
+            now.car.soft_hold = !brake;
+            let view = ui(&now, Device::C4, 0.0, &fonts);
+            assert!(junction_area(&view, &Layout::new(&view, &mut Memory::default())).is_none());
+        }
+    }
+
+    #[test]
+    fn a_narrow_bar_keeps_the_full_arrow_and_leaves_the_status_row_alone() {
+        use scene::{Item, Scene};
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.car.carrot_cruise_state = CarrotCruiseState::Active;
+        now.tuna = Some(Tuna {
+            model: "model".into(),
+            noo: Some(NooState::Active),
+            vision: Some(model::VisionCard { lanes: [1, 0], ..Default::default() }),
+            ..Default::default()
+        });
+        now.navigation.source = "vNAVI".into();
+        now.navigation.junction = "분기 300m →".into();
+        now.navigation.turn = Some(TurnGuide { turn: 2, turn_distance: 230.0, ..Default::default() });
+        let view = ui(&now, Device::C4, 0.0, &fonts);
+        let layout = Layout::new(&view, &mut Memory::default());
+        let area = junction_area(&view, &layout).unwrap();
+        let mut scene = Scene::default();
+        draw_top(
+            &view,
+            layout.compact_top.as_ref().unwrap(),
+            true,
+            Some(area),
+            &mut Painter::new(&mut scene),
+        );
+        let texts: Vec<_> = scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let matches = |t: &scene::TextItem, word: &str| {
+            let run = fonts.shape(word, t.weight);
+            scene.glyphs[t.glyphs.start as usize..t.glyphs.end as usize]
+                .iter()
+                .map(|g| g.id)
+                .eq(run.glyphs.iter().map(|g| g.id))
+        };
+        let wide = "우측 분기 300m →";
+        let bar = texts.iter().find(|t| matches(t, wide)).unwrap();
+        assert_eq!(bar.weight, weight::VALUE);
+        assert!(bar.size < 21.0 && view.text_width(wide, bar.size, bar.weight) <= area.w - 14.0 + 0.001);
+        let third: Vec<_> = texts
+            .iter()
+            .filter(|t| (scene.glyphs[t.glyphs.start as usize].y - ROWS[2]).abs() < 1.0)
+            .collect();
+        assert_eq!(third.len(), 4);
+        for (t, word) in third.into_iter().zip(["NOO", "VIS | ┆", "Carrot", "vNAVI"]) {
+            assert!(matches(t, word), "{word}");
+        }
     }
 }

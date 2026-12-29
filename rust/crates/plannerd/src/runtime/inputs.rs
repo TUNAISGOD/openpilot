@@ -40,6 +40,24 @@ pub(super) fn usable_trajectories(model: &Model) -> (bool, bool) {
     (longitudinal, lateral)
 }
 
+// Fork badges can outlive longitudinal engagement. Only a selected
+// stock ramp cap can authorize fork assist. Merge assist is unchanged.
+fn assist_junction(nav: openpilot_cereal::custom_capnp::carrot_man::Reader<'_>) -> u8 {
+    let target = nav.get_stock_junction_target_speed();
+    match nav.get_vehicle_navi_junction_type() {
+        1 if target > 0.
+            && target <= 145.
+            && nav
+                .get_desired_source()
+                .is_ok_and(|source| source.as_bytes() == b"stock_ramp") =>
+        {
+            1
+        }
+        2 => 2,
+        _ => 0,
+    }
+}
+
 impl Decoded {
     pub fn read(views: &Views<'_>) -> Result<Self, Error> {
         let navigation = views.navigation()?;
@@ -61,7 +79,7 @@ impl Decoded {
                     active_carrot: navigation.get_active_carrot(),
                     x_dist_to_turn: f64::from(navigation.get_x_dist_to_turn()),
                     desired_speed: speed,
-                    vehicle_navi_junction_type: navigation.get_vehicle_navi_junction_type(),
+                    vehicle_navi_junction_type: assist_junction(navigation),
                     vehicle_navi_junction_distance: navigation.get_vehicle_navi_junction_distance(),
                 })
             } else {
@@ -213,6 +231,28 @@ fn noo_car(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_badge_alone_never_limits_acceleration() {
+        let mut m = capnp::message::Builder::new_default();
+        let mut nav = m.init_root::<openpilot_cereal::custom_capnp::carrot_man::Builder>();
+        nav.set_vehicle_navi_junction_type(1);
+        nav.set_vehicle_navi_junction_distance(80);
+        for (source, target, expected) in [
+            ("cruise", 0., 0),
+            ("stock_turn", 35., 0),
+            ("stock_ramp", 0., 0),
+            ("stock_ramp", f32::NAN, 0),
+            ("stock_ramp", 65., 1),
+        ] {
+            nav.set_desired_source(source);
+            nav.set_stock_junction_target_speed(target);
+            assert_eq!(assist_junction(nav.reborrow_as_reader()), expected);
+        }
+        nav.set_vehicle_navi_junction_type(2);
+        nav.set_stock_junction_target_speed(0.);
+        assert_eq!(assist_junction(nav.into_reader()), 2);
+    }
 
     fn full_model() -> Model {
         let axis = crate::model::Trajectory {

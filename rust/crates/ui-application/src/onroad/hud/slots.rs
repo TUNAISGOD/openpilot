@@ -152,11 +152,15 @@ fn navi_curve(speed_kph: f32, ramp: bool, scale: f64) -> Option<Slot> {
 }
 
 fn junction(kind: u8, side: u8, distance: i32) -> String {
-    // card uses this tuple for its coarse freeway hint without a decoded junction.
+    // Older card versions use this tuple for its coarse freeway hint without a decoded junction.
     if (kind, side, distance) == (1, 0, 500) || side > 2 || !(0..=600).contains(&distance) {
         return String::new();
     }
-    presentation::vehicle_navi_junction(u64::from(kind), u64::from(side), f64::from(distance))
+    presentation::compact_vehicle_navi_junction(
+        u64::from(kind),
+        u64::from(side),
+        f64::from(distance),
+    )
 }
 
 #[cfg(test)]
@@ -251,7 +255,7 @@ mod tests {
             (preview.label.as_str(), preview.value.as_str()),
             ("ramp", "62")
         );
-        assert_eq!(slots.junction, "<- FORK 300m");
+        assert_eq!(slots.junction, "← 분기 300m");
         Ok(())
     }
 
@@ -267,7 +271,7 @@ mod tests {
             |_| {},
         )?;
         let active = slots(&speed_only, NOW)?;
-        assert_eq!(active.junction, "<- FORK 300m");
+        assert_eq!(active.junction, "← 분기 300m");
         assert_eq!(active.reason.unwrap().label, "turn");
         let external = state(
             |mut man| {
@@ -296,7 +300,7 @@ mod tests {
             |_| {},
         )?;
         let panel = slots(&fresh, NOW)?;
-        assert_eq!(panel.junction, "<- FORK 300m");
+        assert_eq!(panel.junction, "← 분기 300m");
         assert_eq!(panel.curve.unwrap().label, "vturn");
         let panel = slots(&fresh, NOW + 1.01)?;
         assert!(panel.curve.is_none() && panel.junction.is_empty());
@@ -305,8 +309,8 @@ mod tests {
 
     #[test]
     fn junction_and_preview_value_boundaries() {
-        assert_eq!(junction(2, 2, 0), "MERGE -> NOW");
-        assert_eq!(junction(2, 0, 120), "MERGE 120m");
+        assert_eq!(junction(2, 2, 0), "합류 진입 →");
+        assert_eq!(junction(2, 0, 120), "합류 120m");
         assert!(junction(1, 0, 500).is_empty());
         assert!(junction(0, 1, 50).is_empty());
         assert!(junction(2, 3, 0).is_empty());

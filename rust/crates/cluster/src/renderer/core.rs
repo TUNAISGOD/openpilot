@@ -354,7 +354,7 @@ impl ClusterUiRenderer {
         ];
         let points: Vec<i32> = (0x20..0x0250)
             .chain(0x2000..0x2070)
-            .chain([0x20A9])
+            .chain([0x20A9, 0x2190, 0x2192])
             .chain(0x3131..0x3190)
             .chain(0xAC00..0xD7A4)
             .collect();

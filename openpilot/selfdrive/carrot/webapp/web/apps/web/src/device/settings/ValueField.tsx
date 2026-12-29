@@ -44,14 +44,14 @@ export function ValueField(props: {
 function control(props: Parameters<typeof ValueField>[0]) {
   const item = props.snapshot.items[props.name];
   const { min, max, nonzero_min } = item;
-  const step = item.unit || 1;
+  const optionStep = item.unit || 1;
   const t = () => copy[props.locale];
   const language = props.name === 'SoundLanguageSetting';
-  const shortRange = !item.display_unit && min != null && max != null && step === 1
+  const shortRange = !item.display_unit && min != null && max != null && optionStep === 1
     && max - min >= 2 && max - min <= 4 && typeof item.default === 'number' && item.default >= min;
   if (language || item.options || shortRange) {
     const values = language ? languages(props.value)
-      : Array.from({ length: 1 + ((max ?? 0) - (min ?? 0)) / step }, (_, i) => (min ?? 0) + i * step);
+      : Array.from({ length: 1 + ((max ?? 0) - (min ?? 0)) / optionStep }, (_, i) => (min ?? 0) + i * optionStep);
     // The list stays the same while its labels follow the language. A new list would drop the focus.
     const options = values.map(value => ({
       value: String(value), get label() { return settingValue(props.snapshot, props.name, props.locale, value); },
@@ -88,7 +88,7 @@ function control(props: Parameters<typeof ValueField>[0]) {
   return (
     <NumberField label={props.label} size="sm" disabled={props.disabled} onChange={change}
       value={units().display(Number(props.value))} min={units().display(lower)} max={units().display(max)}
-      step={units().converted ? units().step : step} unit={units().sentinel(Number(props.value)) ? undefined : units().unit}
+      step={units().step} unit={units().sentinel(Number(props.value)) ? undefined : units().unit}
       multipliers={props.onMultiplierChange ? props.snapshot.unit_cycle ?? undefined : multipliers}
       multiplierIndex={props.onMultiplierChange ? props.snapshot.unit_indices?.[props.name] ?? 0 : undefined}
       onMultiplierChange={props.onMultiplierChange}

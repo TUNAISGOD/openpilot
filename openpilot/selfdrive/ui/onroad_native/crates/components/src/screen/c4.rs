@@ -44,6 +44,11 @@ fn hud_areas(ui: &Ui<'_>, layout: &Layout, lead: Option<&on_road::lead_box::Lead
     let mut areas = Areas::new();
     // 디버그 그래프는 넣지 않는다. 가까운 앞차 박스와 겹치면 박스까지 옅어진다.
     areas.extend(layout.speed.areas(ui));
+    if 1.0 - layout.cards.above > GONE
+        && let Some(area) = status::tuna_panel::junction_area(ui, layout)
+    {
+        areas.push(area);
+    }
     let navigation = &ui.now.navigation;
     if navigation.turn.as_ref().is_some_and(|turn| turn.turn_distance > 0.0) {
         areas.push(Rect::new(width - 140.0, height - 104.0, 180.0, 150.0));
@@ -132,7 +137,8 @@ impl Parts {
         if status::tuna_panel::get(ui).is_some() {
             let compact = status::tuna_panel::has_turn(ui) || layout.plot.is_some();
             if let Some(top) = &layout.compact_top {
-                status::tuna_panel::draw_top(ui, top, compact, p);
+                let junction = status::tuna_panel::junction_area(ui, layout);
+                status::tuna_panel::draw_top(ui, top, compact, junction, p);
             }
             if !compact {
                 status::tuna_panel::draw_vision(ui, p);
@@ -179,6 +185,21 @@ mod tests {
     use crate::screen::Screen;
     use crate::ui::testing::fonts;
     use model::{Device, Line, Point3, UiSnapshot};
+
+    #[test]
+    fn a_hidden_junction_does_not_dim_the_road_under_an_alert() {
+        let fonts = fonts();
+        let mut now = UiSnapshot::default();
+        now.drive.started = true;
+        now.tuna = Some(model::Tuna::default());
+        now.navigation.junction = "분기 300m →".into();
+        let view = crate::ui::testing::ui(&now, Device::C4, 0.0, &fonts);
+        let mut layout = Layout::new(&view, &mut Memory::default());
+        let bar = status::tuna_panel::junction_area(&view, &layout).unwrap();
+        assert!(hud_areas(&view, &layout, None).contains(&bar));
+        layout.cards.above = 1.0;
+        assert!(!hud_areas(&view, &layout, None).contains(&bar));
+    }
 
     #[test]
     fn the_view_setting_drops_the_video_or_the_road() {

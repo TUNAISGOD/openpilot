@@ -310,6 +310,10 @@ pub fn update(
         ret.set_vehicle_navi_junction_side(output.curve.junction_side);
         ret.set_vehicle_navi_junction_distance(float32(output.curve.junction_distance)?);
         ret.set_vehicle_navi_junction_lane(output.curve.junction_lane);
+        if let Some((distance, on_ramp)) = output.curve.display_fork {
+            ret.set_vehicle_navi_fork_distance(distance);
+            ret.set_vehicle_navi_fork_on_ramp(on_ramp);
+        }
         ret.set_vehicle_navi_frw_info(output.curve.frw_info);
     }
     Ok(())

@@ -335,7 +335,13 @@ impl State {
         let city_distance = source.get_vehicle_navi_map_turn_distance();
         let junction = source.get_vehicle_navi_junction_side();
         let junction_type = source.get_vehicle_navi_junction_type();
-        let junction_distance = source.get_vehicle_navi_junction_distance();
+        // A directional 4BF nose can follow the start of its PROSHORT
+        // taper. Only the independent decoder can supply the control point.
+        let junction_distance = self
+            .navigation
+            .curve
+            .exit_distance
+            .unwrap_or_else(|| source.get_vehicle_navi_junction_distance());
         let city_stamp = self.selected_turn.candidate_stamp();
         let junction_stamp = self.navigation.curve.display_junction_stamp;
         let approach = if junction_type == 0 {

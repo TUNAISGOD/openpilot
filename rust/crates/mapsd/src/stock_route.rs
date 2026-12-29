@@ -245,7 +245,7 @@ struct LocalRoad {
 impl LocalRoad {
     // The cap at the joint must be a real feature end, even if the other
     // end of this segment is just a vertex in a longer line.
-    fn directed_cap(&self, point: Point) -> Option<(usize, Point, bool, f64)> {
+    fn directed_cap(&self, point: Point, outbound: bool) -> Option<(usize, Point, bool, f64)> {
         let i = self.points.iter().position(|&p| p == point)?;
         let [a, b] = self.points;
         if !self.edge.caps[i] || distance(a, b) <= SNAP {
@@ -254,6 +254,10 @@ impl LocalRoad {
         let (outgoing, heading) = match self.edge.oneway {
             1 => (i == 0, bearing(a, b)),
             -1 => (i == 1, bearing(b, a)),
+            // A bidirectional pair has no preferred storage direction.
+            // Orient one cap into the joint and the other away from it.
+            0 if outbound => (true, bearing(point, self.points[1 - i])),
+            0 => (false, bearing(self.points[1 - i], point)),
             _ => return None,
         };
         Some((i, [self.edge.start, self.edge.end][i], outgoing, heading))
@@ -356,9 +360,15 @@ impl Graph {
             if !matches!((roads[a].edge.level, roads[b].edge.level), (0, 1) | (1, 0)) {
                 continue;
             }
-            let (Some((i, raw_a, out_a, heading_a)), Some((j, raw_b, out_b, heading_b))) =
-                (roads[a].directed_cap(point), roads[b].directed_cap(point))
-            else {
+            // A two-way bridge must meet a two-way road. A change of
+            // directionality at the cap is not proof of continuity.
+            if (roads[a].edge.oneway == 0) != (roads[b].edge.oneway == 0) {
+                continue;
+            }
+            let (Some((i, raw_a, out_a, heading_a)), Some((j, raw_b, out_b, heading_b))) = (
+                roads[a].directed_cap(point, false),
+                roads[b].directed_cap(point, true),
+            ) else {
                 continue;
             };
             let angle = turn(heading_a, heading_b);
@@ -1581,6 +1591,53 @@ mod tests {
                     .model_trace(0., Exit::city_turn(2, 100.).unwrap())
                     .is_none());
             });
+        }
+    }
+
+    #[test]
+    fn city_left_turn_reaches_a_two_way_bridge_after_a_short_approach() {
+        let fork = [0., 160.];
+        let joint = [-15.6, 160.];
+        let two_way = |a, b, level| RoadEdge {
+            oneway: 0,
+            ..one_way(a, b, level)
+        };
+        for mask in 0..4 {
+            let mut roads = [
+                one_way([0., -20.], fork, 0),
+                one_way(fork, [0., 260.], 0),
+                two_way(fork, joint, 0),
+                two_way(joint, [-187., 187.], 1),
+            ];
+            for (i, road) in roads[2..].iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    std::mem::swap(&mut road.start, &mut road.end);
+                }
+            }
+            let left = Exit::city_turn(1, 160.).unwrap();
+            local_graph(&roads, |g| {
+                assert!(g.model_trace(0., left).is_some());
+                assert!(g
+                    .model_trace(0., Exit::city_turn(2, 160.).unwrap())
+                    .is_none());
+            });
+            for invalid in [
+                two_way([-15.5, 160.], [-187., 187.], 1),
+                two_way(joint, [-187., 200.], 1),
+                two_way(joint, [-187., 187.], -1),
+                one_way(joint, [-187., 187.], 1),
+            ] {
+                let mut broken = roads;
+                broken[3] = invalid;
+                local_graph(&broken, |g| assert!(g.model_trace(0., left).is_none()));
+            }
+            let mut ambiguous = roads.to_vec();
+            ambiguous.push(two_way(joint, [-15.6, 205.], 0));
+            local_graph(&ambiguous, |g| assert!(g.model_trace(0., left).is_none()));
+            // A competing left alley before the turn cannot claim the instruction.
+            let mut alley = roads.to_vec();
+            alley.push(one_way([0., 144.], [-190., 144.], 0));
+            local_graph(&alley, |g| assert!(g.model_trace(0., left).is_none()));
         }
     }
 
