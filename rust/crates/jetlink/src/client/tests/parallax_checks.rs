@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{path::Path, sync::Arc};
 
+mod fast_boot;
 mod r2_drive;
 
 use crate::px420_wire::{

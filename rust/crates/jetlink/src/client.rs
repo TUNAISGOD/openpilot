@@ -18,6 +18,7 @@ use std::{
 };
 mod aux_schedule;
 mod boot;
+mod fastboot;
 mod front;
 mod ls2;
 mod model_cache;
@@ -237,6 +238,7 @@ struct AppSelection {
     /// Parked: `IsOffroad and not IsOnroad`, as carrot's daemon reads it.
     parked: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     drive: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    issue_boot: Option<fastboot::Issue>,
     release_check: fn(&Value, &dyn Fn() -> bool) -> bool,
     /// Our engine request was given back to the App and must be made again
     /// before the next modeld session.
@@ -337,6 +339,13 @@ impl<T: Transport> Client<T> {
                 .requested_id
                 .and_then(Grid8::from_id);
             offer_grid8(&mut hello, policy);
+            if self
+                .app
+                .as_ref()
+                .is_some_and(|app| app.issue_boot.is_some())
+            {
+                hello["client"][fastboot::BOOT] = json!(true);
+            }
             if policy == Some(Grid8::NooV8R2)
                 && self.app.as_ref().is_some_and(AppSelection::isolated_probe)
             {
@@ -412,6 +421,7 @@ impl<T: Transport> Client<T> {
             connected: std::sync::Arc::new(|| true),
             parked: std::sync::Arc::new(crate::park::offroad),
             drive: std::sync::Arc::new(crate::park::in_drive),
+            issue_boot: (normal && fastboot::enabled()).then_some(fastboot::pair),
             release_check: if normal {
                 r2::paired_release
             } else {
@@ -1369,14 +1379,22 @@ impl<T: Transport> Client<T> {
     }
 
     fn connect_app(&mut self) -> Result<Identity, Error> {
+        self.greet_app(true)
+    }
+
+    fn greet_app(&mut self, first: bool) -> Result<Identity, Error> {
         if self.dead {
             return Err(Error::Closed);
         }
         self.hello.step("hello_send");
-        let deadline = Deadline::after(self.hello_timeout)?;
-        let mut nonce = [0; 4];
-        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
+        // After V8 hands off, the host can be verifying the cold plan before
+        // it submits its first USB IN read. Share one budget across write and reply.
+        let hello_until = Deadline::after(if first {
+            self.hello_timeout
+        } else {
+            Duration::from_secs(30)
+        })?;
+        let nonce = boot::nonce()?;
         self.client_nonce = Some(nonce.clone());
         let request = if self.transport.gadget() && self.transport.version() == wire::Version::V2 {
             self.app
@@ -1387,9 +1405,23 @@ impl<T: Transport> Client<T> {
             None
         };
         let (payload, pick) = self.hello_payload(&nonce)?;
-        let seq = self.send(1, &payload, deadline)?;
+        if !first {
+            self.require_setup()?;
+        }
+        let seq = self.send(1, &payload, hello_until)?;
         self.hello.step("hello_reply");
-        let mut hello: Value = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
+        let response = if first {
+            self.expect(2, seq, hello_until)?
+        } else {
+            self.expect_setup(2, seq, hello_until)?
+        };
+        // A legacy retry or parked switch must retain the ordinary HELLO cap.
+        let deadline = if first {
+            hello_until
+        } else {
+            Deadline::after(self.hello_timeout)?
+        };
+        let mut hello: Value = serde_json::from_slice(&response.payload)?;
         self.hello.step("hello_check");
         if hello["protocol"].as_u64() != Some(self.transport.version() as u64) {
             return Err(Error::Contract(
@@ -1422,6 +1454,17 @@ impl<T: Transport> Client<T> {
         self.hello.step("cable_admission");
         if let Some(check) = &self.hello_check {
             check(&hello)?;
+        }
+        if hello["carrot_boot_update_v1"] == true {
+            self.hello.step("boot_update");
+            if !first {
+                return Err(Error::Closed);
+            }
+            if self.handoff_v8(&hello)? {
+                self.hello_complete
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return self.greet_app(false);
+            }
         }
         self.hello.step("host_selection");
         // No peripheral, engine or driving messages may precede the local switch.
@@ -1536,7 +1579,7 @@ impl<T: Transport> Client<T> {
         // ours, ask for it whatever the App has loaded (hot swap), else
         // follow the App's own choice.
         let mut orin_ready = None;
-        let mut drive_r2 = false;
+        let mut drive_grid8 = false;
         let mut springbok_setup = false;
         let mut ls2_setup = false;
         let orin_usb = path == "usb"
@@ -1562,20 +1605,47 @@ impl<T: Transport> Client<T> {
             // capability. Treat that as a failed parked setup as well.
             app.orin_key = Some(policy.id().into());
             app.parked_setup = parked;
+            // A Jetson restart can occur before the comma reboots. Never
+            // reuse a one-frame rejoin for a freshly preloaded engine.
+            let authenticated =
+                app.issue_boot.is_some() && matches!(policy, Grid8::Px421 | Grid8::NooV8R2);
+            if authenticated
+                && !parked
+                && hello[fastboot::BOOT]["cold"] == true
+                && app.boot_pair(policy, &hello, &nonce).is_some()
+            {
+                crate::parallax::LocalBoot::set_active(&app.cache, None)?;
+            }
             let setup = if parked {
                 Grid8Setup::Parked
             } else {
                 Grid8Setup::Rejoin
             };
             let pick = match crate::jetson_pick::grid8_pick(&app.cache, &hello, setup, policy) {
+                Ok(pick) if !parked && authenticated => {
+                    let _guard = app.boot_lock()?;
+                    if !r2::eligible(&hello, policy)
+                        || !r2::healthy(&hello["telemetry"])
+                        || !app.approved_grid8(policy, &hello)?
+                        || app.boot_pair(policy, &hello, &nonce).is_none()
+                    {
+                        return Err(Error::Contract(r2::PARK));
+                    }
+                    pick
+                }
                 Err(Error::Contract("park before changing the Orin model"))
-                    if policy == Grid8::NooV8R2 && !parked && !isolated =>
+                    if !parked
+                        && !isolated
+                        && (policy == Grid8::NooV8R2
+                            || (policy == Grid8::Px421
+                                && app.issue_boot.is_some()
+                                && hello.get(fastboot::BOOT).is_some())) =>
                 {
-                    drive_r2 = self.qualify_r2_in_drive(&mut hello, &payload)?;
+                    drive_grid8 = self.qualify_in_drive(policy, &mut hello, &payload)?;
                     let app = self.app.as_mut().ok_or(Error::Closed)?;
-                    app.parked_setup = !drive_r2;
-                    let setup = if drive_r2 {
-                        Grid8Setup::DriveR2
+                    app.parked_setup = !drive_grid8;
+                    let setup = if drive_grid8 {
+                        Grid8Setup::DriveApproved
                     } else {
                         Grid8Setup::Parked
                     };
@@ -1592,8 +1662,8 @@ impl<T: Transport> Client<T> {
             }
             self.grid8 = Some(negotiate_grid8(policy, &hello)?);
             self.require_setup()?;
-            let engine = if drive_r2 {
-                self.bind_loaded_r2(&pick.spec)?
+            let engine = if drive_grid8 {
+                self.bind_loaded_grid8(&pick.spec)?
             } else {
                 self.prepare_orin(&pick, None)?
             };
@@ -1933,7 +2003,7 @@ impl<T: Transport> Client<T> {
             .as_ref()
             .ok_or(Error::Contract("App selection missing"))?;
         let parked_warmup = springbok_setup || app.parked_setup;
-        if !parked_warmup && !drive_r2 {
+        if !parked_warmup && !drive_grid8 {
             crate::selection::remember(&app.cache, &session.spec)?;
         }
         let mut identity = Identity::new();
@@ -2010,7 +2080,7 @@ impl<T: Transport> Client<T> {
         // Exercise the real 30-frame history before accepting a new policy.
         // A moving rejoin of an already approved policy only needs a clean reset.
         let frames = if parallax {
-            if parked_warmup || drive_r2 {
+            if parked_warmup || drive_grid8 {
                 37
             } else {
                 1
@@ -2024,8 +2094,8 @@ impl<T: Transport> Client<T> {
         while frame < frames {
             if parked_warmup {
                 self.require_upload()?;
-            } else if drive_r2 {
-                self.require_drive_r2()?;
+            } else if drive_grid8 {
+                self.require_grid8_drive()?;
             }
             let synthetic = parallax && frame + 1 < frames;
             if synthetic {
@@ -2034,7 +2104,7 @@ impl<T: Transport> Client<T> {
                 packed.fill(0.);
             }
             let mut trace = FrameTrace::new(frame);
-            let budget = if drive_r2 {
+            let budget = if drive_grid8 {
                 crate::runtime::WARM_FRAME
             } else {
                 Duration::from_secs(3)
@@ -2061,7 +2131,8 @@ impl<T: Transport> Client<T> {
                 && trace
                     .elapsed_ms
                     .is_some_and(|ms| ms >= crate::runtime::WARM_FRAME.as_secs_f64() * 1000.);
-            if !drive_r2 && !retried && (matches!(answer, Err(Error::SlowFrame)) || late_failure) {
+            if !drive_grid8 && !retried && (matches!(answer, Err(Error::SlowFrame)) || late_failure)
+            {
                 // Retry one cold start, never use a late synthetic forecast
                 // or splice the old history into the qualification run.
                 retried = true;
@@ -2081,7 +2152,7 @@ impl<T: Transport> Client<T> {
                 }
                 return Err(error);
             }
-            if drive_r2 {
+            if drive_grid8 {
                 deadline.remaining()?;
                 if trace.peer_us.is_none_or(|us| us[2] >= 50_000) {
                     return Err(Error::SlowFrame);
@@ -2092,7 +2163,7 @@ impl<T: Transport> Client<T> {
             }
             frame += 1;
         }
-        if parallax && (parked_warmup || drive_r2) && !forecast_seen {
+        if parallax && (parked_warmup || drive_grid8) && !forecast_seen {
             return Err(Error::Contract("Grid8 warmup produced no valid forecast"));
         }
         self.hello.step("approval");
@@ -2115,8 +2186,13 @@ impl<T: Transport> Client<T> {
             self.app.as_mut().ok_or(Error::Closed)?.parked_setup = false;
         }
         if let Some(policy) = grid8 {
-            if policy == Grid8::NooV8R2 && (parked_warmup || drive_r2) {
-                self.activate_r2(&hello, drive_r2)?;
+            if (policy == Grid8::NooV8R2
+                || (policy == Grid8::Px421
+                    && self.app.as_ref().is_some_and(|a| a.issue_boot.is_some())
+                    && hello.get(fastboot::BOOT).is_some()))
+                && (parked_warmup || drive_grid8)
+            {
+                self.activate_grid8(policy, &hello, drive_grid8)?;
             } else {
                 let app = self.app.as_ref().ok_or(Error::Closed)?;
                 if Some(crate::parallax::local_request(&app.cache)?) != app.nx4_request

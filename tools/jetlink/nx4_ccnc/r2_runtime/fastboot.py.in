@@ -1,0 +1,230 @@
+# Included only in the signed serial-10 selector. The old PX421 recipe and
+# the boot updater have no dependency on this code.
+import hmac
+import tempfile
+import threading
+
+BOOT = 'tuna_nx4_boot_v1'
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+AUTO = 'NX4_GRID8_RESUME'
+COLD = os.environ.pop(AUTO, '') == '1'
+HEX = re.compile('[a-f0-9]{64}')
+
+
+def plan_info(mode):
+  if mode == R2:
+    return STORE / R2_ENGINE, R2_PLAN
+  require(mode == PX, 'not a boot profile')
+  proof = PX421_STORE / 'prepared.json'
+  trusted(proof)
+  sha = json.loads(proof.read_bytes())['sha256']
+  require(HEX.fullmatch(sha), 'PX plan hash')
+  return PX421_STORE / ENGINE, sha
+
+
+class VerifiedPlan:
+  """One immutable snapshot for SHA-256 and TRT. Never cache an open pathname."""
+  def __init__(self, mode):
+    self.path, self.sha = plan_info(mode)
+    self.before = mark(self.path)
+    require(self.before[1] <= 1 << 30, 'oversized plan')
+    self.data = None
+    self.worker = threading.Thread(target=self._read, name='nx4-plan', daemon=True)
+    self.worker.start()
+
+  def _read(self):
+    try:
+      fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+      with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and [st.st_ino, st.st_size, st.st_ctime_ns] == self.before, 'plan changed')
+        data = stream.read(st.st_size)
+      require(len(data) == st.st_size and hashlib.sha256(data).hexdigest() == self.sha, 'plan checksum')
+      require(self.before == mark(self.path), 'plan replaced')
+      self.data = data
+    except Exception as exc:
+      print('NX4 plan verification failed:', type(exc).__name__, flush=True)
+
+  def verified(self):
+    self.worker.join()
+    require(self.data is not None and mark(self.path) == self.before, 'unverified plan')
+
+  def consume(self):
+    self.verified()
+    data, self.data = self.data, None
+    return data
+
+
+def boot_key(mode, choice):
+  # Called by the signed, locked receiver after full live() and by jetlink.
+  # The master never leaves this installation. A new activation, a new
+  # selector, or even a same-model re-pick invalidates the issued subkey.
+  require(mode in WIRE and HEX.fullmatch(choice), 'invalid boot binding')
+  trusted(DATA)
+  trusted(STORE)
+  trusted(ADDON)
+  selector = ADDON / 'nx4_px_link.py'
+  trusted(selector)
+  path = STORE / 'boot.key'
+  st = trusted(path)
+  require(st.st_size == 32 and st.st_gid == pwd.getpwnam('jetlink').pw_gid
+          and stat.S_IMODE(st.st_mode) == 0o440, 'invalid boot key')
+  scope = ['nx4-jetson-10', activation(), digest(selector), mode, WIRE[mode], plan_info(mode)[1], choice]
+  return hmac.digest(path.read_bytes(), '\n'.join(scope).encode('ascii'), 'sha256')
+
+
+def proof(key, action, nonce):
+  return hmac.digest(key, ('nx4-boot-v1\n' + action + '\n' + nonce).encode('ascii'), 'sha256').hex()
+
+
+def boot_dir():
+  trusted(DATA)
+  trusted(STORE)
+  directory = STORE / 'resume'
+  st = directory.lstat()
+  require(directory.resolve(strict=True) == directory and stat.S_ISDIR(st.st_mode)
+          and st.st_dev == DATA.stat().st_dev and not directory.is_mount()
+          and stat.S_IMODE(st.st_mode) == 0o700 and st.st_uid == os.getuid() == pwd.getpwnam('jetlink').pw_uid != 0,
+          'untrusted boot directory')
+  return directory
+
+
+def flush_dir(directory):
+  fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+
+
+def disarm():
+  directory = boot_dir()
+  for name in ('approved', 'attempt'):
+    (directory / name).unlink(missing_ok=True)
+  flush_dir(directory)
+
+
+def marker(mode, choice, boot):
+  key = boot_key(mode, choice)
+  return dict(mode=mode, choice=choice, boot=boot, mac=proof(key, 'marker', boot))
+
+
+def read_marker(path):
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  with os.fdopen(fd, 'rb') as stream:
+    st = os.fstat(fd)
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+            and stat.S_IMODE(st.st_mode) == 0o600 and 0 < st.st_size <= 512, 'boot marker')
+    value = json.loads(stream.read(513))
+  require(value == marker(value['mode'], value['choice'], value['boot']), 'invalid boot marker')
+  return value
+
+
+def store_marker(mode, choice):
+  directory = boot_dir()
+  value = marker(mode, choice, BOOT_ID.read_text().strip())
+  with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+    temp = Path(out.name)
+    try:
+      out.write(json.dumps(value).encode())
+      out.flush()
+      os.fsync(out.fileno())
+      os.replace(temp, directory / 'approved')
+    finally:
+      temp.unlink(missing_ok=True)
+  (directory / 'attempt').unlink(missing_ok=True)
+  flush_dir(directory)
+
+
+def boot_health():
+  # The V8 entry point has already imported this module. Check fresh
+  # temperatures even when the background worker has no first sample yet.
+  from host_health import storage_health, thermal_health
+  value = thermal_health()
+  storage_health(value)
+  require(value['severity'] == 'ok' and value['storage_mode'] == 'protected', 'unsafe cold boot')
+
+
+def resume_once():
+  # Called only from V8 attach(), after check_gate, before server.main can
+  # start LS2. A crash, bad hash, exec failure or incomplete warmup leaves
+  # no replayable approval. Restart=always next enters base.
+  try:
+    directory = boot_dir()
+    saved = directory / 'approved'
+    if not os.path.lexists(saved):
+      return
+    value = read_marker(saved)
+    if value['boot'] == BOOT_ID.read_text().strip():
+      # Re-entry into V8 on the same boot is a restart, never an ignition.
+      disarm()
+      return
+    os.replace(saved, directory / 'attempt')
+    flush_dir(directory)
+    target = value['mode']
+    boot_health()
+    validate(target)
+    os.environ[AUTO] = '1'
+    os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), target])
+  except Exception as exc:
+    print('NX4 resume skipped:', type(exc).__name__, flush=True)
+    try:
+      disarm()
+    except Exception:
+      pass
+  finally:
+    os.environ.pop(AUTO, None)
+
+
+def current_marker(mode):
+  directory = boot_dir()
+  path = directory / 'approved'
+  if COLD and not os.path.lexists(path):
+    path = directory / 'attempt'
+  value = read_marker(path)
+  require(value['mode'] == mode, 'wrong boot mode')
+  return value
+
+
+def boot_offer(mode, nonce):
+  result = {'plan': plan_info(mode)[1]}
+  try:
+    value = current_marker(mode)
+    cold = COLD and not os.path.lexists(boot_dir() / 'approved')
+    result.update(cold=cold, proof=proof(boot_key(mode, value['choice']), 'cold' if cold else 'hello', nonce))
+  except Exception:
+    pass  # First approval or a different parked selection.
+  return result
+
+
+def boot_state(session, mode, command):
+  # Special payload on the existing STATE request, after exactly the private
+  # qualification. No files, MACs or telemetry reads on the per-frame path.
+  try:
+    action, choice = command['action'], command['choice']
+    require(not R2_BENCH and session._usb2() and session._nx4_policy and session._parallax_negotiated
+            and session._forecast_ok and session._ccnc is not None
+            # Only P can retry a cold overrun. The comma resets history and
+            # qualifies all 37 frames again; the server counter is cumulative.
+            and (session.frames == 37 or (action == 'arm' and session.frames > 37))
+            and re.fullmatch('[0-9a-f]{32}', session._nonce), 'not qualified')
+    key = boot_key(mode, choice)
+    require(action in ('arm', 'resume') and hmac.compare_digest(command['proof'], proof(key, action, session._nonce)),
+            'boot proof')
+    if action == 'resume':
+      require(current_marker(mode)['choice'] == choice, 'not a parked choice')
+    validate(mode)
+    sha = R2_MODEL if mode == R2 else MODEL
+    state = session.host.status(sha, 4)
+    health = session.telemetry.read()
+    h = health['carrot_health']
+    require(state['state'] == 'ready' and session.request.sha256 == session.host.loaded_sha() == sha
+            and health.get('severity') != 'error' and h['severity'] == 'ok' and 0 <= h['age_s'] < 3
+            and h.get('thermal_severity', 'ok') == 'ok' and h['storage_mode'] == 'protected'
+            and not any(h.get(k) for k in ('power_error', 'runtime_error', 'storage_error')), 'boot health')
+    if action == 'arm' or not os.path.lexists(boot_dir() / 'approved'):
+      store_marker(mode, choice)
+    return {**health, 'engine_state': 'ready', 'loaded': sha, BOOT: proof(key, action + '-ok', session._nonce)}
+  except Exception as exc:
+    print('NX4 boot confirmation failed:', type(exc).__name__, flush=True)
+    return {'engine_state': 'failed'}

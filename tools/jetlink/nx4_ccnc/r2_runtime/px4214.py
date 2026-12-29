@@ -14,7 +14,20 @@ RECORDS = ('parallax_v4.json', 'model_card.json')
 # New modules, byte for byte from the source commit. They do not exist in the 4.2.1 host.
 ADDED = ('navinput.py', 'mapinput.py')
 # Each old text must occur exactly once in the verified 4.2.1 file.
+TRT = 'third_party/jetlink/jetlink/server/backends/trt/engine.py'
+SESSION = 'third_party/jetlink/jetlink/server/session.py'
 EDITS = {
+  # R2 uses the standard host without split V8 plans. Its policy still
+  # owns a worker and CUDA graph hooks. Close them after atomic detach and
+  # before upstream engine.close(), heap release and the next load.
+  SESSION: [('if px.V8 and loaded.policy is not None:', "if loaded.policy is not None and (px.V8 or hasattr(loaded.policy, 'close')):")],
+  # The signed install probe still uses the original path. A serving host
+  # consumes the immutable bytes it just hashed, without another open().
+  TRT: [
+    ('device: int | None = None):', 'device: int | None = None, *, verified_plan=None):'),
+    ("    with open(plan_path, 'rb') as f:\n      plan = f.read()",
+     "    if verified_plan is None:\n      with open(plan_path, 'rb') as f:\n        plan = f.read()\n    else:\n      plan = verified_plan()"),
+  ],
   PARALLAX + '__init__.py': [('V4.2.1 (commaai/openpilot d31a4c8641)', 'V4.2.14 (commaai/openpilot 3b8ffce9ff)')],
   PARALLAX + 'runner.py': [
     ("    self.held = 0\n\n  def reset(self):\n    self.context.reset()\n",
@@ -61,6 +74,8 @@ EDITS = {
   ],
 }
 HASHES = {
+  SESSION: '86b39c5b55e562586465f3e6b52dcced6da3d6f80e1b02c68371aa74b3166482',
+  TRT: '3cb14f80fb704917314a2ab712eb2288b4e4f9ee8abf1e9984e5c6d5255a3935',
   PARALLAX + '__init__.py': '979d411972bfd7fb2f57626ed612b4caa7578d582392b2a921c4f9dad0377545',
   PARALLAX + 'runner.py': '4f37ffbce930bec4dbeacd898848331351f7d1778f333a159d30702e2ef63bd2',
   HEADS + 'v4.py': '455354014154ec74394f79cf66f2d11e46216e3523cac32a6e711e5221ce0452',

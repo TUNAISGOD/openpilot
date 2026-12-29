@@ -101,6 +101,8 @@ class Policy:
     diag.GC.remove()
     if self.gpu is not None:
       self.gpu.close()
+    # A disconnected Session may still hold this policy until its next HELLO.
+    self.engine = self.gpu = self.projection = self.worker = None
 
   def begin(self):
     # Timestamps of one frame. Only the PX worker writes the px_ keys, before its future completes.

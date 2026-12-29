@@ -48,7 +48,7 @@ def selector(dest, parts):
   added = {px4214.PARALLAX + name: source(ROOT / 'px4214' / name) for name in px4214.ADDED}
   constants = (f'MODULE_HASHES = {digests!r}\nOVERLAY = {px4214.HASHES!r}\n'
                f'ADDED = {sorted(added)!r}\nPX_WEIGHTS = {px4214.WEIGHTS[1]!r}\n')
-  profile = constants.encode() + source(HERE / 'profile.py.in')
+  profile = constants.encode() + source(HERE / 'profile.py.in') + b'\n' + source(HERE / 'fastboot.py.in')
   body = body.replace(marker, profile + b'\n\n' + marker)
   records = {px4214.HEADS + name: source(ROOT / 'px4214' / name) for name in px4214.RECORDS}
   if any(hashlib.sha256(data).hexdigest() != px4214.HASHES[name] for name, data in {**records, **added}.items()):
@@ -63,8 +63,8 @@ def selector(dest, parts):
 
 
 def build(plan, weights, out, serial):
-  if serial <= 8 or out.exists():
-    raise ValueError('Use a new output folder and a serial above the r2 diagnostics release')
+  if serial != 10 or out.exists():
+    raise ValueError('Use a new output folder and serial 10')
   tail = weights.read_bytes()
   if (len(tail), hashlib.sha256(tail).hexdigest()) != px4214.WEIGHTS:
     raise ValueError('Unexpected PX4214 weights')

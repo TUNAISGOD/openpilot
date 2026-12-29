@@ -102,7 +102,7 @@ pub(crate) enum Grid8Setup {
     Parked,
     Rejoin,
     // No selector or load. The owner must qualify all 37 frames before activation.
-    DriveR2,
+    DriveApproved,
 }
 
 pub(crate) fn grid8_pick(
@@ -136,12 +136,16 @@ pub(crate) fn grid8_pick(
                     && (profile != crate::px420_wire::Profile::NooV8R2
                         || crate::parallax::LocalBoot::r2_warmed(cache)?)
             }
-            Grid8Setup::DriveR2 => {
-                profile == crate::px420_wire::Profile::NooV8R2
+            Grid8Setup::DriveApproved => {
+                matches!(
+                    profile,
+                    crate::px420_wire::Profile::NooV8R2 | crate::px420_wire::Profile::Px421
+                ) && !health_error(hello)
                     && saved.current_id.is_none()
                     && saved.requested_id == Some(profile.id())
                     && !saved.failed
-                    && hello[crate::px420_wire::R2_PLAN_KEY] == crate::px420_wire::R2_PLAN_SHA
+                    && (profile != crate::px420_wire::Profile::NooV8R2
+                        || hello[crate::px420_wire::R2_PLAN_KEY] == crate::px420_wire::R2_PLAN_SHA)
                     && hello[profile.capability()] == profile.spec_sha()
             }
             Grid8Setup::Parked => unreachable!(),

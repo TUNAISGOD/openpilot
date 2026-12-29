@@ -216,7 +216,7 @@ impl LocalBoot {
 
     // Reserve before any work on the peer. A failed attempt waits for Park,
     // even across owner restarts. Never spend the parked selector's budget.
-    pub(crate) fn claim_r2_drive(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
+    pub(crate) fn claim_grid8_drive(cache: &Path, request: LocalRequest) -> std::io::Result<bool> {
         let mut state = Self::for_request(cache, request)?;
         if state.active || state.failed || state.r2_drive_attempted || !request.to_px {
             return Ok(false);
@@ -237,17 +237,21 @@ impl LocalBoot {
 
     // Serialize the final identity check and activation with Web selection.
     // A repeated pick for the same id has a new request and needs Park again.
-    pub(crate) fn activate_r2(cache: &Path, request: LocalRequest) -> Result<(), Error> {
+    pub(crate) fn activate_grid8(
+        cache: &Path,
+        request: LocalRequest,
+        policy: Grid8,
+    ) -> Result<(), Error> {
         let _guard = choice_lock(cache)?;
         let (saved, current) = read_choice(cache)?;
-        if current != request || saved.and_then(|c| c.target()) != Some(Grid8::NooV8R2) {
+        if current != request || saved.and_then(|c| c.target()) != Some(policy) {
             return Err(Error::Closed);
         }
         let mut state = Self::for_request(cache, request)?;
         if state.failed {
             return Err(Error::Closed);
         }
-        let key = Grid8::NooV8R2.capability();
+        let key = policy.capability();
         state.active = true;
         state.active_grid8 = Some(key.into());
         store_json(cache, Self::FILE, &state)?;

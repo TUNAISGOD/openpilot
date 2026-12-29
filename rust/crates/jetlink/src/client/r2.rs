@@ -1,7 +1,7 @@
-//! Requalify a previously parked r2 without selecting a runtime or loading a plan.
+//! Requalify a previously parked Grid8 profile without selecting a runtime or loading a plan.
 use super::{
-    grid8_inventory, ls2, negotiate_grid8, nx4_available, nx4_mode, AppSelection, Client, Grid8,
-    OrinEngine, Transport, PROBE_KEY,
+    fastboot::BOOT, grid8_inventory, ls2, negotiate_grid8, nx4_available, nx4_mode, AppSelection,
+    Client, Grid8, OrinEngine, Transport, PROBE_KEY,
 };
 use crate::{
     jetson_pick,
@@ -20,43 +20,63 @@ use std::{
 };
 
 const R2: Grid8 = Grid8::NooV8R2;
-const PARK: &str = "park before changing the Orin model";
+pub(super) const PARK: &str = "park before changing the Orin model";
 const APPROVAL: &str = "nx4-r2-parked-v1.json";
-const RELEASE: &str = include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
-const SIGNATURE: &str =
+pub(super) const RELEASE: &str =
+    include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json");
+pub(super) const SIGNATURE: &str =
     include_str!("../../../../../tools/jetlink/nx4_ccnc/jetson-release.json.sig");
 
-// The USB capability, plan and source are shared by releases 7, 8 and 9.
+// The USB capability, plan and source are shared by releases 7 through 10.
 // Bind the parked choice (including its inode/mtime) to the exact paired release.
-fn approval(request: LocalRequest) -> Value {
-    json!({"request":request,"profile":R2.id(),"capability":R2.capability(),
-        "source":R2.source(),"model":R2.model(),"spec":R2.spec_sha(),
-        "plan":px::R2_PLAN_SHA,"release":RELEASE.trim()})
+fn approval_path(policy: Grid8) -> &'static str {
+    if policy == R2 {
+        APPROVAL
+    } else {
+        "nx4-px-parked-v1.json"
+    }
+}
+fn approval(request: LocalRequest, policy: Grid8, hello: &Value) -> Value {
+    let plan = if policy == R2 {
+        px::R2_PLAN_SHA
+    } else {
+        hello[BOOT]["plan"].as_str().unwrap_or_default()
+    };
+    json!({"request":request,"profile":policy.id(),"capability":policy.capability(),
+        "source":policy.source(),"model":policy.model(),"spec":policy.spec_sha(),
+        "plan":plan,"release":RELEASE.trim()})
 }
 
-fn healthy(telemetry: &Value) -> bool {
-    ls2::healthy(telemetry) && telemetry["carrot_health"]["severity"] == "ok"
+pub(super) fn healthy(telemetry: &Value) -> bool {
+    let h = &telemetry["carrot_health"];
+    ls2::healthy(telemetry)
+        && h["severity"] == "ok"
+        && h.get("thermal_severity").is_none_or(|s| s == "ok")
+        && h.get("storage_mode").is_none_or(|s| s == "protected")
+        && ["storage_error", "runtime_error", "power_error"]
+            .iter()
+            .all(|k| h[*k] != true)
 }
 
-fn eligible(hello: &Value) -> bool {
+pub(super) fn eligible(hello: &Value, policy: Grid8) -> bool {
     nx4_available(hello)
-        && nx4_mode(hello) == Some(R2.id())
+        && nx4_mode(hello) == Some(policy.id())
         && jetson_pick::orin_peer(hello)
-        && hello["carrot_nav_u8_v1"] == true
+        && (policy != R2 || hello["carrot_nav_u8_v1"] == true)
         && hello.get(PROBE_KEY).is_none()
-        && hello["cached_models"] == json!([R2.model()])
+        && hello["cached_models"] == json!([policy.model()])
         && matches!(
             hello["engine_state"].as_str(),
             Some("none" | "ready" | "loading" | "warming")
         )
         && hello.get("loaded").is_some()
-        && (hello["loaded"].is_null() || hello["loaded"] == R2.model())
-        && grid8_inventory(hello).is_some_and(|ids| ids.contains(&R2.id()))
-        && negotiate_grid8(R2, hello).is_ok()
+        && (hello["loaded"].is_null() || hello["loaded"] == policy.model())
+        && grid8_inventory(hello).is_some_and(|ids| ids.contains(&policy.id()))
+        && negotiate_grid8(policy, hello).is_ok()
 }
 
 impl AppSelection {
-    fn approved_r2(&self) -> Result<bool, Error> {
+    pub(super) fn approved_grid8(&self, policy: Grid8, hello: &Value) -> Result<bool, Error> {
         let Some(request) = self.nx4_request else {
             return Ok(false);
         };
@@ -65,48 +85,99 @@ impl AppSelection {
             || !request.to_px
             || self.orin_selection_changed()
             || saved.failed
-            || saved.requested_id != Some(R2.id())
+            || saved.requested_id != Some(policy.id())
             || parallax::local_request(&self.cache)? != request
-            || selection::approved(&self.cache)? != Some(R2.spec()?)
+            || selection::approved(&self.cache)? != Some(policy.spec()?)
         {
             return Ok(false);
         }
-        let Ok(file) = File::open(self.cache.join(APPROVAL)) else {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(file) = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.cache.join(approval_path(policy)))
+        else {
             return Ok(false);
         };
         let mut bytes = Vec::new();
         Ok(file.take(4097).read_to_end(&mut bytes).is_ok()
-            && bytes == serde_json::to_vec(&approval(request))?)
+            && bytes == serde_json::to_vec(&approval(request, policy, hello))?)
     }
 }
 
 impl<T: Transport> Client<T> {
-    pub(super) fn activate_r2(&mut self, hello: &Value, driving: bool) -> Result<(), Error> {
-        if driving {
-            self.confirm_drive_r2()?;
-        }
+    pub(super) fn activate_grid8(
+        &mut self,
+        policy: Grid8,
+        hello: &Value,
+        driving: bool,
+    ) -> Result<(), Error> {
         let app = self.app.as_ref().ok_or(Error::Closed)?;
         let request = app.nx4_request.ok_or(Error::Closed)?;
-        // A missing version check must not make an ordinary parked setup fail.
-        let grant = !driving
-            && !app.isolated_probe()
-            && !app.approved_r2()?
-            && !jetson_pick::health_error(hello)
-            && app.parked()
-            && (app.release_check)(hello, &|| (app.connected)() && app.parked());
+        let fast = app.issue_boot.is_some();
+        let lock = fast.then(|| app.boot_lock());
+        // An unavailable pairing must not revoke an ordinary parked setup.
+        let grant = if fast {
+            if driving && !app.approved_grid8(policy, hello)? {
+                return Err(Error::Contract(PARK));
+            }
+            if matches!(lock, Some(Ok(_))) {
+                if !driving && hello["telemetry"]["carrot_health"] == json!({}) {
+                    // The first P greeting can precede both telemetry and usb0.
+                    let mut fresh = hello.clone();
+                    fresh["telemetry"] = self.grid8_state(policy, false)?;
+                    self.confirm_boot(policy, &fresh, false)?
+                } else {
+                    self.confirm_boot(policy, hello, driving)? && !driving
+                }
+            } else if driving {
+                return Err(Error::Contract(PARK));
+            } else {
+                false
+            }
+        } else if driving {
+            self.confirm_drive_r2(hello)?;
+            false
+        } else {
+            !app.isolated_probe()
+                && !app.approved_grid8(policy, hello)?
+                && !jetson_pick::health_error(hello)
+                && app.parked()
+                && (app.release_check)(hello, &|| (app.connected)() && app.parked())
+        };
+        let app = self.app.as_ref().ok_or(Error::Closed)?;
+        if driving {
+            self.require_grid8_drive()?;
+            if !app.approved_grid8(policy, hello)?
+                || (fast
+                    && app
+                        .boot_pair(
+                            policy,
+                            hello,
+                            self.client_nonce.as_deref().ok_or(Error::Closed)?,
+                        )
+                        .is_none())
+            {
+                return Err(Error::Contract(PARK));
+            }
+        }
         if !(app.connected)() || (!driving && !app.parked()) {
             return Err(Error::Closed);
         }
-        LocalBoot::activate_r2(&app.cache, request)?;
+        LocalBoot::activate_grid8(&app.cache, request, policy)?;
         if grant {
-            if let Err(error) = parallax::store_json(&app.cache, APPROVAL, &approval(request)) {
-                eprintln!("Jetlink parked r2 approval unavailable: {error}");
+            if let Err(error) = parallax::store_json(
+                &app.cache,
+                approval_path(policy),
+                &approval(request, policy, hello),
+            ) {
+                eprintln!("Jetlink parked Grid8 approval unavailable: {error}");
             }
         }
         Ok(())
     }
 
-    pub(super) fn require_drive_r2(&self) -> Result<(), Error> {
+    pub(super) fn require_grid8_drive(&self) -> Result<(), Error> {
         self.require_setup()?;
         let app = self.app.as_ref().ok_or(Error::Closed)?;
         if !(app.drive)()
@@ -119,18 +190,23 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    fn r2_state(&mut self) -> Result<Value, Error> {
+    fn grid8_state(&mut self, policy: Grid8, first_sample: bool) -> Result<Value, Error> {
         let deadline = Deadline::after(Duration::from_secs(1))?;
         let seq = self.send(12, b"{}", deadline)?;
         let state: Value = serde_json::from_slice(&self.expect(13, seq, deadline)?.payload)?;
-        if !healthy(&state)
+        // A booting DisplayTelemetry returns {} before the first sensor
+        // sample. Only wait for that exact shape. Never accept a stale,
+        // degraded or missing sample as permission to bind.
+        let starting =
+            first_sample && state["carrot_health"] == json!({}) && state["severity"] != "error";
+        if !(starting || healthy(&state))
             || !matches!(
                 state["engine_state"].as_str(),
                 Some("none" | "ready" | "loading" | "warming")
             )
             || state["carrot_boot_update_v1"] == true
             || state.get("loaded").is_none()
-            || !(state["loaded"].is_null() || state["loaded"] == R2.model())
+            || !(state["loaded"].is_null() || state["loaded"] == policy.model())
         {
             return Err(Error::Contract(PARK));
         }
@@ -139,22 +215,32 @@ impl<T: Transport> Client<T> {
 
     // STATE may observe autonomous preload. It can never authorize an engine:
     // require a fresh matching HELLO on this same transport before binding.
-    pub(super) fn qualify_r2_in_drive(
+    pub(super) fn qualify_in_drive(
         &mut self,
+        policy: Grid8,
         hello: &mut Value,
         payload: &[u8],
     ) -> Result<bool, Error> {
         let app = self.app.as_ref().ok_or(Error::Closed)?;
         let request = app.nx4_request.ok_or(Error::Closed)?;
-        if !eligible(hello)
-            || !app.approved_r2()?
-            || !LocalBoot::claim_r2_drive(&app.cache, request)?
+        let fast = app.issue_boot.is_some();
+        let nonce = self.client_nonce.as_deref().ok_or(Error::Closed)?;
+        if !eligible(hello, policy)
+            || !app.approved_grid8(policy, hello)?
+            || (fast && app.boot_pair(policy, hello, nonce).is_none())
+            || (fast
+                && hello["telemetry"]
+                    .get("carrot_health")
+                    .is_some_and(|h| h.get("severity").is_some() && !healthy(&hello["telemetry"])))
+            || !LocalBoot::claim_grid8_drive(&app.cache, request)?
         {
             self.wait_for_park(true, "nx4-wait-park")?;
             return Ok(false);
         }
         let until = Deadline::after(Duration::from_secs(180))?;
-        let mut loaded = hello["loaded"] == R2.model() && healthy(&hello["telemetry"]);
+        let first_sample = Instant::now();
+        let mut waiting_health = fast && hello["telemetry"]["carrot_health"] == json!({});
+        let mut loaded = hello["loaded"] == policy.model() && healthy(&hello["telemetry"]);
         loop {
             self.require_setup()?;
             let app = self.app.as_ref().ok_or(Error::Closed)?;
@@ -165,29 +251,60 @@ impl<T: Transport> Client<T> {
                 break;
             }
             until.remaining()?;
-            let state = self.r2_state()?;
+            let state = self.grid8_state(
+                policy,
+                waiting_health && first_sample.elapsed() < Duration::from_secs(3),
+            )?;
             self.report("loading", "nx4-wait-r2", None, Some(&state));
-            loaded = state["loaded"] == R2.model();
+            waiting_health = !healthy(&state);
+            loaded = !waiting_health && state["loaded"] == policy.model();
             hello["telemetry"] = state;
-            std::thread::sleep(Duration::from_millis(500));
+            if !fast || !loaded || !(self.app.as_ref().ok_or(Error::Closed)?.drive)() {
+                std::thread::sleep(Duration::from_millis(if fast { 200 } else { 500 }));
+            }
         }
-        self.require_drive_r2()?;
+        self.require_grid8_drive()?;
         let app = self.app.as_ref().ok_or(Error::Closed)?;
-        if !(app.release_check)(hello, &|| self.require_drive_r2().is_ok()) {
+        if !fast && !(app.release_check)(hello, &|| self.require_grid8_drive().is_ok()) {
             return Err(Error::Contract(PARK));
         }
-        self.require_drive_r2()?;
+        self.require_grid8_drive()?;
+        let _guard = if fast { app.boot_lock()? } else { None };
+        let fresh;
+        let payload = if fast {
+            let nonce = super::boot::nonce()?;
+            self.client_nonce = Some(nonce.clone());
+            fresh = self.hello_payload(&nonce)?.0;
+            fresh.as_slice()
+        } else {
+            payload
+        };
         let deadline = Deadline::after(self.hello_timeout)?;
         let seq = self.send(1, payload, deadline)?;
         *hello = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
         if let Some(check) = &self.hello_check {
             check(hello)?;
         }
-        if !eligible(hello)
+        if !eligible(hello, policy)
             || !healthy(&hello["telemetry"])
-            || hello["loaded"] != R2.model()
+            || hello["loaded"] != policy.model()
             || !matches!(hello["engine_state"].as_str(), Some("none" | "ready"))
-            || !self.app.as_ref().ok_or(Error::Closed)?.approved_r2()?
+            || !self
+                .app
+                .as_ref()
+                .ok_or(Error::Closed)?
+                .approved_grid8(policy, hello)?
+            || (fast
+                && self
+                    .app
+                    .as_ref()
+                    .ok_or(Error::Closed)?
+                    .boot_pair(
+                        policy,
+                        hello,
+                        self.client_nonce.as_deref().ok_or(Error::Closed)?,
+                    )
+                    .is_none())
         {
             return Err(Error::Contract(PARK));
         }
@@ -197,8 +314,8 @@ impl<T: Transport> Client<T> {
 
     // USB v2 needs an ENGINE_REQ even for an already loaded model: on_infer
     // rejects sessions with no request. Accept only its immediate ready echo.
-    pub(super) fn bind_loaded_r2(&mut self, spec: &ModelSpec) -> Result<OrinEngine, Error> {
-        self.require_drive_r2()?;
+    pub(super) fn bind_loaded_grid8(&mut self, spec: &ModelSpec) -> Result<OrinEngine, Error> {
+        self.require_grid8_drive()?;
         let deadline = Deadline::after(Duration::from_secs(2))?;
         let request =
             json!({"sha256":spec.sha256,"nbytes":spec.nbytes,"frame_skip":spec.frame_skip});
@@ -217,16 +334,17 @@ impl<T: Transport> Client<T> {
         Self::verified_orin(state, spec)
     }
 
-    fn confirm_drive_r2(&mut self) -> Result<(), Error> {
-        let state = self.r2_state()?;
+    fn confirm_drive_r2(&mut self, hello: &Value) -> Result<(), Error> {
+        let policy = R2;
+        let state = self.grid8_state(policy, false)?;
         let app = self.app.as_ref().ok_or(Error::Closed)?;
         if state["engine_state"] != "ready"
-            || state["loaded"] != R2.model()
-            || !app.approved_r2()?
+            || state["loaded"] != policy.model()
+            || !app.approved_grid8(policy, hello)?
         {
             return Err(Error::Contract(PARK));
         }
-        self.require_drive_r2()
+        self.require_grid8_drive()
     }
 }
 
@@ -235,7 +353,7 @@ impl<T: Transport> Client<T> {
 // or receive PARKED. Only ALREADY + successful exit proves the exact release.
 pub(super) fn paired_release(hello: &Value, keep: &dyn Fn() -> bool) -> bool {
     let enabled = Path::new("/data/jetson-pull/enabled");
-    let Some(mut command) = paired_command(hello, enabled) else {
+    let Some(mut command) = paired_command(hello, enabled, "nx4-pull-v2") else {
         return false;
     };
     let Ok(_guard) = crate::park::r2::operation_lock() else {
@@ -247,7 +365,7 @@ pub(super) fn paired_release(hello: &Value, keep: &dyn Fn() -> bool) -> bool {
     probe(&mut command, keep)
 }
 
-fn paired_command(hello: &Value, enabled: &Path) -> Option<Command> {
+pub(super) fn paired_command(hello: &Value, enabled: &Path, endpoint: &str) -> Option<Command> {
     if !enabled.is_file() {
         return None;
     }
@@ -282,7 +400,7 @@ fn paired_command(hello: &Value, enabled: &Path) -> Option<Command> {
             "/data/jetson-pull/id_ed25519",
         ])
         .arg(format!("jetlink@{ip}"))
-        .arg("nx4-pull-v2");
+        .arg(endpoint);
     Some(command)
 }
 
@@ -326,22 +444,22 @@ fn disabled_pairing_prevents_the_probe_and_enabled_ssh_bounds_dead_link_waits() 
     let dir = tempfile::tempdir().unwrap();
     let enabled = dir.path().join("enabled");
     let hello = json!({"telemetry":{"carrot_health":{"addresses":[{"address":"192.168.60.98"}]}}});
-    assert!(paired_command(&hello, &enabled).is_none());
+    assert!(paired_command(&hello, &enabled, "nx4-pull-v2").is_none());
     File::create(&enabled).unwrap();
-    let command = paired_command(&hello, &enabled).unwrap();
+    let command = paired_command(&hello, &enabled, "nx4-pull-v2").unwrap();
     for arg in ["-oServerAliveInterval=3", "-oServerAliveCountMax=2"] {
         assert!(command.get_args().any(|value| value == arg));
     }
     std::fs::remove_file(&enabled).unwrap();
-    assert!(paired_command(&hello, &enabled).is_none());
+    assert!(paired_command(&hello, &enabled, "nx4-pull-v2").is_none());
     std::fs::create_dir(&enabled).unwrap();
-    assert!(paired_command(&hello, &enabled).is_none());
+    assert!(paired_command(&hello, &enabled, "nx4-pull-v2").is_none());
 }
 
 #[test]
 fn pinned_probe_sends_only_two_lines_and_requires_exact_success() {
     let manifest: Value = serde_json::from_str(RELEASE).unwrap();
-    assert_eq!(manifest["serial"], 9);
+    assert!(matches!(manifest["serial"].as_u64(), Some(9 | 10)));
     for (response, code, expected) in [
         ("ALREADY", "0", true),
         ("READY", "0", false),

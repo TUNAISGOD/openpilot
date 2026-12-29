@@ -14,16 +14,17 @@
 
 
  def check_cache(root, mode, *, full):
-@@ -388,6 +389,8 @@
+@@ -388,6 +389,9 @@
      _nonce = None
      _target = None
      _inventory = READY_420
++    _boot = False
 +    _r2 = False
 +    _probe = False
      _nx4_policy = False
      _driving = False
      _lane_ok = _forecast_ok = _observed = False
-@@ -450,8 +453,21 @@
+@@ -450,8 +454,21 @@
          # The V8 wrapper adds both AUX flags one level later from this same worker.
          aux = (obj.get('carrot_aux_v1') is True and obj.get('carrot_aux_v2') is True) if grid else self.lane_aux.enabled
          ready = available() if aux else []
@@ -46,7 +47,7 @@
            if not self._nx4_policy:
              # The official NOO server can also echo standard Parallax. NX4
              # requires a parked handover to its separate standard runtime.
-@@ -463,11 +479,10 @@
+@@ -463,15 +480,23 @@
          # A request for a different policy still needs to discover the current
          # runtime and get back to V8. Only ENGINE_REQ requires a matching echo.
          if aux or grid:
@@ -59,10 +60,23 @@
 +          if self._inventory != READY:
 +            ready = []
 +          obj = {**obj, CAP: mode, self._inventory: [key for key in ready if key != R2]}
++          if self._boot and grid and self._nx4_policy and not R2_BENCH:
++            obj[BOOT] = boot_offer(mode, self._nonce)
            if self._nonce:
              self._offer = (seq, self._nonce, ready, self._target)
        return super()._send_json(kind, seq, obj, flags)
-@@ -486,11 +501,15 @@
+
++    def on_state(self, packet):
++      if grid and self._boot and len(packet.payload) > 2:
++        obj = request(packet)
++        if BOOT in obj:
++          return self._send_json(msg.STATE_RESP, packet.seq, boot_state(self, mode, obj[BOOT]))
++      return super().on_state(packet)
++
+     def handle(self, packet):
+       kind = packet.msg_type
+       previous, self._offer = self._offer, None
+@@ -486,11 +511,16 @@
            nonce = None
          self._nx4_policy = False
          self._nonce = None
@@ -71,6 +85,7 @@
          policies = {k: v for k, v in client.items() if k.startswith(POLICY_PREFIXES)}
 -        self._target = next((key for key, wire in WIRE.items() if policies == {wire: SPEC}), None)
 -        if self._inventory == READY_420 and self._target == PX:
++        self._boot = client.get(BOOT) is True and bool(nonce and re.fullmatch('[0-9a-f]{32}', nonce))
 +        self._r2 = self._inventory == READY and client.get(R2_KEY) == R2_PLAN
 +        self._target = PX if policies == {WIRE[PX]: SPEC} else None
 +        if self._r2 and policies == {WIRE[R2]: R2_SPEC}:
@@ -81,7 +96,7 @@
          if SELECT in obj or PARKED in obj:
            target = obj.get(SELECT)
            if (not previous or not self._usb2() or packet.seq != previous[0] + 1 or nonce != previous[1]
-@@ -505,20 +524,28 @@
+@@ -505,20 +535,28 @@
            if self._driving:
              # Neither a target nor parking permission survives this disconnect.
              raise link_error('NX4 requires a fresh USB session after inference')
@@ -113,7 +128,15 @@
            return self._error(packet.seq, 'nx4_px_separate_cache')
        elif grid and kind in (msg.UPLOAD_CHUNK, msg.UPLOAD_DONE):
          return self._error(packet.seq, 'nx4_px_prebuilt_only')
-@@ -537,6 +564,8 @@
+@@ -532,11 +570,16 @@
+     return server.main()
+   except Switch as switch:
+     target, = switch.args
++    # Includes an explicit parked return to base. Never reuse a stale
++    # approval on a service restart or a failed change of model.
++    disarm()
+     if target == 'base':
+       print('NX4 returning to V8', flush=True)
        return 0  # Restart=always starts the original V8 boot gate.
      require(target in WIRE, 'unexpected target')
      print('NX4 switching to', target, flush=True)
@@ -122,17 +145,30 @@
      os.execv(sys.executable, [sys.executable, '-I', '-B', str(ADDON / 'nx4_px_link.py'), target])
 
 
-@@ -577,26 +606,41 @@
+@@ -570,6 +613,7 @@
+   from jetlink.transport.usbbulk import UsbBulkTransport
+   require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and sys.argv[1:] == BASE_ARGS, 'service arguments')
+   check_gate()
++  resume_once()
+   server.Session = session_type(base_display(parent), protocol, UsbBulkTransport, 'base', server.LinkError, load_timing())
+   return lambda: serve(server)
+
+@@ -577,28 +621,59 @@
  def grid8(mode):
    require(os.getuid() == pwd.getpwnam('jetlink').pw_uid and Path(__file__).resolve() == ADDON / 'nx4_px_link.py',
            'installed selector required')
--  validate(mode)
++  if mode == R2 and R2_BENCH:
++    arm_probe()
+   validate(mode)
 -  check_runtime(STORE, mode)
 -  runtime = STORE / mode / 'runtime'
 -  cache = STORE / 'cache'
-+  if mode == R2 and R2_BENCH:
-+    arm_probe()
-+  validate(mode, full=mode == R2)
++  if COLD:
++    current_marker(mode)
++  # Verify the copied code before importing it. Overlap the one bounded read
++  # with the runtime inventory and imports, never with unverified inference.
++  plan = VerifiedPlan(mode)
++  validate_host(STORE, True)
 +  runtime = STORE / 'runtime'
 +  if mode == R2:
 +    root, engine = STORE, R2_ENGINE
@@ -140,7 +176,6 @@
 +    aux = PX421_STORE / 'ccnc_models'
 +    require(aux.resolve(strict=True) == aux and aux.is_dir() and aux.stat().st_uid == os.getuid(), aux)
 +  else:
-+    validate_host(STORE, True)
 +    root, engine = PX421_STORE, ENGINE
 +  cache = root / 'cache'
    os.chdir(runtime)
@@ -160,15 +195,38 @@
 +  require(px.CAPABILITY == WIRE[PX] and px.WEIGHTS_SHA == PX_WEIGHTS and px.SPEC_SHA == SPEC and px.MODEL_SHA == MODEL, 'wrong Grid8 policy')
    server = ns['server']
 -  server.Session = session_type(ns['CarrotSession'], ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())
++  ns['health_worker']()
 +  parent = ns['CarrotSession']
 +  if mode == R2:
 +    parent = r2_types(server, parent, ns['P'], runtime)
 +  server.Session = session_type(parent, ns['P'], UsbBulkTransport, mode, server.LinkError, load_timing())
++
++  plan.verified()
++  validate(mode)
 
    class PrebuiltHost(server.EngineHost):
++    def preload(self):
++      super().preload()
++      with self.lock:
++        require(self.loaded is not None or self.job is not None, 'missing prebuilt preload')
++
      def _load_engine(self, artifact):
 -      require(artifact == STORE / ENGINE, 'unexpected engine path')
 +      require(artifact == root / engine, 'unexpected engine path')
        try:
-         return super()._load_engine(artifact)
+-        return super()._load_engine(artifact)
++        from jetlink.server.backends.trt.engine import TrtEngine
++        validate(mode)
++        return TrtEngine(str(artifact), device=self.backend.device or None, verified_plan=plan.consume)
        except Exception as exc:
+         # Do not let upstream discard and rebuild the installed artifact.
+         raise RuntimeError('NX4 prebuilt load failed') from exc
+@@ -615,8 +690,7 @@
+           os.kill(os.getpid(), signal.SIGINT)
+
+   server.EngineHost = PrebuiltHost
+-  ns['health_worker']()
+   return serve(server)
+
+
+ if __name__ == '__main__':

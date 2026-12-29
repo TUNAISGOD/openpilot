@@ -22,7 +22,8 @@ import packages as pkg
 from packages import Refused, require
 
 COMMA = '192.168.60.1'
-COMMANDS = ('nx4-pull-v1', 'nx4-pull-v2')
+PAIR = 'nx4-boot-pair-v1'
+COMMANDS = ('nx4-pull-v1', 'nx4-pull-v2', PAIR)
 PROGRAM = pkg.HOME / 'receiver.py'
 SERVICE = 'carrot-jetlink.service'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
@@ -262,6 +263,22 @@ def receive(command, local, wire, folder):
   with current.maintenance():
     current.link.check_gate()
     running()
+    if command == PAIR:
+      # Read-only, only the currently installed signed serial. No transfer
+      # or installer actions. Return a choice-specific subkey only inside
+      # the pinned SSH session, never over USB or in the journal.
+      require(active['serial'] == 10 and raw and hasattr(current.link, 'boot_key'), 'serial')
+      until = time.monotonic() + 10
+      require(wire.line(2048, until) == raw and wire.line(128, until) == signature, 'serial')
+      mode = wire.line(48, until).decode('ascii')
+      plan = wire.line(64, until).decode('ascii')
+      choice = wire.line(64, until).decode('ascii')
+      require(mode in current.link.WIRE and re.fullmatch('[0-9a-f]{64}', choice), 'profile')
+      live(current, True)
+      require(plan == current.link.plan_info(mode)[1], 'profile')
+      usb_route(local)
+      wire.confirm()
+      return 'PAIRED ' + current.link.boot_key(mode, choice).hex()
     if command == COMMANDS[1]:
       until = time.monotonic() + 10
       manifest, signature = wire.line(2048, until), wire.line(128, until)

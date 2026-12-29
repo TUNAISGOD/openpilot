@@ -4,7 +4,38 @@ use crate::{Deadline, Error};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+pub(super) fn nonce() -> Result<String, Error> {
+    use std::io::Read;
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|v| format!("{v:02x}")).collect())
+}
+
 impl<T: Transport> Client<T> {
+    pub(super) fn handoff_v8(&mut self, hello: &Value) -> Result<bool, Error> {
+        if !self.transport.gadget()
+            || hello["protocol"] != 2
+            || hello["carrot_host"] != "jetson"
+            || hello["carrot_boot_update_v1"] != true
+            || hello["carrot_local_release_v1"] != true
+            || hello["usb_source_commit"] != crate::parallax::NX4_BASE
+        {
+            return Ok(false);
+        }
+        self.require_setup()?;
+        // Gate.tick exits after accepting this exact installed pin. A STATE
+        // poll (or a second manifest) can instead hit the runtime before its
+        // HELLO. Try one fresh greeting on the same USB endpoints; a real
+        // disconnect is handled by the normal owner reconnect.
+        self.send(
+            0x4003,
+            crate::parallax::device_release(),
+            Deadline::after(Duration::from_secs(2))?,
+        )?;
+        self.report("updating", "boot-update", Some(hello), None);
+        Ok(true)
+    }
+
     pub(super) fn boot_update(&mut self, hello: &Value) -> Result<(), Error> {
         if hello["carrot_host"] != "jetson" || hello["carrot_boot_update_v1"] != true {
             return Ok(());

@@ -136,6 +136,27 @@ class Host:
     assert self.engine.device_state.reset.call_count == before + 1
 
 
+def check_unload(host):
+  # Exercise the actual patched EngineHost used by the prebuilt runtime.
+  # Simulate only the GPU close and allocator, with a Session still alive.
+  from jetlink.server import session
+  owner, policy = host.session.host, host.loaded.policy
+  owner.emit, owner.snapshot = Mock(), Mock()
+  order = []
+
+  def closed():
+    assert owner.loaded is None and policy.worker is None
+    assert policy.engine is None and policy.projection is None and policy.gpu is None
+    order.append('engine')
+
+  host.engine.close = closed
+  with patch.object(session, '_release_memory', side_effect=lambda: order.append('heap')):
+    session.EngineHost._unload(owner)
+    session.EngineHost._unload(owner)
+  assert order == ['engine', 'heap']
+  owner.emit.assert_called_once()
+
+
 def check_install_probe(bundle, root, raw):
   # Load the exact PX421 server entry point used on the Jetson. Exercise the
   # installer probe independently of the archive's already encoded requests.
@@ -201,6 +222,7 @@ def main():
           (host.engine.inputs[name].device_ptr, 4, host.engine.stream) for name in replay.NAV_STATE] * 10
         host.observation(samples)
         host.negative(samples)
+        check_unload(host)
       finally:
         host.loaded.policy.close()
 
