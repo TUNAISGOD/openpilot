@@ -1,4 +1,5 @@
 pub mod frequency;
+pub mod lead_entry;
 pub mod parallax;
 #[cfg(feature = "native")]
 pub mod runtime;

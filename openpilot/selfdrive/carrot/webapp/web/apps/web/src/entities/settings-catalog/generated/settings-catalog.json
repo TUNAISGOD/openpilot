@@ -1,7 +1,7 @@
 {
   "source": {
     "file": "openpilot/selfdrive/carrot_settings.json",
-    "sha256": "096c02c98ae9a2f9d8e5aad1788796b9157ab2c1d9a95171396a11d4f9ac1014",
+    "sha256": "b0375f1b71ef1cb1935c6e6e4d31fdb17d3561029d0aef5c75f9e172522897a7",
     "commit": null
   },
   "categories": [
@@ -408,7 +408,7 @@
             "en": "Cruise & Gap",
             "zh": "巡航与车距"
           },
-          "count": 39,
+          "count": 40,
           "sections": [
             {
               "id": "CRUISE_ACCEL__CRUISE_DRIVE_MODE",
@@ -490,7 +490,8 @@
                 "TFollowDecelBoost",
                 "StopGoLongAssist",
                 "StopGoStopStrength",
-                "StopGoStartStrength"
+                "StopGoStartStrength",
+                "LeadFollowRefine"
               ]
             },
             {
@@ -8268,6 +8269,37 @@
       "min": 0,
       "max": 10,
       "default": 5,
+      "step": 1,
+      "displayUnit": null,
+      "control": null,
+      "options": null,
+      "risk": null,
+      "related": [],
+      "detailParent": null,
+      "detailSection": null,
+      "searchOnly": false,
+      "zeroLabel": null
+    },
+    {
+      "name": "LeadFollowRefine",
+      "group": "차량간격",
+      "labels": {
+        "ko": {
+          "title": "앞차 추종 다듬기(1)",
+          "descr": "레이더 앞차를 따라가는 네 가지 동작을 한 번에 켜고 끕니다.\n0: 끔(기존 동작)\n1: 켬(기본값)\n- 다가가는 앞차가 느려질 때 크루즈가 막 켜진 0.3초 동안 최대 -0.35m/s²로 먼저 감속\n- 차간이 모자란 채 앞차에 계속 다가가면 감속을 최대 0.45m/s² 더함\n- 차간 1단계·추종응답성 5로 정체 구간을 서행할 때 차간을 최대 0.5m 줄임\n- 안전 모드에서도 추종응답성 4~5를 그대로 적용\n순정 크루즈와 Parallax가 속도를 맡는 동안에는 작동하지 않습니다."
+        },
+        "en": {
+          "title": "Lead Follow Refinements (1)",
+          "descr": "Turns four radar lead-following refinements on or off together.\n0: Off (previous behavior)\n1: On (default)\n- Brakes early, up to -0.35 m/s², for the first 0.3 s after cruise engages behind a slowing lead\n- Adds up to 0.45 m/s² of braking while still closing on a lead with too little gap\n- Follows up to 0.5 m closer while crawling in a queue on gap 1 with following responsiveness 5\n- Keeps following responsiveness 4-5 in Safe mode\nDoes not act with stock cruise or while Parallax controls the speed."
+        },
+        "zh": {
+          "title": "跟车优化 (1)",
+          "descr": "一次开启或关闭四项雷达前车跟随优化。\n0: 关闭(原有动作)\n1: 开启(默认)\n- 前车减速时，在巡航刚接管的 0.3 秒内提前以最多 -0.35 m/s² 减速\n- 车距不足且仍在接近前车时，最多增加 0.45 m/s² 减速\n- 车距 1 级且跟车响应为 5 时，拥堵缓行中车距最多缩短 0.5 m\n- 安全模式下也保留跟车响应 4~5\n原厂巡航或 Parallax 控制车速时不起作用。"
+        }
+      },
+      "min": 0,
+      "max": 1,
+      "default": 1,
       "step": 1,
       "displayUnit": null,
       "control": null,

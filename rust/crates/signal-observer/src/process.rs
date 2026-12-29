@@ -1,6 +1,6 @@
 //! Causal image correspondence; previous pixels establish identity, never color.
 use crate::{
-    detector::{detect, gray_view, roi, Detection},
+    detector::{detect_view, gray_view, roi, Detection},
     pixels::{illuminated_green, lamp_evidence_with, Rgb},
 };
 use openpilot_opencv_runtime as cv;
@@ -19,6 +19,21 @@ pub struct Process {
     tracker: Tracker,
     previous_gray: Option<(u32, u32, Vec<u8>)>,
 }
+// A wide frame has the same principal point but a shorter focal length.
+fn below_wide_horizon(down: [f64; 3], b: [i32; 4], red: bool) -> bool {
+    const WIDE_FOCAL: f64 = 425.25;
+    const ROAD_FOCAL: f64 = 1141.5;
+    let ray = [
+        1.,
+        (f64::from(b[0] + b[2]) / 2. - 672.) / WIDE_FOCAL,
+        (f64::from(b[1] + b[3]) / 2. - 380.) / WIDE_FOCAL,
+    ];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let for_size = (0.16 * f64::from(b[3] - b[1]) * ROAD_FOCAL / WIDE_FOCAL).to_radians();
+    let least = if red { for_size.sin() } else { 0. }.max(0.008727);
+    -dot(down, ray) < least * dot(ray, ray).sqrt()
+}
+
 impl Process {
     pub fn snapshot(&self) -> Value {
         let mut state = self.tracker.snapshot();
@@ -31,9 +46,20 @@ impl Process {
         timestamp: f64,
         allow_green: bool,
     ) -> Result<Value, Error> {
+        self.process_view(rgb, timestamp, allow_green, false, None)
+    }
+
+    pub(crate) fn process_view(
+        &mut self,
+        rgb: &Rgb,
+        timestamp: f64,
+        allow_green: bool,
+        wide: bool,
+        horizon: Option<[f64; 3]>,
+    ) -> Result<Value, Error> {
         let gray = cv::rgb_to_gray(rgb.view()?)?;
         let gray = gray.view().data();
-        let mut detections = detect(rgb, gray, true, false)?;
+        let mut detections = detect_view(rgb, gray, true, false, wide)?;
         let state = self.tracker.snapshot();
         if let (Some((width, height, previous)), Some(last)) =
             (&self.previous_gray, state["last_timestamp"].as_f64())
@@ -177,6 +203,13 @@ impl Process {
                 }
             }
         }
+        if let Some(down) = horizon {
+            for d in &mut detections {
+                if below_wide_horizon(down, d.bounds, d.evidence.raw == "red") {
+                    d.evidence.raw = "unknown";
+                }
+            }
+        }
         if !allow_green {
             for d in &mut detections {
                 if d.evidence.raw == "green" {
@@ -201,4 +234,12 @@ impl Process {
                 .collect::<Result<_, _>>()?,
         })?)
     }
+}
+
+#[test]
+fn wide_horizon_rejects_a_lamp_below_the_calibrated_road() {
+    let down = [0., 0., 1.];
+    assert!(below_wide_horizon(down, [660, 380, 688, 394], true));
+    assert!(!below_wide_horizon(down, [812, 234, 856, 256], true));
+    assert!(!below_wide_horizon(down, [812, 234, 856, 256], false));
 }

@@ -10,6 +10,7 @@ use crate::{
 use std::path::Path;
 
 mod cost;
+mod danger;
 mod gaps;
 mod obstacles;
 mod trajectory;
@@ -39,8 +40,11 @@ pub struct Input<'a> {
     pub track_frames: [u64; 2],
     pub measured_acceleration: f64,
     pub cutout_enabled: bool,
+    pub moving_lead_enabled: bool,
     /// carrot's Tesla stop-line endpoint (already less STOP_BUFFER).
     pub tesla_stop_distance: Option<f64>,
+    /// Rolling queue preference, metres (`queue_follow`).
+    pub rolling_relief: f64,
 }
 
 pub struct LongitudinalMpc {
@@ -105,7 +109,7 @@ impl LongitudinalMpc {
             following_time: 1.,
             desired_distance: 0.,
             base_desired_distances: [0.; 2],
-            danger_factor: 0.8,
+            danger_factor: danger::BASE,
             predicted_danger_margin: 1000.,
             change_cost: 200.,
             jerk_cost_factor: 1.,

@@ -3,6 +3,50 @@ use crate::types::{State, DT};
 
 pub const LEVER_ONE_TOUCH: u8 = 1;
 pub const LEVER_LATCHED: u8 = 2;
+/// Ten model frames after release in which the stalk can spring across.
+const LATCH_SPRING_FRAMES: u32 = 10;
+
+#[derive(Debug, Default)]
+pub(crate) struct OppositeLever {
+    last_latch: u8,
+    unlatched: u32,
+    pub spent: bool,
+}
+
+impl OppositeLever {
+    /// Only a trusted driver press or latch can refuse a change. A tap used
+    /// for refusal cannot become a request when its lamp finally appears.
+    pub fn refuse(
+        &mut self,
+        press: u8,
+        latch: u8,
+        side: u8,
+        waiting: bool,
+        before_line: bool,
+    ) -> bool {
+        let latches = latch != 0 && (latch != self.last_latch || self.unlatched > 0);
+        let spring = press != 0
+            && press + self.last_latch == 3
+            && self.unlatched < LATCH_SPRING_FRAMES
+            && latch == 0;
+        if latch != 0 {
+            self.last_latch = latch;
+            self.unlatched = 0;
+        } else {
+            self.unlatched = self.unlatched.saturating_add(1);
+            if press != 0 {
+                self.last_latch = 0;
+            }
+        }
+        let opposite = |request| matches!(side, 1 | 2) && side + request == 3;
+        let refused = (waiting || before_line)
+            && ((opposite(press) && !spring) || (latches && opposite(latch)));
+        if press != 0 || latches {
+            self.spent = latch == 0 && (spring || refused);
+        }
+        refused
+    }
+}
 const TURN_SIGNAL_FLASH_S: f64 = 0.8;
 const LEVER_REQUEST_FLASHES: f64 = 5.0;
 pub const LEVER_REQUEST_WAIT_S: f64 = LEVER_REQUEST_FLASHES * TURN_SIGNAL_FLASH_S;

@@ -113,6 +113,15 @@ impl Drop for Completion {
     }
 }
 
+impl read::Context<'_> {
+    async fn read_and_unlock(self) -> Result<Status, Failure> {
+        let result = self.read().await;
+        // A cancelled git can leave descendants holding the shared file description.
+        let _ = rustix::fs::flock(&*self.lock, rustix::fs::FlockOperation::Unlock);
+        result
+    }
+}
+
 impl Service {
     pub(crate) fn repository(&self) -> &Repository {
         &self.repository
@@ -230,7 +239,7 @@ impl Service {
                 lock: file,
                 stopped,
             };
-            let status = context.read().await?;
+            let status = context.read_and_unlock().await?;
             *service.cache.lock().map_err(|_| Failure::Cache)? = Some(status.clone());
             Ok::<_, Failure>(status)
         });
@@ -270,4 +279,36 @@ impl Service {
             tokio::select! { _ = tokio::time::sleep(interval) => {}, _ = stopped.changed() => return Ok(()) }
         }
     }
+}
+
+#[tokio::test]
+async fn cancelled_status_releases_the_lock_even_with_an_inherited_descriptor() {
+    use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock");
+    let lock = std::fs::File::create(&path).unwrap();
+    let inherited = lock.try_clone().unwrap();
+    let next = std::fs::File::open(&path).unwrap();
+    flock(&lock, NonBlockingLockExclusive).unwrap();
+    assert!(flock(&next, NonBlockingLockExclusive).is_err());
+    let service = Service::with_clock(
+        Repository {
+            directory: dir.path().into(),
+            lock: path,
+            launcher: dir.path().join("unused"),
+        },
+        || 10.,
+    );
+    let (_stop, stopped) = watch::channel(true);
+    let context = read::Context {
+        service: &service,
+        lock: Arc::new(lock),
+        stopped,
+    };
+    assert!(matches!(
+        context.read_and_unlock().await,
+        Err(Failure::Cancelled)
+    ));
+    flock(&next, NonBlockingLockExclusive).unwrap();
+    drop(inherited);
 }

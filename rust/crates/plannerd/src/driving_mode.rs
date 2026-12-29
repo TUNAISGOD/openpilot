@@ -41,10 +41,12 @@ impl DrivingMode {
     pub fn from_setting(value: i32) -> Self {
         Self::try_from(value).unwrap_or(Self::Normal)
     }
-    pub fn lead_response(self, requested: i32) -> i32 {
+    /// `refined` is `LeadFollowRefine`: only Eco softens the chosen response.
+    pub fn lead_response(self, requested: i32, refined: bool) -> i32 {
         let ceiling = match self {
             Self::Eco => 2,
-            Self::Safe => 3,
+            Self::Safe if !refined => 3,
+            Self::Safe => 5,
             Self::Normal | Self::High => 5,
         };
         requested.clamp(0, ceiling)
@@ -185,6 +187,18 @@ impl DrivingModeDetector {
 #[cfg(test)]
 mod setting_tests {
     use super::DrivingMode;
+
+    #[test]
+    fn safe_keeps_the_requested_response_only_with_refinements() {
+        for level in 0..=5 {
+            assert_eq!(DrivingMode::Safe.lead_response(level, true), level);
+            assert_eq!(DrivingMode::Safe.lead_response(level, false), level.min(3));
+            for refined in [false, true] {
+                assert_eq!(DrivingMode::Eco.lead_response(level, refined), level.min(2));
+                assert_eq!(DrivingMode::Normal.lead_response(level, refined), level);
+            }
+        }
+    }
 
     #[test]
     fn an_out_of_range_driving_mode_reads_as_normal() {

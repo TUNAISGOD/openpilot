@@ -54,8 +54,8 @@ export function UploadStatus(props: { locale: Locale }) {
         <Show when={uploading()}><ProgressBar ariaLabel={t().progress} value={percent()} /></Show>
         <Show when={detail()}>{line => <span class="cw-supporting-text">{line()}</span>}</Show>
         <Show when={upload()?.result?.shareText}>{share => <>
-          <pre tabindex="0">{share()}</pre>
           <Button size="sm" onClick={() => void copy()}>{copied() ? t().copied : t().copy}</Button>
+          <pre tabindex="0">{share()}</pre>
         </>}</Show>
         <Show when={failed()}><span role="alert">{t().readError}</span></Show>
         <div class="tuna-upload__actions">

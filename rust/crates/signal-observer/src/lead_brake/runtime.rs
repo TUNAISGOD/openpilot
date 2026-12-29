@@ -4,6 +4,8 @@ use crate::{
     runtime::{monotonic_ns, Error},
     transport,
 };
+use openpilot_calibrationd::orientation::rotation;
+use openpilot_cereal::car_capnp::car_state;
 use openpilot_cereal::log_capnp::{event, live_calibration_data};
 use openpilot_messaging::{runtime::SubMaster, state::Options};
 use openpilot_params::Params;
@@ -11,6 +13,94 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 pub const PATH: &str = "/dev/shm/carrot_lead_brake_lights.json";
 const TOPICS: [&str; 4] = ["radarState", "modelV2", "carState", "liveCalibration"];
+/// Independent of the optional lead-brake observer. The start guard also
+/// needs radar and calibration when brake-light detection is disabled.
+#[derive(Default)]
+pub(crate) struct FirstInLine {
+    subscriber: Option<SubMaster>,
+    stood: bool,
+}
+
+#[test]
+fn first_in_line_starts_at_rest_and_ends_after_creep() {
+    assert!(!still_first(false, 0.31));
+    assert!(still_first(false, 0.3));
+    assert!(still_first(true, 1.));
+    assert!(!still_first(true, 1.4));
+    assert!(!still_first(true, f64::NAN));
+}
+
+fn still_first(stood: bool, speed: f64) -> bool {
+    speed.abs() <= 0.3
+        || stood
+            && speed.is_finite()
+            && !openpilot_plannerd::signal::start::departed_signal_stop(speed)
+}
+
+impl FirstInLine {
+    pub fn update(&mut self) -> bool {
+        let speed = (|| -> Result<Option<f32>, Error> {
+            let sub = match &mut self.subscriber {
+                Some(sub) => sub,
+                None => self.subscriber.insert(SubMaster::for_runtime(
+                    &["carState", "radarState", "liveCalibration"],
+                    Options::default(),
+                )?),
+            };
+            sub.update(Duration::ZERO)?;
+            let current = now();
+            let car = sub.state.topic("carState")?;
+            let radar = sub.state.topic("radarState")?;
+            if !car.fresh(current, 0.25) || !radar.fresh(current, 0.25) {
+                return Ok(None);
+            }
+            let event::RadarState(radar) = radar.event()?.which()? else {
+                return Ok(None);
+            };
+            let lead = radar?.get_lead_one()?;
+            let event::CarState(car) = car.event()?.which()? else {
+                return Ok(None);
+            };
+            let car = car?;
+            let clear = !lead.get_status() || lead.get_d_rel() >= 15.;
+            Ok((car.get_can_valid()
+                && car.get_gear_shifter()? == car_state::GearShifter::Drive
+                && clear)
+                .then_some(car.get_v_ego()))
+        })()
+        .unwrap_or(None);
+        self.stood = speed.is_some_and(|v| still_first(self.stood, f64::from(v)));
+        self.stood
+    }
+
+    pub fn wide_horizon(&self) -> Option<[f64; 3]> {
+        let topic = self
+            .subscriber
+            .as_ref()?
+            .state
+            .topic("liveCalibration")
+            .ok()?;
+        if !topic.fresh(now(), 2.) {
+            return None;
+        }
+        let event::LiveCalibration(Ok(c)) = topic.event().ok()?.which().ok()? else {
+            return None;
+        };
+        if c.get_cal_status().ok()? != live_calibration_data::Status::Calibrated {
+            return None;
+        }
+        let rpy = c.get_rpy_calib().ok()?;
+        let wide = c.get_wide_from_device_euler().ok()?;
+        if rpy.len() != 3 || wide.len() != 3 {
+            return None;
+        }
+        let down = rotation([0, 1, 2].map(|i| f64::from(rpy.get(i)))).map(|row| row[2]);
+        let r = rotation([0, 1, 2].map(|i| f64::from(wide.get(i))));
+        let down = r.map(|row| row[0] * down[0] + row[1] * down[1] + row[2] * down[2]);
+        down.iter().all(|v| v.is_finite()).then_some(down)
+    }
+}
+
 #[derive(Default)]
 pub struct Runtime {
     output: Option<std::path::PathBuf>,

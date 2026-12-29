@@ -21,6 +21,11 @@ Android에서 기기 자동 검색과 ChatGPT 음성 설정 도우미를 사용�
 
 Carrot Web은 로컬 장치 관리 화면입니다. 인터넷에 직접 노출하거나 신뢰하지 않는 사람에게 주소, 원격 지원 링크 또는 터미널 접근 권한을 제공하지 마세요.
 
+## 새 당근웹의 주행과 로그 전송
+
+- **주행**에서 표시 모드를 누르면 `화면에 맞춤`, `기본`, `화면 채우기`로 바꿀 수 있습니다. 전방 영상 기준으로 기본은 영상 전체를 보여 주고, 화면에 맞춤은 가장자리에 여백을 더 둡니다. 화면 채우기는 화면 비율에 따라 영상 일부를 잘라냅니다. 도로 위 표시는 영상과 함께 확대·축소되고 속도 등 HUD 글자 크기는 유지됩니다.
+- **로그**에서 전송 결과를 Discord에 공유하려면 결과문 위의 복사 버튼을 누르세요. 자동 복사가 되지 않으면 결과문을 직접 선택해 복사하세요. 전송 기록을 지원하는 서버에서는 브라우저에 `URL.canParse`가 없어도 전송 상태와 서버 주소를 확인할 수 있습니다.
+
 ## 화면 한눈에 보기
 
 화면이 넓으면 왼쪽 탐색 막대, 세로형 휴대폰에서는 아래쪽 탐색 막대로 표시될 수 있습니다.
@@ -197,9 +202,9 @@ SSID·비밀번호 변경 때문에 SD카드를 꺼낼 필요는 없습니다. P
 
 ## 터미널 화면
 
-터미널은 장치의 `carrot-terminal` tmux 세션에 연결됩니다. 재연결, 화면 지우기, `Ctrl+C`, 방향키, Tab 등 모바일용 보조 키를 제공합니다.
+터미널은 장치의 `carrot-terminal` tmux 세션에 연결됩니다. 복사·붙여넣기, 화면 지우기, `Ctrl+C`, 방향키, Tab 등 모바일용 보조 키를 제공합니다. 다른 메뉴나 앱에 다녀와도 저절로 다시 연결됩니다. `분리`나 `세션 종료`를 누른 뒤에는 `다시 연결`을 눌러야 연결됩니다.
 
-터미널 명령은 장치에서 즉시 실행되며 준비된 도구 버튼보다 훨씬 넓은 영향을 줄 수 있습니다. 명령의 의미를 모르면 입력하지 마세요. 연결이 끊어졌다면 `Reconnect`를 먼저 사용하고, 화면의 `Clear`는 표시만 지우며 장치 파일을 삭제하지 않습니다.
+터미널 명령은 장치에서 즉시 실행되며 준비된 도구 버튼보다 훨씬 넓은 영향을 줄 수 있습니다. 명령의 의미를 모르면 입력하지 마세요. 화면의 `지우기`는 표시만 지우며 장치 파일을 삭제하지 않습니다.
 
 ### 원격 지원
 
@@ -213,6 +218,29 @@ SSID·비밀번호 변경 때문에 SD카드를 꺼낼 필요는 없습니다. P
 6. 지원이 끝나면 즉시 `중지`합니다.
 
 `전체 허용`과 `무제한`은 사용자가 모든 위험을 이해하고 실시간으로 세션을 지켜볼 때만 사용하세요. 링크와 PIN을 공개 채널에 올리지 마세요.
+
+<a id="external-data"></a>
+
+## 외부 프로그램에서 차량 데이터 받기
+
+새 당근웹은 같은 네트워크의 다른 프로그램에 차량 데이터를 WebSocket으로 보냅니다. 읽기 전용이며, 받는 프로그램이 없으면 데이터를 읽지 않습니다. 기존 당근웹에 연결하던 프로그램은 주소와 형식을 바꾸지 않아도 됩니다.
+
+| 주소 | 내용 |
+|---|---|
+| `ws://장치-IP:7000/api/v1/data?services=carState,deviceState` | 새로 만드는 프로그램용. 메시지 전체를 JSON으로 보냅니다. |
+| `http://장치-IP:7000/api/v1/data/services` | 받을 수 있는 서비스 이름과 초당 최대 횟수 |
+| `ws://장치-IP:7000/ws/compact_state?services=…` | 기존 압축 형식(`carrot-state-v1`) |
+| `ws://장치-IP:7000/ws/raw/carState` | 서비스 하나의 cereal 원본 |
+| `ws://장치-IP:7000/ws/raw_multiplex?services=…` | 여러 서비스의 cereal 원본 |
+| `ws://장치-IP:7000/ws/camera/road` | 이미 인코딩 중인 도로 카메라의 H.264 영상 |
+
+- 새 주소에 `&format=raw`를 붙이면 cereal 원본을, `&hz=5`를 붙이면 서비스마다 초당 최대 5번만 받습니다.
+- JSON에서 알 수 없는 숫자는 `null`, 64비트 정수는 문자열입니다. 느린 프로그램은 중간 값을 건너뛰고 최신 값을 받습니다.
+- 모든 형식에서 받을 수 있는 서비스: `carState`, `controlsState`, `deviceState`, `peripheralState`, `carrotMan`, `selfdriveState`, `gpsLocationExternal`, `longitudinalPlan`, `modelV2`, `liveCalibration`, `roadCameraState`, `lateralPlan`, `radarState`, `carControl`, `liveDelay`, `liveTorqueParameters`, `liveParameters`, `liveTracks`, `cameraOdometry`, `livePose`, `carrotNavi`, `obdData`
+- 압축 형식을 뺀 나머지에서 받을 수 있는 서비스: `navInstructionCarrot`, `wideRoadCameraState`, `accelerometer`, `gyroscope`, `gpsLocation`, `carOutput`, `onroadEvents`, `driverAssistance`, `driverMonitoringState`, `drivingModelData`, `navInstruction`, `navRoute`, `pandaStates`, `uiDebug`
+- 동시에 16개까지 연결됩니다. 차대번호 같은 식별 정보, 실내 카메라, 소리는 보내지 않습니다.
+- 다른 사이트의 웹페이지에서는 연결할 수 없습니다. `Origin`·`Cookie`·`Sec-Fetch-*` 헤더를 보내지 않는 프로그램만 연결됩니다. Node.js에 내장된 `WebSocket`은 이 헤더를 보내므로 `ws` 패키지를 사용하세요.
+- 위치와 주행 상태가 들어 있으므로 신뢰하는 네트워크에서만 사용하세요.
 
 ## 접속·표시 문제 해결
 

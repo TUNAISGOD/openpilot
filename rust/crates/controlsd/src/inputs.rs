@@ -232,6 +232,8 @@ pub struct Pose {
 }
 #[derive(Default)]
 pub struct Inputs {
+    pub lead_entry: openpilot_messaging::lead_entry::Sample,
+    pub car_fresh: bool,
     /// Monotonic seconds of this tick.
     pub now: f64,
     pub startup: openpilot_control_policy::lateral_readiness::State,

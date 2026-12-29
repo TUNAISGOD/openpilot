@@ -222,6 +222,7 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
     }
     let car = service!(state, "carState", CarState);
     let cruise = car.get_cruise_state()?;
+    let lead_entry = openpilot_messaging::lead_entry::Sample::read(state, car, now, true)?;
     let gear = car.get_gear_shifter();
     let regen_braking = car.get_regen_braking();
     let cruise_cancelled = car.get_cruise_cancel_state()
@@ -388,6 +389,8 @@ pub fn decode_with_model(state: &State, now: f64, mut model: Model) -> Result<In
     let events = service!(state, "onroadEvents", OnroadEvents);
     let startup = crate::readiness::decode(state)?;
     let mut input = Inputs {
+        lead_entry,
+        car_fresh: openpilot_messaging::lead_entry::fresh(state, "carState", now),
         now,
         startup,
         parallax_fresh: model

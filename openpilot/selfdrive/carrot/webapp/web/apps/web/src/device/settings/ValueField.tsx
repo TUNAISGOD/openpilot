@@ -16,7 +16,7 @@ function languages(original: Value) {
 }
 
 // Suggestions and direct input must obey the same domain as the controls.
-// A numeric step is a button increment, not a restriction on integer input.
+// The catalog step only spaces the choices of a list. It does not restrict integer input.
 export function validValue(item: Item, name: string, value: Value) {
   if (name === 'SoundLanguageSetting') return typeof value === 'string' && languages(value).includes(value);
   const { min, max, unit, nonzero_min } = item;

@@ -10,6 +10,54 @@ use openpilot_control_policy::math::{interp, maximum, minimum};
 /// braked (route 00000cb1, three times). A real green still releases, 1 s later.
 pub(super) const GREEN_RELEASE_FRAMES: u64 = 20;
 
+/// Model ticks at 20 Hz. A camera restart, missing observation or stale
+/// picture is not evidence that a green lamp went out.
+#[derive(Debug, Default)]
+pub(super) struct CameraGreen {
+    session: String,
+    first: f64,
+    last: f64,
+    lit: u32,
+    off: u32,
+    steady: bool,
+}
+impl CameraGreen {
+    pub(super) fn observe(&mut self, sample: Option<(&str, f64, u8)>, updated: bool) {
+        let Some((session, stamp, colors)) = sample else {
+            *self = Self::default();
+            return;
+        };
+        if session != self.session || stamp < self.last || stamp - self.last > 0.5 {
+            *self = Self {
+                session: session.into(),
+                last: stamp,
+                ..Self::default()
+            };
+        }
+        if !updated {
+            return;
+        }
+        self.last = stamp;
+        if colors & 2 != 0 {
+            if self.off != 0 || self.lit == 0 {
+                self.first = stamp;
+                self.lit = 0;
+            }
+            self.lit = self.lit.saturating_add(1);
+            self.off = 0;
+            // Ten model frames can include the same road image twice at 10 Hz.
+            // Require the pictures to span the run, never one frozen image.
+            self.steady = self.lit >= 10 && stamp - self.first >= 0.4 - 1e-9;
+        } else {
+            self.off = self.off.saturating_add(1);
+        }
+    }
+
+    pub(super) fn yellow(&self, planned_stop: bool) -> bool {
+        self.steady && (4..=60).contains(&self.off) && planned_stop
+    }
+}
+
 impl CarrotPlanner {
     pub(super) fn check_stopping(
         &mut self,

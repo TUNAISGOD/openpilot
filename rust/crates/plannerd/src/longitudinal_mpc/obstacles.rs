@@ -108,15 +108,8 @@ impl LongitudinalMpc {
                 input.reference.speed.fill(0.);
                 input.reference.acceleration.fill(0.);
                 input.reference.jerk.fill(0.);
-                self.danger_factor = 0.8;
-                for row in &mut self.parameters {
-                    row[5] = self.danger_factor;
-                }
             }
             PlannerMode::Blended => {
-                for row in &mut self.parameters {
-                    row[5] = 1.;
-                }
                 let origin = input.reference.x[0];
                 let mut position = origin;
                 for i in 0..13 {

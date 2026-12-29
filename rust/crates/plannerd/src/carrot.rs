@@ -91,6 +91,7 @@ pub struct CarrotPlanner {
     stop_filter: Window<3>,
     stop_filter2: Window<15>,
     velocity_filter: Window<10>,
+    camera_green: traffic::CameraGreen,
     pub fake_cruise_distance: f64,
     pub x_stop: f64,
     pub actual_stop_distance: f64,
@@ -108,7 +109,7 @@ pub struct CarrotPlanner {
     pub desire_state: f64,
     pub desire_state_count: u64,
     traffic_state_carrot: i32,
-    carrot_stay_stop: bool,
+    pub(crate) carrot_stay_stop: bool,
     pub eco_target_speed: f64,
     pub active_carrot: i32,
     pub distance_to_turn: f64,
@@ -161,6 +162,7 @@ impl CarrotPlanner {
             stop_filter: Window::default(),
             stop_filter2: Window::default(),
             velocity_filter: Window::default(),
+            camera_green: traffic::CameraGreen::default(),
             fake_cruise_distance: 0.,
             x_stop: 0.,
             actual_stop_distance: 0.,
@@ -215,6 +217,7 @@ impl CarrotPlanner {
         self.stop_sign_count = 0;
         self.traffic_state_carrot = 0;
         self.velocity_filter.clear();
+        self.camera_green = traffic::CameraGreen::default();
         self.stop_filter.clear();
         self.stop_filter2.clear();
         self.matcher.clear_pending();
@@ -238,6 +241,7 @@ impl CarrotPlanner {
             self.last_model_ns = Some(stamp);
         } else if self.last_model_ns.is_some_and(|last| stamp < last) {
             self.start_sign_count = 0;
+            self.camera_green = traffic::CameraGreen::default();
         }
     }
 
@@ -464,6 +468,123 @@ mod stop_release_tests {
             &mut || 100.,
             &mut || 100.,
         )?;
+        Ok(())
+    }
+
+    fn lamp(frame: i32, color: Option<&str>) -> StartRead {
+        let t = 100. + f64::from(frame) / 20.;
+        let tracks = color
+            .into_iter()
+            .map(|raw| {
+                serde_json::json!({
+                    "box": [640, 250, 680, 270], "raw": raw, "id": 1
+                })
+            })
+            .collect::<Vec<_>>();
+        StartRead {
+            context: crate::signal::transport::Context {
+                now: t,
+                enabled: true,
+                valid: true,
+                drive: true,
+            },
+            observation: Some(
+                serde_json::json!({"session":"road","timestamp":t, "frame_id":frame,"tracks":tracks}),
+            ),
+        }
+    }
+
+    #[test]
+    fn yellow_requires_a_steady_green_then_a_model_stop_within_the_window() -> Result<(), Error> {
+        let car = CarState {
+            v_ego: 11.,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        for (lit, end, expected) in [
+            (9, 0., false),
+            (10, 0., true),
+            (10, 7., false),
+            (10, 11., false),
+        ] {
+            let mut model = Model::default();
+            model.position.x = vec![25.; 33];
+            model.position.y = vec![0.; 33];
+            model.velocity.x = vec![11., end];
+            let input = observation(&car, &model, &radar);
+            let mut planner = CarrotPlanner::new(&mut Settings)?;
+            for i in 0..lit + 61 {
+                let read = lamp(i, (i < lit).then_some("green"));
+                for _ in 0..2 {
+                    planner.observe_model((i as u64 + 1) * 50_000_000);
+                    planner.check_stopping(&input, 12., false)?;
+                    planner.signal_start(&input, Some(&read), false);
+                    assert_eq!(
+                        planner.start_decision.as_ref().unwrap().reason == "yellow",
+                        expected && (4..=60).contains(&(i - lit + 1)),
+                        "lit={lit}, end={end}, frame={i}"
+                    );
+                    assert_eq!(planner.traffic_state == TrafficState::Red, end < 7.7);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn camera_loss_a_frozen_green_and_a_flicker_do_not_make_a_yellow() {
+        let mut history = traffic::CameraGreen::default();
+        for interruption in ["frozen", "lost", "session", "flicker", "restart"] {
+            for i in 0..10 {
+                let stamp = if interruption == "frozen" {
+                    0.
+                } else {
+                    f64::from(i) / 20.
+                };
+                history.observe(Some(("s", stamp, 2)), true);
+            }
+            match interruption {
+                "lost" => history.observe(None, true),
+                "flicker" => {
+                    history.observe(Some(("s", 0.46, 0)), true);
+                    history.observe(Some(("s", 0.48, 2)), true);
+                }
+                "session" => history.observe(Some(("other", 0.46, 0)), true),
+                "restart" => history.observe(Some(("s", 0.1, 0)), true),
+                _ => {}
+            }
+            for i in 10..15 {
+                history.observe(Some(("s", f64::from(i) / 20., 0)), true);
+                assert!(!history.yellow(true), "{interruption}");
+            }
+        }
+    }
+
+    #[test]
+    fn left_turn_announces_green_once_without_starting() -> Result<(), Error> {
+        let car = CarState {
+            standstill: true,
+            left_blinker: true,
+            ..CarState::default()
+        };
+        let model = Model::default();
+        let radar = Radar::default();
+        let input = observation(&car, &model, &radar);
+        let mut planner = CarrotPlanner::new(&mut Settings)?;
+        planner.x_state = XState::E2eStopped;
+        planner.traffic_state = TrafficState::Red;
+        let mut announced = 0;
+        for i in 0..60 {
+            planner.events.clear();
+            let read = lamp(i, Some(if i < 16 { "red" } else { "green" }));
+            planner.signal_start(&input, Some(&read), false);
+            announced += usize::from(planner.events.contains(&EventName::TrafficSignChanged));
+            assert!(!planner.events.contains(&EventName::TrafficSignGreen));
+            assert_eq!(planner.x_state, XState::E2eStopped);
+            assert_eq!(planner.traffic_state, TrafficState::Red);
+            assert!(!planner.signal_green_active);
+        }
+        assert_eq!(announced, 1);
         Ok(())
     }
 

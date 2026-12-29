@@ -93,6 +93,10 @@ pub struct Input {
     pub steer_ratio: f64,
     pub active: bool,
     pub valid: bool,
+    /// The model is there but not sure of its path: until it is, a recovery only falls or
+    /// waits. It does not end either, because the older rule raises the ceiling regardless.
+    #[serde(default)]
+    pub unsure: bool,
 }
 fn approach(value: f64, target: f64, step: f64) -> f64 {
     value + (-step).max(step.min(target - value))
@@ -115,6 +119,7 @@ impl SteeringHandover {
         let dt = self.last_time.map_or(0., |t| i.now - t);
         self.last_time = Some(i.now);
         let valid = i.valid
+            && !(i.unsure && self.state == Waiting)
             && [
                 i.now,
                 dt,
@@ -298,6 +303,7 @@ impl SteeringHandover {
             self.cap = i.baseline;
             self.qualify = 0.;
         }
+        let ceiling = if i.unsure { self.cap } else { i.maximum };
         match self.state {
             Offering => {
                 let strength = raw.max(effort);
@@ -310,18 +316,18 @@ impl SteeringHandover {
                 };
                 let desired = i.minimum + (i.maximum.min(force_cap) - i.minimum) * error_quality;
                 if desired <= self.cap || (converging && yielding) {
-                    self.cap = approach(self.cap, desired, 110. * dt);
+                    self.cap = approach(self.cap, desired.min(ceiling), 110. * dt);
                 }
             }
-            Capture => self.cap = approach(self.cap, i.maximum.min(45.), 110. * dt),
+            Capture => self.cap = approach(self.cap, ceiling.min(45.), 110. * dt),
             Recover => {
                 let quality = 0.25_f64.max(1_f64.min(margin / margin.max(error).max(self.error)));
                 self.cap = approach(
                     self.cap,
-                    i.maximum,
+                    ceiling,
                     (i.maximum - i.minimum) / 0.5 * quality * dt,
                 );
-                if self.cap == i.maximum && i.baseline == i.maximum {
+                if !i.unsure && self.cap == i.maximum && i.baseline == i.maximum {
                     self.state = Waiting;
                 }
             }
@@ -342,8 +348,8 @@ impl SteeringHandover {
                     self.state = Blocked;
                     self.cap = approach(self.cap, i.minimum, 2000. * dt);
                 } else {
-                    self.cap = approach(self.cap, self.cap.max(i.baseline), 110. * dt);
-                    if self.cap == i.baseline {
+                    self.cap = approach(self.cap, self.cap.max(i.baseline.min(ceiling)), 110. * dt);
+                    if !i.unsure && self.cap == i.baseline {
                         self.state = Waiting;
                     }
                 }
@@ -359,11 +365,17 @@ impl SteeringHandover {
     }
 }
 
+/// Six model frames of 0.05 s and room for clock jitter: at 0.30 s the jitter decided about the sixth.
+const UNSURE_NS: u64 = 330_000_000;
+
 /// Source controller freshness clock advances only when model frameId changes.
 #[derive(Default)]
 pub struct ModelFreshness {
     pub frame: Option<u32>,
     pub time: u64,
+    /// When the model was last sure of its path.
+    sure: Option<u64>,
+    pub unsure: bool,
 }
 impl ModelFreshness {
     pub fn update(&mut self, frame: Option<u32>, y_std: Option<f64>, now: u64) -> bool {
@@ -371,9 +383,148 @@ impl ModelFreshness {
             self.frame = frame;
             self.time = now;
         }
-        frame.is_some()
+        let fresh = frame.is_some()
             && now >= self.time
             && now - self.time <= 150_000_000
-            && y_std.is_some_and(|value| value.is_finite() && (0. ..=0.3).contains(&value))
+            && y_std.is_some_and(|value| value.is_finite() && value >= 0.);
+        self.unsure = fresh && y_std.is_some_and(|value| value > 0.3);
+        if !fresh {
+            self.sure = None;
+        } else if !self.unsure {
+            self.sure = Some(now);
+        }
+        fresh && self.sure.is_some_and(|t| now >= t && now - t <= UNSURE_NS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(now: f64) -> Input {
+        Input {
+            mode: 3,
+            now,
+            baseline: 250.,
+            minimum: 25.,
+            maximum: 250.,
+            driver: 0.,
+            threshold: 100.,
+            pressed: false,
+            target_error: 1.,
+            command_error: 1.,
+            speed: 15.,
+            wheelbase: 2.8,
+            steer_ratio: 14.,
+            active: true,
+            valid: true,
+            unsure: true,
+        }
+    }
+
+    #[test]
+    fn six_fresh_unsure_frames_pause_recovery_then_resume() {
+        for state in [State::Recover, State::Returning] {
+            let mut hand = SteeringHandover {
+                state,
+                mode: 3,
+                cap: 91.,
+                last_time: Some(1.),
+                ..Default::default()
+            };
+            let mut clock = ModelFreshness::default();
+            assert!(clock.update(Some(1), Some(0.3), 1_000_000_000));
+            for tick in 1..=31 {
+                let valid = clock.update(
+                    Some(2 + tick / 5),
+                    Some(0.32),
+                    1_000_000_000 + u64::from(tick) * 10_000_000,
+                );
+                assert!(valid && clock.unsure);
+                let mut i = input(1. + f64::from(tick) * 0.01);
+                i.valid = valid;
+                i.unsure = clock.unsure;
+                assert_eq!(hand.update(i), 91.);
+                assert_eq!(hand.state, state);
+            }
+            assert!(clock.update(Some(9), Some(0.3), 1_320_000_000));
+            assert!(
+                hand.update(Input {
+                    unsure: clock.unsure,
+                    ..input(1.32)
+                }) > 91.
+            );
+        }
+    }
+
+    #[test]
+    fn uncertainty_cannot_start_or_end_a_handover_or_ignore_the_driver() {
+        for state in [State::Recover, State::Returning] {
+            let mut hand = SteeringHandover {
+                state,
+                mode: 3,
+                cap: 25.,
+                last_time: Some(1.),
+                ..Default::default()
+            };
+            assert_eq!(
+                hand.update(Input {
+                    baseline: 25.,
+                    ..input(1.01)
+                }),
+                25.
+            );
+            assert_eq!(hand.state, state);
+            hand.cap = 91.;
+            assert!(
+                hand.update(Input {
+                    pressed: true,
+                    driver: 180.,
+                    ..input(1.02)
+                }) < 91.
+            );
+            assert_eq!(hand.state, State::Blocked);
+        }
+        let mut hand = SteeringHandover::default();
+        for n in 1..100 {
+            hand.update(Input {
+                pressed: true,
+                driver: 120.,
+                baseline: 60.,
+                ..input(f64::from(n) * 0.01)
+            });
+            assert_eq!(hand.state, State::Waiting);
+        }
+    }
+
+    #[test]
+    fn lost_invalid_or_long_unsure_model_has_no_grace() {
+        let mut clock = ModelFreshness::default();
+        assert!(!clock.update(Some(0), Some(0.31), 1));
+        assert!(clock.update(Some(1), Some(0.2), 1_000_000_000));
+        assert!(clock.update(Some(7), Some(0.31), 1_330_000_000));
+        assert!(!clock.update(Some(8), Some(0.31), 1_330_000_001));
+        assert!(clock.update(Some(9), Some(0.1), 1_400_000_000));
+        assert!(!clock.update(Some(9), Some(0.31), 1_550_000_001));
+        assert!(!clock.update(None, Some(0.1), 1_560_000_000));
+        for std in [None, Some(-0.1), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert!(!clock.update(Some(10), std, 1_570_000_000));
+        }
+        let mut hand = SteeringHandover {
+            state: State::Recover,
+            mode: 3,
+            cap: 91.,
+            last_time: Some(1.),
+            ..Default::default()
+        };
+        assert_eq!(
+            hand.update(Input {
+                valid: false,
+                baseline: 25.,
+                ..input(1.01)
+            }),
+            25.
+        );
+        assert_eq!(hand.state, State::Blocked);
     }
 }

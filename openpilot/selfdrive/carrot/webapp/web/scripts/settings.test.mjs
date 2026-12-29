@@ -51,6 +51,28 @@ function field(item, change, index = 0, metric = true) {
   return ValueField({ name, label: name, locale: 'en', snapshot: data, value: 100, change, onMultiplierChange() {} }).children[0];
 }
 
+test('LeadFollowRefine is a backed-up switch in the gap menu, on by default', () => {
+  const key = 'LeadFollowRefine';
+  const read = path => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
+  const catalog = read('../apps/web/src/entities/settings-catalog/generated/settings-catalog.json');
+  const backup = read('../apps/intro/src/features/intro/backup-keys.json');
+  const sections = catalog.categories.flatMap(c => c.groups.flatMap(g => g.sections));
+  const gap = sections.find(s => s.id === 'CRUISE_GAP');
+  assert.equal(gap.items[gap.items.indexOf('StopGoStartStrength') + 1], key);
+  assert.equal(backup.filter(k => k === key).length, 1);
+  const item = catalog.items.find(i => i.name === key);
+  assert.equal(item.default, 1);
+  for (const lang of ['ko', 'en', 'zh']) assert.ok(item.labels[lang].title && item.labels[lang].descr);
+  const changes = [];
+  const data = { items: { [key]: { ...item, unit: item.step } } };
+  const control = ValueField({ name: key, label: item.labels.ko.title, snapshot: data, locale: 'ko',
+    value: item.default, change: value => changes.push(value) }).children[0];
+  assert.equal(control.props.checked, true);
+  control.props.onChange(false);
+  control.props.onChange(true);
+  assert.deepEqual(changes, [0, 1]);
+});
+
 test('numeric unit 10 uses the displayed multiplier once, including the half-span limit', () => {
   createRoot(dispose => {
     for (const [index, delta] of [1, 2, 5, 10, 50, 100].entries()) {

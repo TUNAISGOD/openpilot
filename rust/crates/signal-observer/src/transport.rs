@@ -76,7 +76,11 @@ pub fn start(record: &Value) -> Result<Value, Error> {
         }
         out.push(json!({"box":field(t,"box")?,"raw":raw,"id":t.get("id"),"seen_red":t.get("seen_red").and_then(Value::as_bool).unwrap_or(false)&&!neural}));
     }
-    header(record, out)
+    let mut payload = header(record, out)?;
+    if let Some(wide) = record.get("wide") {
+        payload["wide"] = wide.clone();
+    }
+    Ok(payload)
 }
 pub fn prepare(record: &Value) -> Result<Value, Error> {
     header(record, tracks(record)?.cloned().collect())

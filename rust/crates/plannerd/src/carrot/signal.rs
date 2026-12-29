@@ -115,6 +115,7 @@ impl CarrotPlanner {
         self.signal_green_active = false;
         let Some(s) = signals else {
             self.start_decision = None;
+            self.camera_green = super::traffic::CameraGreen::default();
             return false;
         };
         let context = &s.context;
@@ -130,8 +131,42 @@ impl CarrotPlanner {
                 || input.traffic_lead()
                 || !self.stopping(),
         };
-        self.signal_observation_color = start::observation_color(&request);
-        let mut decision = self.start_guard.update(&request);
+        let colors = start::observed_colors(&request);
+        self.signal_observation_color = colors.unwrap_or_default();
+        let sample = request.observation.as_ref().and_then(|v| {
+            let session = v.get("session")?.as_str().filter(|s| !s.is_empty())?;
+            v.get("frame_id")?.as_i64()?;
+            Some((session, v.get("timestamp")?.as_f64()?, colors?))
+        });
+        self.camera_green.observe(sample, self.model_updated);
+        let mut decision = self.start_guard.update_vehicle(
+            &request,
+            input.car.brake_pressed || (input.traffic_lead() && input.radar.lead_one.d_rel < 15.),
+            input.model.meta.desire_state.get(1).copied().unwrap_or(0.),
+        );
+        // This planner already accepts a model stop without camera confirmation.
+        // Classify its evidence without introducing an independent stop trigger
+        // or suppressing an ordinary red when the camera flickers.
+        if self.traffic_state == TrafficState::Red
+            && colors == Some(0)
+            && matches!(
+                decision.reason.as_str(),
+                "moving_no_entry" | "departed_stop"
+            )
+            && self
+                .camera_green
+                .yellow(self.velocity_filter.mean().is_ok_and(|end| {
+                    end < 3.
+                        || input
+                            .model
+                            .velocity
+                            .x
+                            .first()
+                            .is_some_and(|first| end < first * 0.6)
+                }))
+        {
+            decision.reason = "yellow".into();
+        }
         if lead_follow && decision.hold {
             self.start_guard.clear_unemitted_warning();
             decision = start::Decision {
@@ -164,6 +199,21 @@ impl CarrotPlanner {
             {
                 self.stopping_count = 0;
             }
+        }
+        // The colour guard cannot tell a protected arrow: waiting to turn left,
+        // the green is only announced, once, and nothing else changes.
+        if input.car.left_blinker
+            && !input.car.right_blinker
+            && input.car.standstill
+            && self.x_state == XState::E2eStopped
+            && self.soft_hold_active == 0
+            && !input.traffic_lead()
+            && self.signal_observation_color == 2
+            && !self.signal_detection_suspended
+            && decision.released
+            && decision.green_confirmed
+        {
+            self.insert_signal_event(EventName::TrafficSignChanged);
         }
         if decision.warn {
             self.insert_signal_event(EventName::AudioRefuse);

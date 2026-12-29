@@ -20,6 +20,7 @@ use openpilot_control_policy::{
     pid::{Gain, Gains, Multiplicative, Pid, Step},
     vehicle::VehicleModel,
 };
+use openpilot_messaging::lead_entry::{LeadEntryPreview, CRAWL_LIMIT};
 
 /// The laneless smoothing of the model's curvature in controlsd (carrot c4-v1).
 /// lagd measures the lateral delay from the curvature before this filter
@@ -179,6 +180,7 @@ pub struct Controls {
     parallax_centering: LaneAssist,
     /// When an admitted PX request steers (see `parallax_steering.rs`).
     parallax_steering: Steering,
+    lead_entry: LeadEntryPreview,
     pub lane_lines: bool,
     /// carrot PR580 `lat_err_frames`: angle error above 3 deg in a row.
     pub lat_err_frames: u32,
@@ -256,6 +258,7 @@ impl Controls {
             handoff: Handoff::default(),
             parallax_centering: LaneAssist::default(),
             parallax_steering: Steering::default(),
+            lead_entry: LeadEntryPreview::new(true),
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
@@ -368,6 +371,27 @@ impl Controls {
                 && parallax_allowed(input, *proposal)
                 && proposal.configured(params.string("CarrotCruiseMode").ok().flatten().as_deref())
         });
+        self.longitudinal.entry = if params.integer("LeadFollowRefine")? != 0 {
+            // A moving pedal override can supply measurements, never a command.
+            let moving = cs.speed >= CRAWL_LIMIT;
+            let allowed = (moving || (lateral && !self.config.pcm_cruise))
+                && (!input.selfdrive.enabled
+                    || longitudinal
+                    || (moving && (cs.gas || self.longitudinal.recent_gas > 0.90)))
+                && self.config.openpilot_long
+                && parallax.is_none()
+                && !cs.cruise_cancelled
+                && input.car_fresh;
+            let accel = self
+                .lead_entry
+                .update(&input.lead_entry, input.now, allowed, longitudinal);
+            Some(crate::longitudinal::Entry {
+                accel: accel.filter(|_| longitudinal),
+            })
+        } else {
+            self.lead_entry = LeadEntryPreview::new(true);
+            None
+        };
         let [accel, target, jerk] = self.longitudinal.update(
             &self.config,
             params,

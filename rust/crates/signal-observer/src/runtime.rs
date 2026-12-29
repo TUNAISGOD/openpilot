@@ -110,6 +110,8 @@ fn run_classical_selected(
     let comparison_selection = flag(config, "daytime_comparison_enabled")?;
     let mut last_file = 0.;
     let mut tracker = Process::default();
+    let mut first = crate::lead_brake::runtime::FirstInLine::default();
+    let mut wide = crate::wide::Wide::default();
     let mut brake_observer = crate::lead_brake::runtime::Runtime::default();
     let mut identity = session();
     let mut client = VisionClient::new("camerad", VisionStream::Road, true)?;
@@ -131,12 +133,14 @@ fn run_classical_selected(
     {
         if !client.is_connected() && !client.connect()? {
             tracker = Process::default();
+            wide = crate::wide::Wide::default();
             identity = session();
             thread::sleep(Duration::from_millis(200));
             continue;
         }
         let Some(frame) = client.receive(Duration::from_millis(100))? else {
             tracker = Process::default();
+            wide = crate::wide::Wide::default();
             identity = session();
             continue;
         };
@@ -151,6 +155,7 @@ fn run_classical_selected(
             }
             Capture::Stale => {
                 tracker = Process::default();
+                wide = crate::wide::Wide::default();
                 identity = session();
                 event(
                     "signalTrackingShadowSkipped",
@@ -163,6 +168,7 @@ fn run_classical_selected(
         };
         if reset {
             tracker = Process::default();
+            wide = crate::wide::Wide::default();
             identity = session();
         }
         let mut bytes = vec![0; meta.len];
@@ -176,6 +182,7 @@ fn run_classical_selected(
         )?;
         if frame.descriptor()?.buffer_frame_id != u64::from(meta.frame_id) {
             tracker = Process::default();
+            wide = crate::wide::Wide::default();
             identity = session();
             event(
                 "signalTrackingShadowSkipped",
@@ -191,8 +198,12 @@ fn run_classical_selected(
         let work_ms = (now() - work_start) * 1000.;
         let cpu_ms = (cpu() - cpu_start) * 1000.;
         let start_guard_transport = observation_requested(config, "start_guard_enabled", mode)?;
-        let record = json!({"mode":"tracking_observation","algorithm_sha256":algorithm,"stream":"road","frame_id":meta.frame_id,"frame_gap":gap,"timestamp_eof":meta.timestamp_eof,"recorded_monotonic_ns":recorded_monotonic_ns,"reference_width":1344,"reference_height":760,"input_age_ms":(i128::from(input_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"result_age_ms":(i128::from(result_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"work_ms":work_ms,"cpu_ms":cpu_ms,"tracks":result["tracks"],"daytime_comparison":true,"start_guard_transport":start_guard_transport,"assist_transport":false,"revalidated":true,"single_tracker":true,"verified_lamps":true,"session":identity,"prediction":if fresh{result["state"].clone()}else{json!("unknown")},"fresh":fresh,"reason":if fresh{result["reason"].clone()}else{json!("stale_result")},"control_permission":false});
+        let mut record = json!({"mode":"tracking_observation","algorithm_sha256":algorithm,"stream":"road","frame_id":meta.frame_id,"frame_gap":gap,"timestamp_eof":meta.timestamp_eof,"recorded_monotonic_ns":recorded_monotonic_ns,"reference_width":1344,"reference_height":760,"input_age_ms":(i128::from(input_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"result_age_ms":(i128::from(result_now)-i128::from(meta.timestamp_eof)) as f64/1e6,"work_ms":work_ms,"cpu_ms":cpu_ms,"tracks":result["tracks"],"daytime_comparison":true,"start_guard_transport":start_guard_transport,"assist_transport":false,"revalidated":true,"single_tracker":true,"verified_lamps":true,"session":identity,"prediction":if fresh{result["state"].clone()}else{json!("unknown")},"fresh":fresh,"reason":if fresh{result["reason"].clone()}else{json!("stale_result")},"control_permission":false});
         event("signalTrackingShadow", record.clone())?;
+        let read_wide = wide.turn(start_guard_transport && first.update(), meta.timestamp_eof);
+        if let Some(latest) = wide.latest.as_ref().filter(|v| v["session"] == identity) {
+            record["wide"] = latest.clone();
+        }
         publish_classical(config, &record, mode, event)?;
         if now() - last_file >= 1. {
             let temp = config.directory.join("tracking_latest.tmp");
@@ -212,9 +223,15 @@ fn run_classical_selected(
             event,
         );
         count += 1;
+        // Charge the rest interval only for road processing. Wide work fits
+        // into that interval and never waits for a new camera frame.
+        let road_cpu = cpu() - cpu_start;
+        if read_wide {
+            wide.read(first.wide_horizon(), &identity, event)?;
+        }
         thread::sleep(Duration::from_secs_f64(worker::next_delay(
             now() - work_start,
-            cpu() - cpu_start,
+            road_cpu,
         )));
     }
     Ok(())
