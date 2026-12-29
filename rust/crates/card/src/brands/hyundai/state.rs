@@ -346,7 +346,10 @@ impl State {
         let preview = self
             .display_turns
             .preview(route, city, city_distance, approach.as_ref());
-        let turn = if city != 0 && route.includes(city_stamp) {
+        let turn = if city != 0
+            && route.includes(city_stamp)
+            && (!self.selected_turn.buffered_followup() || preview.confirms_followup(city_stamp))
+        {
             Some((city, city_distance, true, city_stamp))
         } else if junction_type == 1
             && route.includes(junction_stamp)

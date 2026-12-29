@@ -7,6 +7,8 @@ use super::{
 use openpilot_can::Packet;
 
 const SECOND: u64 = 1_000_000_000;
+pub(super) const CITY_MAX_DISTANCE: f64 = 300.;
+pub(super) const FOLLOWUP_GAP: f64 = 120.;
 pub(super) const ROUTE_AGE: u64 = 360 * SECOND;
 pub(super) const MOVING_AGE: u64 = 180 * SECOND;
 pub(super) const RAMP_AGE: u64 = 150 * SECOND;
@@ -126,10 +128,18 @@ impl Approach {
 struct Point {
     moving: u64,
     near: bool,
+    last_seen: u64,
+    predecessor: Option<u64>,
     target: f64,
     angle: f64,
     stamp: u64,
     ambiguous: bool,
+}
+
+impl Point {
+    fn confirmed(self) -> bool {
+        !self.ambiguous && self.last_seen.saturating_sub(self.stamp) >= MIN_APPROACH_REPEAT
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +150,8 @@ pub struct SelectedTurn {
     road: Option<(u8, u64)>,
     position: Option<u64>,
     points: Vec<Point>,
+    // Only a turn actually offered on this selection can anchor its successor.
+    offered: Option<Point>,
     approach: Approach,
 }
 
@@ -150,6 +162,8 @@ fn fresh(now: u64, stamp: u64, limit: u64) -> bool {
 impl SelectedTurn {
     pub(crate) fn set_approach_route(&mut self, route: Route) {
         if self.approach.route != route {
+            self.points.clear();
+            self.offered = None;
             self.approach = Approach {
                 route,
                 ..Approach::default()
@@ -167,7 +181,7 @@ impl SelectedTurn {
             && self.tick.checked_sub(point.last_seen)? > DIRECT_AGE
             && fresh(self.tick, point.first_seen, ROUTE_AGE)
             && point.moving <= MOVING_AGE
-            && (1. ..=225.).contains(&distance)
+            && (1. ..=CITY_MAX_DISTANCE).contains(&distance)
             && point.last_seen - point.first_seen >= MIN_APPROACH_REPEAT
             && selection_stamp.checked_sub(point.first_seen)? >= MIN_SELECTION_RECONFIRMATION
             && fresh(self.tick, selection_stamp, ROUTE_AGE))
@@ -181,6 +195,12 @@ impl SelectedTurn {
             selection_stamp,
             initial_distance: point.initial_distance,
         })
+    }
+
+    pub(crate) fn buffered_followup(&self) -> bool {
+        self.points
+            .first()
+            .is_some_and(|p| !p.near && !fresh(self.tick, p.stamp, DIRECT_AGE))
     }
 
     pub fn candidate_stamp(&self) -> u64 {
@@ -224,6 +244,7 @@ impl SelectedTurn {
             }
             self.selection = None;
             self.points.clear();
+            self.offered = None;
         }
         for packet in packets
             .iter()
@@ -242,6 +263,7 @@ impl SelectedTurn {
                 self.approach.reject();
             }
             self.points.clear();
+            self.offered = None;
             return None;
         }
         if let ApproachProgress::First(point) = &self.approach.progress {
@@ -255,18 +277,44 @@ impl SelectedTurn {
             }
         }
         // Keep a just-passed/ambiguous turn as a blocker while traversing it.
+        // Buffer repeated later observations on the same live selection, but
+        // never turn an unconfirmed distant first point into a control source.
         self.points.retain(|p| {
-            fresh(now, p.stamp, if p.near { ROUTE_AGE } else { DIRECT_AGE })
-                && p.moving <= MOVING_AGE
+            fresh(
+                now,
+                p.stamp,
+                if p.near || (p.predecessor.is_some() && p.confirmed()) {
+                    ROUTE_AGE
+                } else {
+                    DIRECT_AGE
+                },
+            ) && p.moving <= MOVING_AGE
                 && p.target >= self.odometer - 20.
         });
-        let p = self.points.first()?;
+        let p = self.points.first_mut()?;
+        // Resolve a provisional link as soon as this point reaches the front.
+        // A direct offer within 45 s must not certify its own predecessor.
+        p.predecessor = p.predecessor.filter(|&stamp| {
+            self.offered.is_some_and(|prior| {
+                prior.stamp == p.stamp
+                    || (prior.stamp == stamp
+                        && prior.confirmed()
+                        && prior.target + 20. < self.odometer)
+            })
+        });
         let remaining = p.target - self.odometer;
-        (!p.ambiguous
-            && fresh(now, p.stamp, ROUTE_AGE)
-            && now.saturating_sub(p.stamp) >= SECOND
-            && (1. ..=225.).contains(&remaining))
-        .then_some((if p.angle < 0. { 1 } else { 2 }, remaining))
+        if p.ambiguous {
+            self.offered = None;
+            return None;
+        }
+        if now.saturating_sub(p.stamp) < SECOND || !(1. ..=CITY_MAX_DISTANCE).contains(&remaining) {
+            return None;
+        }
+        if !p.near && !fresh(now, p.stamp, DIRECT_AGE) && p.predecessor.is_none() {
+            return None;
+        }
+        self.offered = Some(*p);
+        Some((if p.angle < 0. { 1 } else { 2 }, remaining))
     }
 
     fn reset(&mut self) {
@@ -295,12 +343,20 @@ impl SelectedTurn {
             0x4A3 => {
                 let kind = bytes[0] & 7;
                 self.road = Some((kind, stamp));
+                if !matches!(kind, 0 | 5) {
+                    self.offered = None;
+                    self.points.clear();
+                }
                 if self.approach.selection_epoch != 0 && !matches!(kind, 0 | 5) {
                     self.approach.reject();
                 }
             }
             0x4B4 => {
                 self.position = (offset != 8191 && (raw >> 21) & 511 < 510).then_some(stamp);
+                if self.position.is_none() {
+                    self.offered = None;
+                    self.points.clear();
+                }
                 if self.approach.selection_epoch != 0 && self.position.is_none() {
                     self.approach.reject();
                 }
@@ -323,6 +379,7 @@ impl SelectedTurn {
                 }
                 if self.selection.map(|p| p.0) != selected || selected.is_none() {
                     self.points.clear();
+                    self.offered = None;
                 }
                 self.selection = selected.map(|path| (path, stamp));
             }
@@ -352,6 +409,7 @@ impl SelectedTurn {
                     self.approach.reject();
                     self.selection = None;
                     self.points.clear();
+                    self.offered = None;
                     return;
                 }
                 let angle = f64::from(bytes[5] as i8) * 1.40625;
@@ -379,11 +437,35 @@ impl SelectedTurn {
                     .find(|p| (p.target - target).abs() < 15.)
                 {
                     point.near |= offset <= 450;
+                    if (point.angle - angle).abs() <= APPROACH_ANGLE_TOLERANCE {
+                        point.last_seen = point.last_seen.max(stamp);
+                    } else {
+                        point.predecessor = None;
+                    }
                     point.ambiguous |= point.angle.signum() != angle.signum();
                     return;
                 }
+                let predecessor = self
+                    .points
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|p| p.target < target)
+                    .or(self.offered)
+                    .filter(|p| {
+                        // Record order at first sight. The prior turn may only
+                        // be confirmed on approach, after this burst. Promotion
+                        // still requires that confirmed turn to have been offered.
+                        self.approach.route.includes(p.stamp)
+                            && !p.ambiguous
+                            && p.stamp < stamp
+                            && target - p.target >= FOLLOWUP_GAP
+                    })
+                    .map(|p| p.stamp);
                 let mut point = Point {
                     moving: 0,
+                    predecessor,
+                    last_seen: stamp,
                     near: offset <= 450,
                     target,
                     angle,
@@ -569,7 +651,7 @@ mod tests {
         assert_eq!(evidence.last_seen, LAST * MS);
         assert_eq!(evidence.initial_distance, 1058);
         assert_eq!(evidence.selection_stamp, 42_500 * MS);
-        assert!((1. ..=225.).contains(&evidence.distance));
+        assert!((1. ..=CITY_MAX_DISTANCE).contains(&evidence.distance));
         continue_driving(&mut decoder, 65_000, 20., false);
         assert!(matches!(
             decoder.approach.progress,
@@ -668,5 +750,76 @@ mod tests {
         drive(&mut decoder, 361_500, 0., vec![city(-65, 1058)]);
         continue_driving(&mut decoder, 415_000, 16., true);
         assert!(decoder.approach_evidence(0).is_none());
+    }
+
+    #[test]
+    fn repeated_distant_followups_survive_45_seconds_only_on_the_same_live_selection() {
+        for offset in [451, 866, 2000] {
+            let mut d = start(city(63, 187), city(63, 187), 80);
+            drive(&mut d, 1800, 0., vec![city(52, offset)]);
+            drive(&mut d, 1890, 0., vec![city(52, offset)]);
+            // An early stop exercises the old 45 s wall-clock cutoff even at 451 m.
+            continue_driving(&mut d, 48_000, 0., false);
+            assert_eq!(d.points.len(), 2);
+            let target_ms = 48_000 + u64::from(offset - 300) * 50;
+            continue_driving(&mut d, target_ms - 1, 20., false);
+            assert_ne!(d.offered.map(|p| p.stamp), Some(1800 * MS));
+            // The 20 m guard for the previous turn takes priority.
+            let at = target_ms.max(58_400);
+            continue_driving(&mut d, at, 20., false);
+            assert_eq!(d.candidate_stamp(), 1800 * MS);
+            assert!(d.buffered_followup());
+            assert_eq!(drive(&mut d, at + 1, 20., vec![]), Some(2));
+            assert!(d.approach_evidence(0).is_none());
+        }
+    }
+
+    #[test]
+    fn a_single_predecessor_cannot_extend_an_early_direct_offer() {
+        let mut d = SelectedTurn::default();
+        d.set_approach_route(Route::Active(1100 * MS));
+        drive(&mut d, 1100, 0., vec![frame(0x4B9, ACTIVE)]);
+        drive(&mut d, 1300, 0., vec![city(63, 187)]);
+        drive(&mut d, 1500, 0., vec![city(52, 866)]);
+        drive(&mut d, 1600, 0., vec![city(52, 866)]);
+        continue_driving(&mut d, 30_000, 20., true);
+        assert_eq!(drive(&mut d, 30_100, 0., vec![]), Some(2));
+        continue_driving(&mut d, 47_000, 0., true);
+        assert_eq!(drive(&mut d, 47_100, 0., vec![]), None);
+    }
+
+    #[test]
+    fn third_buffered_turn_requires_an_unbroken_chain_and_keeps_its_own_timestamp() {
+        let mut d = start(city(63, 187), city(63, 187), 80);
+        for (at, offset) in [(1800, 866), (2000, 1410)] {
+            drive(&mut d, at, 0., vec![city(52, offset)]);
+            drive(&mut d, at + 90, 0., vec![city(52, offset)]);
+        }
+        continue_driving(&mut d, 62_090, 10., false);
+        assert_eq!(drive(&mut d, 62_100, 10., vec![]), Some(2));
+        assert_eq!(d.candidate_stamp(), 1800 * MS);
+        continue_driving(&mut d, 113_090, 10., false);
+        assert_eq!(drive(&mut d, 113_100, 10., vec![]), Some(2));
+        assert_eq!(d.candidate_stamp(), 2000 * MS);
+    }
+
+    #[test]
+    fn stale_ambiguous_invalid_or_reselected_866m_turns_never_promote() {
+        for veto in [
+            vec![city(-52, 866)],
+            vec![city(60, 905)],
+            vec![frame(0x4BF, 0xA9 << 24 | PATH | 866)],
+            vec![frame(0x4B9, PATH | 2 << 22)],
+            vec![frame(0x4B9, 9 << 13 | 1 << 22)],
+            vec![frame(0x4B4, 8191), frame(0x4B4, 1)],
+            vec![frame(0x4A3, 2), frame(0x4A3, 0)],
+        ] {
+            let mut d = start(city(63, 187), city(63, 187), 80);
+            drive(&mut d, 1800, 0., vec![city(52, 866)]);
+            drive(&mut d, 1890, 0., vec![city(52, 866)]);
+            drive(&mut d, 2100, 0., veto);
+            continue_driving(&mut d, 62_000, 10., true);
+            assert_eq!(drive(&mut d, 62_100, 10., vec![]), None);
+        }
     }
 }

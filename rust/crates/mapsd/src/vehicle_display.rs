@@ -1,5 +1,5 @@
-//! The car's checked 0x374 feed can locate the web map even before it
-//! supplies a course. Nothing in this module feeds navd or the model.
+//! The checked 0x374 fix can locate the web map before it supplies a course.
+//! Model tracking may reuse the fix, never the display's held pose or path.
 use super::{
     car_state, display, display_target_from_car, Motion, NavigationPosition, Position, Target,
 };

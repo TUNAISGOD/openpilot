@@ -74,7 +74,7 @@ impl TurnLog {
                 };
                 let cause = (!shown.confirmed).then(|| {
                     if shown.city
-                        && shown.distance > 225.
+                        && shown.distance > openpilot_navd::stock_turn::CITY_MAX_DISTANCE
                         && !guide.connectable
                         && !matches!(status, "hold" | "tiles")
                     {

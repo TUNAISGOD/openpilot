@@ -4,11 +4,12 @@ use crate::{
     renderer::{mercator, Position},
     vector_tile::HighwayRoad,
 };
-use openpilot_navd::stock_turn::{DISTANCE_TOLERANCE, MAX_DISTANCE};
+use openpilot_navd::stock_turn::{CITY_MAX_DISTANCE, DISTANCE_TOLERANCE, RAMP_MAX_DISTANCE};
 use std::collections::HashMap;
 
 const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
-const GRAPH_RADIUS: f64 = 400.;
+const MIN_GRAPH_RADIUS: f64 = 400.;
+const MERGE_TAIL: f64 = 45.;
 const DISPLAY_GRAPH_RADIUS: f64 = 550.;
 const SNAP: f64 = 2.5;
 const MIN_EDGE_LENGTH: f64 = 0.25;
@@ -34,6 +35,15 @@ pub(crate) const DISPLAY_MATCH_DEGREES: f64 = 40.;
 pub struct DisplayPath {
     pub points: Vec<[f64; 2]>,
     pub turn: Option<[f64; 2]>,
+}
+
+/// Only produced from a successful model match, never from display guidance.
+pub struct ControlRoute {
+    pub path: DisplayPath,
+    pub(crate) ramp: Option<RampGeometry>,
+    pub(crate) merge_index: Option<usize>,
+    // Only set while the tile worker is filling this verified fork's graph.
+    pub(crate) pending_ramp: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,12 +125,28 @@ impl Exit {
             && route_state == 1
             && junction_type == 1
             && matches!(side, 1 | 2)
-            && (1. ..=MAX_DISTANCE).contains(&distance))
+            && (1. ..=RAMP_MAX_DISTANCE).contains(&distance))
         .then_some(Self {
             side,
             distance,
             city_turn: false,
         })
+    }
+
+    pub(crate) fn match_radius(self) -> f64 {
+        MIN_GRAPH_RADIUS.max(self.distance + DISTANCE_TOLERANCE + DISPLAY_TURN_TAIL)
+    }
+
+    // Center on the actual fork. Include the mapped join and room for
+    // nearby competing roads even at the end of the longest connector.
+    pub(crate) const RAMP_RADIUS: f64 = RAMP_TAIL + MERGE_TAIL + DISTANCE_TOLERANCE;
+
+    pub(crate) fn graph_radius(self) -> f64 {
+        if self.city_turn {
+            self.match_radius()
+        } else {
+            self.distance + DISTANCE_TOLERANCE + Self::RAMP_RADIUS
+        }
     }
 
     pub(crate) fn is_city(self) -> bool {
@@ -136,7 +162,7 @@ impl Exit {
     }
 
     pub fn city_turn(side: u8, distance: f64) -> Option<Self> {
-        (matches!(side, 1 | 2) && (1. ..=MAX_DISTANCE).contains(&distance)).then_some(Self {
+        (matches!(side, 1 | 2) && (1. ..=CITY_MAX_DISTANCE).contains(&distance)).then_some(Self {
             side,
             distance,
             city_turn: true,
@@ -188,7 +214,7 @@ impl DisplayRequest {
                         <= self
                             .horizon
                             .min(if turn.city_turn || self.stop_at_junction {
-                                MAX_DISTANCE
+                                CITY_MAX_DISTANCE
                             } else {
                                 DISPLAY_EXIT_DISTANCE
                             })
@@ -602,7 +628,7 @@ impl Graph {
         };
         let direction = if exit.side == 1 { -1. } else { 1. };
         let mut visited = vec![previous, current];
-        for _ in 0..if long_tail { 512 } else { 150 } {
+        for _ in 0..512 {
             if traveled >= required && branch.is_some() {
                 if long_tail && traveled > required {
                     let end = points.pop()?;
@@ -770,6 +796,9 @@ impl Graph {
                         && !self.directed_highway(current, next, HighwayRoad::Mainline);
                     branch = Some(point);
                     branch_at = traveled;
+                    if !long_tail && exit.city_turn {
+                        required = required.max(traveled + crate::stock_display::CITY_CONTROL_TAIL);
+                    }
                     if long_tail {
                         required = traveled
                             + if guided && exit.city_turn {
@@ -961,7 +990,7 @@ impl Graph {
                 && matches!(turn.side, 1 | 2)
                 && turn.distance
                     <= if turn.city_turn || request.stop_at_junction {
-                        MAX_DISTANCE
+                        CITY_MAX_DISTANCE
                     } else {
                         DISPLAY_EXIT_DISTANCE
                     }
@@ -1168,6 +1197,85 @@ fn straight(choices: &mut [(f64, usize)]) -> Option<usize> {
 }
 
 impl Graph {
+    // Extend a verified connector only across a single directed join.
+    // Stop before a fork, a change of road class, a sharp bend or a loop.
+    fn extend_merge(&self, path: &mut DisplayPath) {
+        let Some(mut at) = self
+            .nodes
+            .iter()
+            .position(|(p, _)| Some(p) == path.points.last())
+        else {
+            return;
+        };
+        let mut remaining = MERGE_TAIL;
+        while remaining > 0. {
+            let [next] = self.nodes[at].1.as_slice() else {
+                break;
+            };
+            let start = self.nodes[at].0;
+            let end = self.nodes[*next].0;
+            if !self.directed_highway(at, *next, HighwayRoad::Mainline)
+                || path.points.contains(&end)
+                || turn(
+                    bearing(path.points[path.points.len() - 2], start),
+                    self.outgoing_bearing(at, *next),
+                )
+                .abs()
+                    > 35.
+            {
+                break;
+            }
+            let length = distance(start, end);
+            if length > remaining {
+                path.points.push(std::array::from_fn(|i| {
+                    start[i] + (end[i] - start[i]) * remaining / length
+                }));
+                break;
+            }
+            path.points.push(end);
+            at = *next;
+            remaining -= length;
+        }
+    }
+
+    fn control_route(&self, heading: f64, exit: Exit) -> Result<ControlRoute, MatchFailure> {
+        let path = self.model_path(heading, exit)?;
+        let mut route = ControlRoute {
+            path,
+            ramp: None,
+            merge_index: None,
+            pending_ramp: None,
+        };
+        if exit.city_turn {
+            return Ok(route);
+        }
+        let points = &route.path.points;
+        let Some(branch) = points.iter().position(|p| Some(*p) == route.path.turn) else {
+            return Ok(route);
+        };
+        let node = |p: &Point| self.nodes.iter().position(|(q, _)| q == p);
+        let Some((at, to)) = node(&points[branch]).zip(points.get(branch + 1).and_then(node))
+        else {
+            return Ok(route);
+        };
+        // The snapped start is not necessarily a graph vertex.
+        let incoming = points[..branch].iter().rev().find_map(node);
+        if !incoming.is_some_and(|from| self.is_ramp_fork(from, at, to)) {
+            return Ok(route);
+        }
+        route.path.points.truncate(branch + 2);
+        let (mut path, ramp) = self
+            .ramp_geometry(route.path)
+            .ok_or(MatchFailure::RoadContinuation)?;
+        if ramp.merge {
+            route.merge_index = Some(path.points.len() - 1);
+            self.extend_merge(&mut path);
+        }
+        route.path = path;
+        route.ramp = Some(ramp);
+        Ok(route)
+    }
+
     fn model_path(&self, heading: f64, exit: Exit) -> Result<DisplayPath, MatchFailure> {
         let start = self
             .display_start(heading)
@@ -1178,15 +1286,49 @@ impl Graph {
     }
 }
 
+impl ControlRoute {
+    // MVT lines can cross the edge of the queried graph. Do not interpret
+    // such an endpoint as a join, or follow it into unchecked surroundings.
+    fn limit_ramp(&mut self, radius: f64) {
+        let Some(ramp) = &mut self.ramp else { return };
+        let limit = radius - DISTANCE_TOLERANCE;
+        let points = &mut self.path.points;
+        let Some(i) = (2..points.len()).find(|&i| distance([0., 0.], points[i]) > limit) else {
+            return;
+        };
+        if let Some(join) = self.merge_index.take() {
+            ramp.merge = false;
+            points.truncate(join + 1);
+            if i > join {
+                return;
+            }
+        }
+        let (start, end) = (points[i - 1], points[i]);
+        let remaining = (limit - distance([0., 0.], start)).max(0.);
+        let fraction = remaining / distance(start, end);
+        points[i] = std::array::from_fn(|a| start[a] + fraction * (end[a] - start[a]));
+        points.truncate(i + 1);
+    }
+}
+
 pub(crate) fn synthesize(
     position: Position,
     exit: Exit,
     edges: impl Iterator<Item = RoadEdge>,
-) -> Result<DisplayPath, MatchFailure> {
-    with_local_graph(position, edges, GRAPH_RADIUS, |graph, geographic| {
-        graph
-            .model_path(position.bearing, exit)
-            .map(|path| geographic_path(path, geographic))
+    radius: f64,
+) -> Result<ControlRoute, MatchFailure> {
+    with_local_graph(position, edges, radius, |graph, geographic| {
+        let mut route = graph.control_route(position.bearing, exit)?;
+        if radius < exit.graph_radius() {
+            route.limit_ramp(radius);
+        }
+        route.path = geographic_path(route.path, geographic);
+        if let Some(ramp) = &mut route.ramp {
+            for segment in &mut ramp.alternatives {
+                *segment = segment.map(geographic);
+            }
+        }
+        Ok(route)
     })
     .unwrap_or(Err(MatchFailure::RoadPosition))
 }
@@ -1789,7 +1931,7 @@ mod tests {
             (true, 1, 1, 0, 50.),
             (true, 1, 1, 2, 0.),
             (true, 1, 1, 2, f64::NAN),
-            (true, 1, 1, 2, 226.),
+            (true, 1, 1, 2, 451.),
         ] {
             assert!(Exit::selected(active, state, kind, side, distance).is_none());
         }
@@ -2021,5 +2163,107 @@ mod tests {
         let matched = graph.trace_display(0., first, true).unwrap();
         assert_eq!(matched.turn, Some([0., 85.]));
         assert_eq!(matched.points.last(), Some(&[-30., 85.]));
+    }
+
+    #[test]
+    fn window_covers_the_tail_and_bypasses_only_unrelated_side_streets() {
+        let mut g = Graph::default();
+        for (from, to) in [(-25., 100.), (100., 200.), (200., 300.), (300., 520.)] {
+            g.edge([0., from], [0., to], 0, 1);
+        }
+        for y in [100., 200., 300.] {
+            g.edge([0., y], [600., y], 0, 1);
+        }
+        let city = Exit::city_turn(2, 300.).unwrap();
+        assert!(Exit::city_turn(2, 300.1).is_none());
+        let request = DisplayRequest {
+            horizon: 1000.,
+            turn: Some(city),
+            connectable: true,
+            stop_at_junction: false,
+        };
+        assert_eq!(request.connection_radius(), 420.);
+        assert!(request.radius() >= 830.);
+        assert!(city.match_radius() >= request.connection_radius());
+        let route = g.model_path(0., city).unwrap();
+        assert_eq!(route.turn, Some([0., 300.]));
+        assert!(route
+            .points
+            .iter()
+            .filter(|p| p[1] < 300.)
+            .all(|p| p[0] == 0.));
+        assert_eq!(g.trace_display(0., request, true).unwrap().turn, route.turn);
+        let exit = Exit::selected(true, 1, 1, 2, 450.).unwrap();
+        assert!(exit.graph_radius() >= 1525.);
+        assert!(Exit::selected(true, 1, 1, 2, 450.1).is_none());
+        let exit_request = DisplayRequest {
+            turn: Exit::display(2, 1000., false),
+            ..request
+        };
+        assert_eq!(exit_request.connection_radius(), 1120.);
+        let outside = DisplayRequest {
+            turn: Exit::display(2, 1001., false),
+            horizon: 2000.,
+            ..request
+        };
+        assert_eq!(outside.connection_radius(), 0.);
+
+        let mut competing = Graph::default();
+        for (from, to) in [
+            (-25., 100.),
+            (100., 200.),
+            (200., 282.),
+            (282., 300.),
+            (300., 520.),
+        ] {
+            competing.edge([0., from], [0., to], 0, 1);
+            competing.edge([0., to], [600., to], 0, 1);
+        }
+        assert_eq!(
+            competing.model_path(0., city).err(),
+            Some(MatchFailure::CompetingJunction)
+        );
+    }
+
+    #[test]
+    fn short_edges_do_not_truncate_the_450m_exit_or_its_verified_tail() {
+        let mut graph = Graph::default();
+        graph.road([0., -20.], [0., 10.], 0, 1, HighwayRoad::Mainline);
+        // Start on an unambiguous edge, then traverse 160 short MVT edges.
+        for i in 0..160 {
+            let y = 10. + f64::from(i) * 2.75;
+            graph.road([0., y], [0., y + 2.75], 0, 1, HighwayRoad::Mainline);
+        }
+        graph.road([0., 450.], [0., 600.], 0, 1, HighwayRoad::Mainline);
+        graph.road([0., 450.], [60., 530.], 0, 1, HighwayRoad::Connector);
+        let route = graph
+            .control_route(0., Exit::selected(true, 1, 1, 2, 450.).unwrap())
+            .unwrap();
+        assert_eq!(route.path.turn, Some([0., 450.]));
+        assert!(route.path.points.len() > 160);
+        assert_eq!(route.path.points.last(), Some(&[60., 530.]));
+    }
+
+    #[test]
+    fn control_follows_the_selected_450m_exit_to_a_directed_merge_plus_45m_only() {
+        let mut graph = Graph::default();
+        for (a, b) in [(-25., 450.), (450., 650.), (650., 680.), (680., 850.)] {
+            graph.road([0., a], [0., b], 0, 1, HighwayRoad::Mainline);
+        }
+        for (from, to) in [
+            ([0., 450.], [28., 500.]),
+            ([28., 500.], [24., 565.]),
+            ([24., 565.], [0., 650.]),
+        ] {
+            graph.road(from, to, 0, 1, HighwayRoad::Connector);
+        }
+        let exit = Exit::selected(true, 1, 1, 2, 450.).unwrap();
+        let route = graph.control_route(0., exit).unwrap();
+        assert!(route.ramp.unwrap().merge);
+        assert_eq!(route.path.points[route.merge_index.unwrap()], [0., 650.]);
+        assert_eq!(route.path.points.last(), Some(&[0., 695.]));
+        graph.road([0., 680.], [50., 775.], 0, 1, HighwayRoad::Connector);
+        let cut = graph.control_route(0., exit).unwrap();
+        assert_eq!(cut.path.points.last(), Some(&[0., 680.]));
     }
 }

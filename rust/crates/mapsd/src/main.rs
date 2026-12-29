@@ -643,7 +643,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut diagnostic = stock_diagnostic::Diagnostic::default();
     let mut refresh = stock_refresh::Refresh::default();
     let mut match_retry = MapRetry::default();
-    let mut control_path: Option<ControlPath> = None;
+    let mut control_path: Option<stock_refresh::Tracking> = None;
     let mut approach = approach::Matcher::default();
     let mut approach_retry = MapRetry::default();
     let mut rejected_turn: Option<Turn> = None;
@@ -667,7 +667,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vehicle_display = VehicleDisplay::default();
                 map_retry = MapRetry::default();
                 next_render = 0.;
-                control_path = None;
+                if control_path.take().is_some() {
+                    send_match(&mut publisher, now, None);
+                }
                 refresh.reset_match();
                 match_retry = MapRetry::default();
                 approach = approach::Matcher::default();
@@ -835,21 +837,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fix.filter(|_| !position.held)
                 .or_else(|| stock_input.and_then(|car| vehicle_display::vehicle_fix(car, now))),
         );
-        let current = candidate.and_then(|candidate| {
-            let moving = motion.or_else(|| {
-                city_fix
-                    .filter(|f| candidate.turn.city && f.speed < MIN_SPEED)
-                    .map(|f| Motion {
-                        pose: Position {
-                            longitude: f.longitude,
-                            latitude: f.latitude,
-                            bearing: f.bearing,
-                        },
-                        speed: f.speed,
-                    })
-            });
-            moving.map(|m| (m, candidate))
+        let control_motion = motion.or_else(|| {
+            let city = candidate.is_some_and(|c| c.turn.city)
+                || control_path.as_ref().is_some_and(|p| p.path.turn.city);
+            city_fix
+                .filter(|f| city && f.speed < MIN_SPEED)
+                .map(|f| Motion {
+                    pose: Position {
+                        longitude: f.longitude,
+                        latitude: f.latitude,
+                        bearing: f.bearing,
+                    },
+                    speed: f.speed,
+                })
         });
+        let current = control_motion.zip(candidate);
         let observation = if current.is_none()
             && wanted
             && stock_allowed
@@ -874,42 +876,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             observation,
             approach_retry.ready(now) && map_retry.ready(now),
         );
-        let offered = current.map(|(_, c)| c.turn).or(approach_turn);
-        // Withdraw the last turn before a potentially blocking tile lookup.
-        // Different turns can arrive in consecutive updates without an idle tick.
-        if refresh.withdraw(offered.filter(|_| model_stock_available), out) {
+        let mut observation_reason = None;
+        if let Some(tracked) = control_path.as_mut() {
+            let turn = tracked.path.turn;
+            let was_locked = tracked.locked();
+            if !stock_input.is_some_and(|car| {
+                tracked.follow(
+                    car,
+                    candidate,
+                    control_motion,
+                    vehicle_display::vehicle_fix(car, now),
+                    now,
+                )
+            }) {
+                if was_locked
+                    || candidate.is_some_and(|c| c.turn == turn) && control_motion.is_some()
+                {
+                    rejected_turn = Some(turn);
+                }
+                control_path = None;
+                refresh.lost_match(turn);
+                send_match(&mut publisher, now, None);
+            }
+        }
+        // Withdraw before a blocking lookup unless the old path is still
+        // independently valid. A matched handover replaces it atomically.
+        let owner = control_path.as_ref().map(|p| p.path.turn).or(approach_turn);
+        if refresh.withdraw(owner, out) {
             next_render = 0.;
             next_preview = 0.;
         }
-        if control_path
-            .as_ref()
-            .is_some_and(|path| Some(path.turn) != current.map(|(_, c)| c.turn))
-        {
-            control_path = None;
-            send_match(&mut publisher, now, None);
-        }
-        let mut observation_reason = None;
-        let mut had_match = control_path.is_some();
         if let Some((motion, candidate)) = current {
-            if control_path
+            let acquire = control_path
                 .as_ref()
-                .is_some_and(|path| path.turn == candidate.turn && path.distance(motion).is_none())
-            {
-                rejected_turn = Some(candidate.turn);
-                control_path = None;
-            }
-            if rejected_turn != Some(candidate.turn)
+                .is_none_or(|old| old.path.turn != candidate.turn && old.path.passed());
+            let extend = control_path
+                .as_ref()
+                .filter(|p| !p.locked())
+                .and_then(|p| p.path.pending_extension(candidate.turn));
+            if (acquire || extend.is_some())
+                && rejected_turn != Some(candidate.turn)
                 && match_retry.ready(now)
                 && refresh.lookup_due(candidate.turn, now)
             {
                 let exit = exit_for(candidate).expect("validated stock candidate");
-                control_path = match renderer.diagnose_stock_route(&mut tiles, motion.pose, exit) {
+                let lookup = if let Some(fork) = extend {
+                    let result = renderer.extend_stock_control(&mut tiles, motion.pose, exit, fork);
+                    // Only an outstanding worker job warrants another lookup.
+                    // A complete graph can also end at the same toll fork.
+                    if !matches!(result, Err(Error::Pending)) {
+                        if let Some(old) = &mut control_path {
+                            old.path.finish_extension();
+                        }
+                    }
+                    result
+                } else {
+                    renderer.diagnose_stock_control(&mut tiles, motion.pose, exit)
+                };
+                let next = match lookup {
                     Ok(path) => {
                         match_retry = MapRetry::default();
                         match path {
-                            Ok(path) => {
+                            Ok(route) => {
                                 observation_reason = Some("stock_path_invalid");
-                                ControlPath::new(path, motion, candidate)
+                                ControlPath::from_route(route, motion, candidate).and_then(|path| {
+                                    stock_refresh::Tracking::new(
+                                        path,
+                                        candidate,
+                                        motion,
+                                        stock_input?,
+                                        now,
+                                    )
+                                })
                             }
                             Err(failure) => {
                                 observation_reason = Some(stock_diagnostic::rejection(failure));
@@ -921,6 +959,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         observation_reason = Some("stock_tile_retry");
                         None
                     }
+                    Err(_) if extend.is_some() => None,
                     Err(error) => {
                         observation_reason = Some("stock_tile_error");
                         retry_tiles(&mut match_retry, &error, &mut renderer, &mut tiles, &config);
@@ -929,47 +968,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if monotonic() - now >= 0.5 {
                     observation_reason = Some("stock_timeout");
-                    control_path = None;
-                }
-                let matched = control_path
+                } else if control_path
                     .as_ref()
-                    .and_then(|path| path.distance(motion))
-                    .map(|distance| (candidate, distance));
-                // Stamp the observation, not the end of the lookup.
-                let control = matched.filter(|_| {
-                    motion.speed >= MIN_SPEED
-                        && stock_input.is_some_and(|car| {
-                            !car.get_standstill()
-                                && !car.get_gas_pressed()
-                                && !car.get_brake_pressed()
-                        })
-                });
-                send_match(&mut publisher, now, control);
-                had_match = false;
+                    .is_none_or(|old| next.as_ref().is_some_and(|p| p.can_replace(old)))
+                {
+                    control_path = next;
+                }
             }
-        } else {
-            control_path = None;
         }
-        if had_match && control_path.is_none() {
-            send_match(&mut publisher, now, None);
+        if let Some(tracked) = control_path.as_ref() {
+            let control = tracked.junction.filter(|_| {
+                tracked.motion.speed >= MIN_SPEED
+                    && stock_input.is_some_and(|car| {
+                        !car.get_standstill() && !car.get_gas_pressed() && !car.get_brake_pressed()
+                    })
+            });
+            if refresh.junction_due(tracked.path.turn, control.is_some(), now) {
+                send_match(&mut publisher, now, control);
+            }
         }
         let stock = control_path
             .as_ref()
-            .zip(current)
-            .filter(|(path, (motion, candidate))| {
-                if !model_stock_available || !(wanted || panel_style.is_some()) {
-                    return false;
-                }
-                // Retain the model's tighter pre-existing match window where it
-                // was narrower than the new 30 m junction validation.
-                let window = if candidate.turn.city {
-                    (candidate.distance * 0.10).clamp(10., 22.)
-                } else {
-                    (candidate.distance * 0.20).clamp(15., 30.)
-                };
-                path.distance(*motion)
-                    .is_some_and(|distance| (distance - candidate.distance).abs() <= window)
-            });
+            .filter(|tracked| (wanted || panel_style.is_some()) && tracked.renderable());
+        let offered = stock.map(|p| p.path.turn).or(approach_turn);
         if let Some((_, candidate)) = current {
             if control_path.is_some() {
                 observation_reason =
@@ -1021,7 +1042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "approach_unmatched" => "stock_path_invalid",
                 reason => reason,
             });
-        } else if current.is_none() && hint.is_none() {
+        } else if current.is_none() && hint.is_none() && stock.is_none() {
             observation_reason = Some(if tracker.is_some() {
                 if fix.is_none() {
                     "stock_position"
@@ -1081,9 +1102,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "tiles"
         };
         let aligned;
-        let render_input = if let Some((path, (motion, _))) = stock {
+        let render_input = if let Some(tracked) = stock {
             reason = "route";
-            map_retry.ready(now).then_some((motion.pose, path.points()))
+            map_retry
+                .ready(now)
+                .then_some((tracked.motion.pose, tracked.path.points()))
         } else if let Some((pose, points)) = approach_map {
             Some((pose, points))
         } else if ready && map_retry.ready(now) {

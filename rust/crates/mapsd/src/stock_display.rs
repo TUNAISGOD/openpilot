@@ -4,7 +4,7 @@ use crate::{
     renderer::Position,
     route::cumulative_distance,
     stock_route::{
-        DisplayPath, DisplayRequest, Exit, GuidanceMatch, MatchFailure, RampGeometry,
+        ControlRoute, DisplayPath, DisplayRequest, Exit, GuidanceMatch, MatchFailure, RampGeometry,
         DISPLAY_MATCH_DEGREES, DISPLAY_MATCH_METERS,
     },
     Error,
@@ -20,6 +20,9 @@ const DEVIATION_MAX_SAMPLE_GAP: f64 = 1.5;
 const DEVIATION_RELEASE_SECONDS: f64 = 20.;
 const HEADING_MIN_SPEED: f64 = 3.;
 const PROJECTION_TOLERANCE: f64 = 3.;
+// Allow for snapping to the incoming leg while traversing the corner.
+// Never project past the end of the verified polyline.
+pub(crate) const CITY_CONTROL_TAIL: f64 = HOLD_METERS + PROJECTION_TOLERANCE;
 const TURN_PASS_METERS: f64 = 3.;
 const TURN_APPROACH_METERS: f64 = 20.;
 const TURN_EXIT_DEGREES: f64 = 20.;
@@ -194,6 +197,11 @@ impl Path {
     }
 
     fn on_turn_approach(&self, pose: Position) -> Option<(f64, bool)> {
+        let (ahead, lateral, heading) = self.approach_offsets(pose)?;
+        Some((ahead, lateral <= 5. && heading.abs() < 12.))
+    }
+
+    fn approach_offsets(&self, pose: Position) -> Option<(f64, f64, f64)> {
         let branch = self.geometry.turn?;
         let index = self
             .geometry
@@ -220,7 +228,7 @@ impl Path {
         let lateral = (x * north - y * east).abs() / length;
         let approach_bearing = (-east).atan2(-north).to_degrees();
         let heading_error = (pose.bearing - approach_bearing + 180.).rem_euclid(360.) - 180.;
-        Some((forward, lateral <= 5. && heading_error.abs() < 12.))
+        Some((forward, lateral, heading_error))
     }
 
     fn project(&self, pose: Position) -> Option<Projection> {
@@ -300,6 +308,12 @@ fn local_projection(pose: Position, [start, end]: &[[f64; 2]; 2]) -> Option<(f64
 pub struct ControlPath {
     pub turn: Turn,
     path: Path,
+    merge_at: Option<f64>,
+    last_sample: Option<f64>,
+    furthest: f64,
+    ramp_confirmed: bool,
+    pending_ramp: Option<[f64; 2]>,
+    corrected_passage: bool,
 }
 
 impl ControlPath {
@@ -307,17 +321,178 @@ impl ControlPath {
         let path = Path::new(geometry, motion, None)?;
         let matched = Self {
             turn: candidate.turn,
+            furthest: path.initial_progress,
             path,
+            merge_at: None,
+            last_sample: None,
+            ramp_confirmed: false,
+            pending_ramp: None,
+            corrected_passage: false,
         };
         let distance = matched.distance(motion)?;
         candidate.remaining(candidate.turn, distance, candidate.distance)?;
         Some(matched)
     }
 
+    pub fn from_route(route: ControlRoute, motion: Motion, candidate: Candidate) -> Option<Self> {
+        let mut matched = Self::new(route.path, motion, candidate)?;
+        matched.merge_at = route.merge_index.map(|i| matched.path.distances[i]);
+        matched.pending_ramp = route.pending_ramp;
+        matched.path.ramp = route.ramp.map(Arc::new);
+        Some(matched)
+    }
+
+    pub fn pending_extension(&self, turn: Turn) -> Option<[f64; 2]> {
+        if turn == self.turn && !turn.city && !self.passed() {
+            self.pending_ramp
+        } else {
+            None
+        }
+    }
+
+    pub fn finish_extension(&mut self) {
+        self.pending_ramp = None;
+    }
+
+    pub fn extends_ramp(&self, previous: &Self) -> bool {
+        let Some((a, b)) = self.path.geometry.turn.zip(previous.path.geometry.turn) else {
+            return false;
+        };
+        let tail = |p: &Self| {
+            p.path.distances.last().copied().unwrap_or_default()
+                - p.path.turn_at.unwrap_or_default()
+        };
+        self.turn == previous.turn
+            && self.path.ramp.is_some()
+            && (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
+            && tail(self) > tail(previous) + 1.
+    }
+
+    // Initial matching and the independent distant approach do not inherit
+    // any relaxation from an already tracked turn.
     pub fn distance(&self, motion: Motion) -> Option<f64> {
         let projection = self.path.project(motion.pose)?;
         let distance = self.path.turn_at? - projection.progress;
         (!projection.deviating(motion.speed) && distance >= MIN_DISTANCE).then_some(distance)
+    }
+
+    pub fn passed(&self) -> bool {
+        self.path.passed_at.is_some()
+    }
+
+    pub fn near_turn(&self) -> bool {
+        self.path
+            .turn_at
+            .is_some_and(|turn| (turn - self.furthest).abs() <= TURN_APPROACH_METERS)
+    }
+
+    // A 90-degree bend can place the instantaneous course more than 40
+    // degrees from BOTH legs. Accept only the signed arc of this exact turn.
+    fn corner_course(&self, heading: f64) -> Option<bool> {
+        let turn = self.path.turn_at?;
+        let branch = self.path.geometry.turn?;
+        let coords = &self.path.geometry.points;
+        let before = self
+            .path
+            .distances
+            .partition_point(|&d| d <= turn - 12.)
+            .saturating_sub(1);
+        let after = self
+            .path
+            .distances
+            .partition_point(|&d| d < turn + 12.)
+            .min(coords.len() - 1);
+        let bearing = |a: [f64; 2], b: [f64; 2]| {
+            let east =
+                ((b[0] - a[0] + 180.).rem_euclid(360.) - 180.) * branch[1].to_radians().cos();
+            east.atan2(b[1] - a[1]).to_degrees()
+        };
+        let inbound = bearing(coords[before], branch);
+        let direction = if self.turn.side == 2 { 1. } else { -1. };
+        let relative = |h: f64| direction * ((h - inbound + 180.).rem_euclid(360.) - 180.);
+        let sweep = relative(bearing(branch, coords[after]));
+        Some((35. ..=135.).contains(&sweep) && (-20. ..=sweep + 20.).contains(&relative(heading)))
+    }
+
+    fn straight_through(&mut self, motion: Motion, now: f64, turn_at: f64) -> bool {
+        // At low speed CityCourse can still hold the entry bearing.
+        if motion.speed < HEADING_MIN_SPEED {
+            return false;
+        }
+        let Some((ahead, lateral, heading)) = self.path.approach_offsets(motion.pose) else {
+            return false;
+        };
+        if ahead <= 6. || lateral > 7.5 || heading.abs() >= 25. {
+            return false;
+        }
+        let toward_turn = if self.turn.side == 2 {
+            heading
+        } else {
+            -heading
+        };
+        if toward_turn < 12. {
+            return true;
+        }
+        // A position correction can jump across the apex a fix before
+        // the course catches up. Only a swing toward the selected turn
+        // may wait for one more fix, and the deadline never slides.
+        if !self.passed() {
+            self.corrected_passage = self.last_sample.is_some_and(|last| {
+                ahead + turn_at - self.furthest
+                    > motion.speed * (now - last) + 2. * PROJECTION_TOLERANCE
+            });
+        }
+        !self.corrected_passage || self.path.passed_at.is_some_and(|passed| now - passed >= 1.)
+    }
+
+    /// Remaining distance on the original model polyline. Passage is latched:
+    /// a later GPS correction must never re-arm the same speed instruction.
+    pub fn advance(&mut self, motion: Motion, now: f64) -> Option<f64> {
+        let projection = self.path.project(motion.pose)?;
+        let turn_at = self.path.turn_at?;
+        let since = projection.progress - turn_at;
+        let corner = self.turn.city && since.abs() <= TURN_APPROACH_METERS;
+        if projection.past_end
+            || projection.lateral > DEVIATION_METERS
+            || !motion.pose.bearing.is_finite()
+            || !motion.speed.is_finite()
+            || self
+                .last_sample
+                .is_some_and(|last| !(0. ..=DEVIATION_MAX_SAMPLE_GAP).contains(&(now - last)))
+            || (projection.heading_disagrees(motion.speed)
+                && !(corner && self.corner_course(motion.pose.bearing)?))
+            || (self.passed() && projection.progress + 5. < self.furthest)
+            || (self.turn.city
+                && (since >= 0. || self.passed())
+                && self.straight_through(motion, now, turn_at))
+        {
+            return None;
+        }
+        self.last_sample = Some(now);
+        self.furthest = self.furthest.max(projection.progress);
+        if since < 0. && !self.passed() {
+            return Some(-since);
+        }
+        let passed = *self.path.passed_at.get_or_insert(now);
+        if self.path.ramp.is_some() {
+            let merge = self
+                .merge_at
+                .is_some_and(|at| projection.progress >= at - TURN_APPROACH_METERS);
+            let unique = !merge && self.path.uniquely_on_ramp(motion.pose, &projection);
+            self.ramp_confirmed |= unique;
+            // At the gore both carriageways can be equally close. By 25 m
+            // require positive connector evidence. Never follow the parallel
+            // mainline or project beyond the first unresolved split.
+            if now - passed >= 90.
+                || (since >= 25. && !merge && !unique)
+                || (merge && !self.ramp_confirmed)
+            {
+                return None;
+            }
+        } else if !self.turn.city || since >= CITY_CONTROL_TAIL || now - passed >= HOLD_SECONDS {
+            return None;
+        }
+        Some(0.)
     }
 
     pub fn points(&self) -> &[[f64; 2]] {
@@ -1710,5 +1885,180 @@ mod tests {
                 }
             );
         }
+    }
+
+    fn control_corner() -> ControlPath {
+        ControlPath::new(
+            DisplayPath {
+                points: vec![point(0., -40.), point(0., 0.), point(110., 0.)],
+                turn: Some(point(0., 0.)),
+            },
+            motion(0., -30., 0.),
+            Candidate {
+                turn: Turn {
+                    city: true,
+                    epoch: 1,
+                    stamp: 2,
+                    side: 2,
+                },
+                distance: 30.,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn corner_course_matches_only_the_selected_sweep_and_preserves_the_30m_tail() {
+        let mut path = control_corner();
+        assert!(path.advance(motion(0., -6.4, 45.), 1.).unwrap() > 6.);
+        assert_eq!(path.advance(motion(0., 0., 45.), 2.), Some(0.));
+        assert_eq!(path.advance(motion(6., 0., 0.), 3.), Some(0.));
+        for (time, x) in [(4., 18.), (5., 30.), (6., 43.)] {
+            assert_eq!(path.advance(motion(x, 0., 90.), time), Some(0.));
+            assert!(path.passed());
+        }
+        assert_eq!(path.advance(motion(49., 0., 90.), 7.), None);
+        for invalid in [
+            motion(0., -25., 45.),
+            motion(0., -8., 180.),
+            motion(0., 0., 270.),
+            motion(0., -6., 315.),
+            motion(25., 0., 270.),
+            motion(25., 14.1, 90.),
+            motion(0., 9., 0.),
+        ] {
+            assert!(control_corner().advance(invalid, 1.).is_none());
+        }
+    }
+
+    #[test]
+    fn control_aborts_a_straight_through_lane_shift_or_gentle_bend() {
+        for pose in [
+            motion(6.5, 7., 5.),
+            motion(2., 7., 22.),
+            motion(-6., 8., 341.),
+        ] {
+            let mut path = control_corner();
+            assert!(path.advance(motion(0., -2., 0.), 1.).is_some());
+            assert_eq!(path.advance(pose, 1.5), None);
+        }
+    }
+
+    #[test]
+    fn a_fix_jump_across_the_apex_can_only_wait_one_second_for_a_turning_course() {
+        let jump = |heading| {
+            let mut path = control_corner();
+            path.advance(motion(0., -3., 0.), 1.).unwrap();
+            let result = path.advance(motion(0., 7., heading), 1.1);
+            (path, result)
+        };
+        assert_eq!(jump(0.).1, None);
+        assert_eq!(jump(341.).1, None);
+        let (mut path, result) = jump(19.);
+        assert_eq!(result, Some(0.));
+        assert_eq!(path.advance(motion(2., 12., 19.), 2.), Some(0.));
+        assert_eq!(path.advance(motion(8., 7., 90.), 2.1), Some(0.));
+        let (mut straight, _) = jump(19.);
+        assert_eq!(straight.advance(motion(2., 12., 19.), 2.1), None);
+    }
+
+    #[test]
+    fn slow_city_turn_with_held_entry_bearing_still_enforces_distance_and_time() {
+        let slow = |x, y| Motion {
+            speed: 2.,
+            ..motion(x, y, 0.)
+        };
+        let mut path = control_corner();
+        assert_eq!(path.advance(slow(6., 7.), 1.), Some(0.));
+        assert_eq!(path.advance(slow(22., 0.), 2.), Some(0.));
+        assert_eq!(
+            path.advance(
+                Motion {
+                    speed: HEADING_MIN_SPEED,
+                    ..slow(22., 0.)
+                },
+                3.
+            ),
+            None
+        );
+        assert_eq!(control_corner().advance(slow(25., 14.1), 1.), None);
+        assert_eq!(control_corner().advance(slow(49., 0.), 1.), None);
+        let mut path = control_corner();
+        for t in 1..=12 {
+            assert_eq!(path.advance(slow(22., 0.), f64::from(t)), Some(0.));
+        }
+        assert_eq!(path.advance(slow(22., 0.), 13.), None);
+    }
+
+    #[test]
+    fn passage_is_one_way_and_has_a_hard_timeout_even_when_stopped() {
+        let mut path = control_corner();
+        assert_eq!(path.advance(motion(1., 0., 90.), 1.), Some(0.));
+        assert_eq!(path.advance(motion(0., -1., 0.), 2.), Some(0.));
+        for t in 3..13 {
+            assert_eq!(path.advance(motion(4., 0., 90.), f64::from(t)), Some(0.));
+        }
+        assert_eq!(path.advance(motion(4., 0., 90.), 13.), None);
+        let mut path = control_corner();
+        path.advance(motion(12., 0., 90.), 1.).unwrap();
+        assert!(path.advance(motion(24., 0., 90.), 2.51).is_none());
+    }
+
+    fn control_ramp() -> ControlPath {
+        let route = ControlRoute {
+            path: DisplayPath {
+                points: vec![
+                    point(0., -60.),
+                    point(0., 0.),
+                    point(30., 60.),
+                    point(30., 180.),
+                    point(30., 225.),
+                ],
+                turn: Some(point(0., 0.)),
+            },
+            ramp: Some(RampGeometry {
+                merge: true,
+                alternatives: vec![[point(0., 0.), point(0., 220.)]],
+            }),
+            merge_index: Some(3),
+            pending_ramp: None,
+        };
+        ControlPath::from_route(
+            route,
+            motion(0., -30., 0.),
+            Candidate {
+                turn: Turn {
+                    city: false,
+                    epoch: 1,
+                    stamp: 2,
+                    side: 2,
+                },
+                distance: 30.,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ramp_needs_positive_connector_evidence_and_stops_after_the_join() {
+        let mut path = control_ramp();
+        for (t, x, y, h) in [(1., 5., 10., 27.), (2., 15., 30., 27.), (3., 25., 50., 27.)] {
+            assert_eq!(path.advance(motion(x, y, h), t), Some(0.));
+        }
+        for (i, y) in (60..=220).step_by(20).enumerate() {
+            assert_eq!(
+                path.advance(motion(30., f64::from(y), 0.), 4. + i as f64),
+                Some(0.)
+            );
+        }
+        assert_eq!(path.advance(motion(30., 224., 0.), 13.), Some(0.));
+        assert!(path.advance(motion(30., 226., 0.), 14.).is_none());
+        assert!(control_ramp().advance(motion(0., 32., 0.), 1.).is_none());
+        assert!(control_ramp().advance(motion(30., 192., 0.), 1.).is_none());
+        let mut path = control_ramp();
+        for t in 1..=90 {
+            assert_eq!(path.advance(motion(30., 80., 0.), f64::from(t)), Some(0.));
+        }
+        assert_eq!(path.advance(motion(30., 80., 0.), 91.), None);
     }
 }

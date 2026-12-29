@@ -1,5 +1,5 @@
 use super::{settings::Settings, speed::current_speed, CarState};
-use openpilot_navd::stock_turn::{Turn, DISTANCE_TOLERANCE, MAX_DISTANCE, MIN_DISTANCE};
+use openpilot_navd::stock_turn::{Turn, DISTANCE_TOLERANCE, MIN_DISTANCE};
 
 const COMFORT_DECEL: f64 = 1.0;
 const MIN_MARGIN: f64 = 8.;
@@ -230,7 +230,8 @@ impl Profile {
         if turn.epoch == 0
             || turn.stamp <= turn.epoch
             || !matches!(turn.side, 1 | 2)
-            || !(MIN_DISTANCE..=MAX_DISTANCE + DISTANCE_TOLERANCE).contains(&junction.distance)
+            || !(MIN_DISTANCE..=turn.max_distance() + DISTANCE_TOLERANCE)
+                .contains(&junction.distance)
         {
             return Err(Invalid);
         }
@@ -1082,5 +1083,47 @@ mod tests {
         assert_eq!(baseline.source, "hda_bump");
         assert_eq!(baseline.source, with_match.source);
         assert_eq!(baseline.desired_speed, with_match.desired_speed);
+    }
+
+    #[test]
+    fn earlier_route_visibility_does_not_move_the_physical_braking_point() {
+        for city in [true, false] {
+            let mut settings = settings();
+            settings.stock_atc_mode = 2;
+            settings.stock_atc_turn_speed = 25.;
+            settings.stock_atc_turn_end = 2.;
+            settings.vehicle_curve_control = true;
+            settings.vehicle_ramp_curve_control = true;
+            let (mut car, mut j) = approaching();
+            car.v_ego = if city { 12. } else { 22. };
+            car.v_cruise = 100.;
+            car.vehicle_navi_curve_route_active = true;
+            car.vehicle_navi_curve_route_state = 1;
+            car.vehicle_navi_curve_road_allowed = true;
+            car.vehicle_navi_junction_type = 1;
+            car.vehicle_navi_junction_side = 2;
+            car.vehicle_navi_frw_info = 1;
+            j.turn.city = city;
+            let mut p = Profile::default();
+            let target: f64 = if city { 25. / 3.6 } else { 60. / 3.6 };
+            let start =
+                (car.v_ego.powi(2) - target.powi(2)) / 2. + target * if city { 2. } else { 3. };
+            // Pass the side streets 100 and 200 m along the same approach.
+            for traveled in [0., 100., 200.] {
+                j.distance = j.turn.max_distance() - traveled;
+                assert!(j.distance > start);
+                assert!(p
+                    .update(&settings, Some((&car, j)), traveled / car.v_ego)
+                    .is_none());
+            }
+            j.distance = start + 0.1;
+            assert!(p.update(&settings, Some((&car, j)), 29.9).is_none());
+            j.distance = start - 0.1;
+            assert_eq!(
+                p.update(&settings, Some((&car, j)), 30.).unwrap().1,
+                if city { "stock_turn" } else { "stock_ramp" }
+            );
+            assert!(p.update(&settings, None, 30.05).is_none());
+        }
     }
 }

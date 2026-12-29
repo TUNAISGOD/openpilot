@@ -9,7 +9,9 @@ use std::{
 
 type Key = (u8, u64, u64);
 type Tile = Result<Option<Vec<u8>>, Error>;
-const CAPACITY: usize = 4;
+// Retain every reply for a ramp batch plus the existing model viewport.
+// Otherwise enqueueing the last tiles can evict the first pending replies.
+const CAPACITY: usize = 4 + openpilot_mapsd::renderer::MAX_RAMP_TILES;
 
 pub(super) struct ModelTiles {
     jobs: SyncSender<(Key, SyncSender<Tile>)>,
@@ -145,6 +147,27 @@ mod tests {
         send.send(Ok(Some(vec![3]))).unwrap();
         assert_eq!(finish(&mut tiles, 3).unwrap(), Some(vec![3]));
         assert_eq!(finish(&mut tiles, 1).unwrap(), Some(vec![1]));
+        assert!(keys.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_cold_ramp_batch_does_not_displace_viewport_or_earlier_ramp_jobs() {
+        let (mut tiles, keys, send) = worker();
+        let count = 4 + openpilot_mapsd::renderer::MAX_RAMP_TILES as u64;
+        for x in 0..count {
+            assert!(matches!(tiles.tile(15, x, 2), Err(Error::Pending)));
+        }
+        assert_eq!(tiles.pending.len(), count as usize);
+        for x in 0..count {
+            assert_eq!(
+                keys.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (15, x, 2)
+            );
+            send.send(Ok(Some(vec![x as u8]))).unwrap();
+        }
+        for x in 0..count {
+            assert_eq!(finish(&mut tiles, x).unwrap(), Some(vec![x as u8]));
+        }
         assert!(keys.try_recv().is_err());
     }
 

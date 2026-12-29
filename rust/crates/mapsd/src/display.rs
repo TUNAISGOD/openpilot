@@ -60,7 +60,11 @@ impl TurnNotice {
         // An OEM stub can arrive long before the first usable junction.
         // A direction is actionable only once matched to the current road.
         if !self.confirmed || !matches!(self.side, 1 | 2) {
-            let window = if self.city { 225. } else { 1000. };
+            let window = if self.city {
+                openpilot_navd::stock_turn::CITY_MAX_DISTANCE
+            } else {
+                1000.
+            };
             return if self.distance > window && matches!(self.side, 1 | 2) {
                 format!("AHEAD {}", self.distance_label())
             } else {

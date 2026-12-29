@@ -7,7 +7,8 @@ use openpilot_cereal::{
 };
 
 pub const DISTANCE_TOLERANCE: f64 = 30.;
-pub const MAX_DISTANCE: f64 = 225.;
+pub const CITY_MAX_DISTANCE: f64 = 300.;
+pub const RAMP_MAX_DISTANCE: f64 = 450.;
 pub const MIN_DISTANCE: f64 = 1.;
 pub const MIN_SPEED: f64 = 3.;
 pub const CITY_AGE_NS: u64 = 360_000_000_000;
@@ -84,6 +85,16 @@ pub fn ramp_distance_conflict(car: car_state::Reader<'_>) -> bool {
         && (point - zone).abs() > DISTANCE_TOLERANCE
 }
 
+impl Turn {
+    pub fn max_distance(self) -> f64 {
+        if self.city {
+            CITY_MAX_DISTANCE
+        } else {
+            RAMP_MAX_DISTANCE
+        }
+    }
+}
+
 impl Candidate {
     pub fn read(car: car_state::Reader<'_>, now_ns: u64) -> Option<Self> {
         let route = car.get_vehicle_navi_display_route();
@@ -109,7 +120,7 @@ impl Candidate {
                 .checked_sub(turn.stamp)
                 .is_none_or(|age| age > if turn.city { CITY_AGE_NS } else { RAMP_AGE_NS })
             || !matches!(turn.side, 1 | 2)
-            || !(MIN_DISTANCE..=MAX_DISTANCE).contains(&distance)
+            || !(MIN_DISTANCE..=turn.max_distance()).contains(&distance)
         {
             return None;
         }
@@ -378,5 +389,51 @@ mod tests {
         course.update(2, 61.5, Some(fix)).unwrap();
         fix.speed = 1.;
         assert!(course.update(3, 62., Some(fix)).is_none());
+    }
+
+    #[test]
+    fn city_and_exit_windows_are_independent_and_do_not_replace_the_target_distance() {
+        for (city, limit) in [(true, 300.), (false, 450.)] {
+            let mut msg = capnp::message::Builder::new_default();
+            let mut car = msg.init_root::<car_state::Builder>();
+            car.set_can_valid(true);
+            car.set_gear_shifter(GearShifter::Drive);
+            car.set_vehicle_navi_map_turn_side(2);
+            car.set_vehicle_navi_curve_route_active(true);
+            car.set_vehicle_navi_curve_route_state(1);
+            car.set_vehicle_navi_curve_road_allowed(true);
+            car.set_vehicle_navi_frw_info(1);
+            car.set_vehicle_navi_junction_type(1);
+            car.set_vehicle_navi_junction_side(2);
+            for (distance, accepted) in
+                [(limit + 0.1, false), (limit, true), (1., true), (0., false)]
+            {
+                car.set_vehicle_navi_junction_distance(distance);
+                let mut r = car.reborrow().init_vehicle_navi_display_route();
+                r.set_status(2);
+                r.set_display_status(2);
+                r.set_start_mono_time(100);
+                r.set_display_start_mono_time(110);
+                r.set_turn_mono_time(120);
+                r.set_turn_side(2);
+                r.set_city_turn(city);
+                r.set_turn_distance(distance);
+                r.set_display_turn_side(2);
+                r.set_display_turn_distance(distance);
+                r.set_display_turn_mono_time(120);
+                r.set_display_turn_last_mono_time(130);
+                let c = Candidate::read(car.reborrow_as_reader(), 140);
+                assert_eq!(c.is_some(), accepted);
+                if let Some(c) = c {
+                    assert_eq!(
+                        c.remaining(c.turn, c.distance, c.distance),
+                        Some(f64::from(distance))
+                    );
+                    if !city {
+                        assert!(!c.allows_map(car.reborrow_as_reader(), None));
+                    }
+                }
+            }
+        }
     }
 }

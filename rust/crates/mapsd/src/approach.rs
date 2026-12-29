@@ -66,7 +66,7 @@ impl Observation {
             || epoch == 0
             || stamp <= epoch
             || !(451..=1500).contains(&hint.get_initial_distance())
-            || !(1. ..=225.).contains(&distance)
+            || !(1. ..=openpilot_navd::stock_turn::CITY_MAX_DISTANCE).contains(&distance)
             || last.checked_sub(stamp)? < SECOND / 20
             || now_ns.checked_sub(last)? <= 45 * SECOND
             || now_ns.checked_sub(stamp)? > 360 * SECOND

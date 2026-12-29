@@ -152,7 +152,7 @@ fn age_intent_primary_guidance_and_vehicle_validity_are_mandatory() {
             13 => car
                 .reborrow()
                 .get_vehicle_navi_approach()
-                .set_distance(226.),
+                .set_distance(301.),
             14 => car
                 .reborrow()
                 .get_vehicle_navi_approach()

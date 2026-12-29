@@ -2,7 +2,9 @@
 use super::{
     curve::{STUB_EXIT_BRANCH_TYPE, STUB_MERGE_BRANCH_TYPE},
     display_route::Route,
-    selected_turn::{ApproachEvidence, MOVING_AGE, RAMP_AGE, ROUTE_AGE},
+    selected_turn::{
+        ApproachEvidence, CITY_MAX_DISTANCE, FOLLOWUP_GAP, MOVING_AGE, RAMP_AGE, ROUTE_AGE,
+    },
 };
 use openpilot_can::Packet;
 use openpilot_cereal::car_capnp::car_state::vehicle_navi_display_route;
@@ -15,7 +17,7 @@ const MAX_POINTS: usize = 4;
 const PASS_DISTANCE: f64 = 3.;
 const RETAIN_PAST: f64 = 20.;
 const NEARBY_TURN: f64 = 60.;
-const MIN_LOOKAHEAD_GAP: f64 = 120.;
+
 const MAX_LOOKAHEAD_OFFSET: u16 = 250;
 const MAX_LOOKAHEAD_INITIAL_OFFSET: u16 = 450;
 const MIN_EARLY_LOOKAHEAD_OBSERVATION: u64 = 50_000_000;
@@ -106,6 +108,12 @@ impl Preview {
                     && fresh(self.now, turn.last_seen, RAMP_AGE)
                     && (turn.distance as f32 - distance).abs() <= EXIT_AGREEMENT_METERS
             })
+    }
+
+    pub(crate) fn confirms_followup(&self, stamp: u64) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.city && turn.first_seen == stamp && turn.connectable)
     }
 
     pub(crate) fn write(self, mut display: vehicle_navi_display_route::Builder<'_>) {
@@ -487,6 +495,20 @@ impl DisplayTurns {
             || control_side == 0
             || (point.side == control_side
                 && (distance - f64::from(control_distance)).abs() <= 15.);
+        // A distant buffered point must also be the independently selected
+        // control turn. A display-only countdown is never sufficient.
+        let followup = point.city
+            && point.first_offset > MAX_LOOKAHEAD_INITIAL_OFFSET
+            && control_side != 0
+            && matches_control
+            && self.interrupted_selection.is_none()
+            && point.last_seen.saturating_sub(point.first_seen) >= MIN_EARLY_LOOKAHEAD_OBSERVATION
+            && self.passed_turn.is_some_and(|(passed, _)| {
+                passed.city
+                    && passed.side != 0
+                    && passed.first_seen < point.first_seen
+                    && point.target - passed.target >= FOLLOWUP_GAP
+            });
         let in_range = if point.city {
             let verified_approach = approach.is_some_and(|evidence| {
                 control_side == 0
@@ -503,8 +525,10 @@ impl DisplayTurns {
                     && point.first_offset == evidence.initial_distance
                     && (distance - evidence.distance).abs() <= 15.
             });
-            distance <= 225.
-                && (point.last_offset <= 450 || verified_approach)
+            distance <= CITY_MAX_DISTANCE
+                && (point.last_offset <= MAX_LOOKAHEAD_INITIAL_OFFSET
+                    || verified_approach
+                    || followup)
                 && self.road.is_some_and(|(kind, _)| matches!(kind, 0 | 5))
         } else {
             // mapsd applies the smaller window if the current graph is short.
@@ -512,14 +536,14 @@ impl DisplayTurns {
         };
         let confirmed_after_pass = self.passed_turn.is_none_or(|(passed, at)| {
             let gap = point.target - passed.target;
-            point.last_seen > at
+            followup || point.last_seen > at
                 // A distinct next junction can finish its A9 burst before the
                 // preceding junction is passed. Require both near turns to
                 // have separate CAN observations and well-separated targets.
                 || (point.confirmed_near_city_turn()
                     && passed.confirmed_near_city_turn()
                     && point.first_seen > passed.first_seen
-                    && gap >= MIN_LOOKAHEAD_GAP)
+                    && gap >= FOLLOWUP_GAP)
                 // A brief burst may record an opposite-direction turn well
                 // before the previous turn. Only offer it near that passage.
                 // mapsd also requires observed passage on the matched road
@@ -1335,5 +1359,94 @@ mod tests {
         assert_eq!(resumed.status, 2);
         assert!(resumed.turn.is_none());
         assert!(!resumed.continuity_lost);
+    }
+
+    #[test]
+    fn distant_followup_survives_the_first_turn_being_rebroadcast_on_approach() {
+        use super::super::selected_turn::SelectedTurn;
+
+        for (early, late) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut display = DisplayTurns::default();
+            let mut selected = SelectedTurn::default();
+            let route = Route::Active(900 * MS);
+            selected.set_approach_route(route);
+            for ms in (900..=56_600).step_by(100) {
+                let mut frames = vec![frame(0x4A3, 0), frame(0x4B4, 1), frame(0x4B9, ACTIVE)];
+                match ms {
+                    1000 => frames.push(city(63, 187)),
+                    1100 if early => frames.push(city(63, 187)),
+                    1500 | 1600 => frames.push(city(52, 866)),
+                    10_000 if late => frames.push(city(63, 87)),
+                    _ => (),
+                }
+                let speed = match ms {
+                    ..=2000 => 0.,
+                    2001..=10_000 => 12.5,
+                    _ => 10.,
+                };
+                let now = ms * MS;
+                let packets = [Packet {
+                    mono_time: now,
+                    frames,
+                }];
+                let turn = selected.update(&packets, 0, now, speed, true);
+                display.update(&packets, 0, now, speed, true, route);
+                if ms == 10_000 {
+                    assert_eq!(turn, Some((2, 87.)));
+                    assert_eq!(selected.candidate_stamp(), 1000 * MS);
+                }
+                if ms == 56_500 {
+                    assert_eq!(turn, None);
+                }
+                if ms == 56_600 {
+                    if early || late {
+                        assert_eq!(turn, Some((2, 300.)));
+                        assert!(selected.buffered_followup());
+                        assert_eq!(selected.candidate_stamp(), 1500 * MS);
+                    } else {
+                        assert_eq!(turn, None);
+                    }
+                    let (side, distance) = turn.unwrap_or_default();
+                    assert_eq!(
+                        display
+                            .preview(route, side, distance as f32, None)
+                            .confirms_followup(1500 * MS),
+                        early || late
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distant_followup_connects_at_300_only_with_live_control_and_no_conflict() {
+        let mut driver = Driver::default();
+        driver.tick(1000, 0., vec![frame(0x4B9, ACTIVE)]);
+        driver.tick(1100, 0., vec![city(63, 187)]);
+        driver.tick(1180, 0., vec![city(63, 187)]);
+        driver.tick(1500, 0., vec![city(52, 866)]);
+        driver.tick(1590, 0., vec![city(52, 866)]);
+        driver.drive(113, 10.);
+        let route = driver.route.route();
+        assert!(!driver
+            .turns
+            .preview(route, 2, 301., None)
+            .confirms_followup(1500 * MS));
+        driver.tick(driver.ms + 100, 10., vec![]);
+        assert!(driver
+            .turns
+            .preview(route, 2, 300., None)
+            .confirms_followup(1500 * MS));
+        for side in [0, 1] {
+            assert!(!driver
+                .turns
+                .preview(route, side, 300., None)
+                .confirms_followup(1500 * MS));
+        }
+        driver.tick(driver.ms + 100, 0., vec![city(-52, 301)]);
+        assert!(!driver
+            .turns
+            .preview(route, 2, 300., None)
+            .confirms_followup(1500 * MS));
     }
 }

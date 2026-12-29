@@ -11,6 +11,9 @@ use std::collections::{HashMap, VecDeque};
 
 pub const SIZE: usize = 256;
 pub const ZOOM: u8 = 15;
+// A fork-centered 2.15 km square in Korea spans at most 4 x 4 z15 tiles.
+// Bound optional work at high latitudes as well.
+pub const MAX_RAMP_TILES: usize = 16;
 const METERS_PER_PIXEL: f64 = 1.0;
 const DISPLAY_METERS_PER_PIXEL: f64 = 2.7;
 const FORWARD_OFFSET: f64 = 64.0;
@@ -418,14 +421,72 @@ impl MapRenderer {
         exit: crate::stock_route::Exit,
     ) -> Result<Result<crate::stock_route::DisplayPath, MatchFailure>, Error> {
         Ok(self
-            .stock_edges(
-                source,
-                position,
-                Self::view_tiles(position.longitude, position.latitude),
-                false,
-            )?
-            .ok_or(MatchFailure::TileCoverage)
-            .and_then(|roads| crate::stock_route::synthesize(position, exit, roads.into_iter())))
+            .diagnose_stock_control(source, position, exit)?
+            .map(|route| route.path))
+    }
+
+    pub fn diagnose_stock_control(
+        &mut self,
+        source: &mut dyn TileSource,
+        position: Position,
+        exit: crate::stock_route::Exit,
+    ) -> Result<Result<crate::stock_route::ControlRoute, MatchFailure>, Error> {
+        // Require full coverage across the turn and the competing-junction
+        // window. Missing distant ramp tiles must not invalidate that proof,
+        // and a partial outer graph is never used to infer a merge.
+        let radius = exit.match_radius();
+        let area = Self::tiles_in_radius(position.longitude, position.latitude, radius);
+        let Some(roads) = self.stock_edges(source, position, area, false)? else {
+            return Ok(Err(MatchFailure::TileCoverage));
+        };
+        let mut route =
+            match crate::stock_route::synthesize(position, exit, roads.into_iter(), radius) {
+                Ok(route) => route,
+                Err(failure) => return Ok(Err(failure)),
+            };
+        if route.ramp.is_some() && route.merge_index.is_none() {
+            if let Some(fork) = route.path.turn {
+                match self.extend_stock_control(source, position, exit, fork) {
+                    Ok(Ok(extended)) => return Ok(Ok(extended)),
+                    Err(Error::Pending) => route.pending_ramp = Some(fork),
+                    _ => (),
+                }
+            }
+        }
+        Ok(Ok(route))
+    }
+
+    /// Retry just the optional tiles around the already matched ramp. Never
+    /// rebuild the inner graph while waiting, or switch forks on a retry.
+    pub fn extend_stock_control(
+        &mut self,
+        source: &mut dyn TileSource,
+        position: Position,
+        exit: crate::stock_route::Exit,
+        fork: [f64; 2],
+    ) -> Result<Result<crate::stock_route::ControlRoute, MatchFailure>, Error> {
+        let area = Self::tiles_in_radius(fork[0], fork[1], crate::stock_route::Exit::RAMP_RADIUS);
+        if area.0.len() > MAX_RAMP_TILES {
+            return Ok(Err(MatchFailure::TileCoverage));
+        }
+        let Some(roads) = self.stock_edges(source, position, area, false)? else {
+            return Ok(Err(MatchFailure::TileCoverage));
+        };
+        Ok(
+            crate::stock_route::synthesize(position, exit, roads.into_iter(), exit.graph_radius())
+                .and_then(|route| {
+                    if route.ramp.is_some()
+                        && route
+                            .path
+                            .turn
+                            .is_some_and(|p| (p[0] - fork[0]).hypot(p[1] - fork[1]) < 1e-6)
+                    {
+                        Ok(route)
+                    } else {
+                        Err(MatchFailure::BranchMismatch)
+                    }
+                }),
+        )
     }
 
     pub fn stock_display_path(
@@ -563,10 +624,17 @@ impl MapRenderer {
         let mut roads = Vec::new();
         let mut covered = true;
         let mut all_covered = true;
+        let mut pending = false;
         for (x, y) in tiles {
             let segments = match self.roads(source, x, y) {
                 // A cached Mapbox 404 can fill a background, but must not
                 // supply new road coverage to the strict stock matcher.
+                // A cold ModelTiles read queues a job. Visit every tile on
+                // this pass but never synthesize a partial control graph.
+                Err(Error::Pending) if !partial => {
+                    pending = true;
+                    continue;
+                }
                 Ok(Some(tile)) if !partial && tile.empty_payload => return Ok(None),
                 Ok(Some(tile)) => &tile.segments,
                 Ok(None) if partial && (x, y) != ego_tile => continue,
@@ -578,6 +646,9 @@ impl MapRenderer {
                 Ok(None) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            if pending {
+                continue;
+            }
             roads.extend(segments.iter().filter(|s| s.style <= 3).map(|s| {
                 crate::stock_route::RoadEdge {
                     start: s.start,
@@ -588,6 +659,9 @@ impl MapRenderer {
                     highway: s.highway,
                 }
             }));
+        }
+        if pending {
+            return Err(Error::Pending);
         }
         Ok(Some((roads, covered, all_covered)))
     }
@@ -893,6 +967,132 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_cold_ramp_queues_every_outer_tile_and_requires_the_whole_join() {
+        use crate::stock_display::{ControlPath, Motion};
+        use crate::stock_route::Exit;
+        use openpilot_navd::stock_turn::{Candidate, Turn};
+
+        #[derive(Default)]
+        struct Pending(Vec<(u64, u64)>);
+        impl TileSource for Pending {
+            fn tile(&mut self, _: u8, x: u64, y: u64) -> Result<Option<Vec<u8>>, Error> {
+                self.0.push((x, y));
+                Err(Error::Pending)
+            }
+        }
+        let mut renderer = MapRenderer::default();
+        let pose = Position {
+            latitude: 37.5,
+            longitude: 127.,
+            bearing: 0.,
+        };
+        let exit = Exit::selected(true, 1, 1, 2, 450.).unwrap();
+        let inner =
+            MapRenderer::tiles_in_radius(pose.longitude, pose.latitude, exit.match_radius()).0;
+        let origin = mercator(pose.longitude, pose.latitude);
+        let scale = EARTH_CIRCUMFERENCE * pose.latitude.to_radians().cos();
+        let local = |x, y| [origin[0] + x / scale, origin[1] - y / scale];
+        let edge = |start, end, highway| Segment {
+            start,
+            end,
+            highway,
+            style: 0,
+            level: 0,
+            caps: [true; 2],
+            oneway: 1,
+            mainline: highway == HighwayRoad::Mainline,
+        };
+        let cache = |renderer: &mut MapRenderer, key| {
+            renderer.order.push_back(key);
+            renderer.cache.insert(
+                key,
+                Some(DecodedTile {
+                    segments: vec![],
+                    empty_payload: false,
+                }),
+            );
+        };
+        for &key in &inner {
+            cache(&mut renderer, key);
+        }
+        // Even if a buffered inner tile contains roads beyond the search
+        // boundary, the 650 m join needs the adjacent tiles as well.
+        let fork = local(0., 450.);
+        let join = local(0., 650.);
+        let link = local(28., 500.);
+        renderer
+            .cache
+            .get_mut(&inner[0])
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .segments = vec![
+            edge(local(0., -25.), fork, HighwayRoad::Mainline),
+            edge(fork, join, HighwayRoad::Mainline),
+            edge(join, local(0., 850.), HighwayRoad::Mainline),
+            edge(fork, link, HighwayRoad::Connector),
+            edge(link, join, HighwayRoad::Connector),
+        ];
+        let mut source = Pending::default();
+        let short = renderer
+            .diagnose_stock_control(&mut source, pose, exit)
+            .unwrap()
+            .unwrap();
+        let branch = short.pending_ramp.unwrap();
+        assert!(short.merge_index.is_none());
+        assert!(!short.ramp.as_ref().unwrap().merge);
+        let mut outer = MapRenderer::tiles_in_radius(branch[0], branch[1], Exit::RAMP_RADIUS).0;
+        outer.retain(|k| !inner.contains(k));
+        assert!(outer.len() > 1);
+        assert_eq!(source.0, outer);
+        let last = outer.pop().unwrap();
+        for key in outer {
+            cache(&mut renderer, key);
+        }
+        assert!(matches!(
+            renderer.extend_stock_control(&mut source, pose, exit, branch),
+            Err(Error::Pending)
+        ));
+        assert_eq!(
+            renderer
+                .extend_stock_control(&mut Empty, pose, exit, branch)
+                .unwrap()
+                .err(),
+            Some(MatchFailure::TileCoverage)
+        );
+        renderer
+            .cache
+            .get_mut(&last)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .empty_payload = false;
+        let full = renderer
+            .extend_stock_control(&mut source, pose, exit, branch)
+            .unwrap()
+            .unwrap();
+        assert!(full.merge_index.is_some());
+        let motion = Motion { pose, speed: 20. };
+        let candidate = Candidate {
+            distance: 450.,
+            turn: Turn {
+                epoch: 1,
+                stamp: 2,
+                side: 2,
+                city: false,
+            },
+        };
+        let short = ControlPath::from_route(short, motion, candidate).unwrap();
+        let mut full = ControlPath::from_route(full, motion, candidate).unwrap();
+        assert_eq!(short.pending_extension(candidate.turn), Some(branch));
+        assert!(full.extends_ramp(&short));
+        for tick in 1..=5 {
+            full.advance(motion, f64::from(tick) * 0.5).unwrap();
+            assert!(full.pending_extension(candidate.turn).is_none());
+        }
     }
 
     #[test]
