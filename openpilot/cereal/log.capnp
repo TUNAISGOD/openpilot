@@ -2681,6 +2681,7 @@ struct MapRenderState {
     cityTurn @6 :Bool;
     distance @7 :Float32; # metres along the matched map path
     stockDistance @8 :Float32; # OEM distance in the same sample
+    provenCityLead @9 :Bool; # mapsd verified this same city approach beyond the normal tolerance
   }
 }
 

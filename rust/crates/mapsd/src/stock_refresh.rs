@@ -4,8 +4,51 @@ use super::{
     car_state, output, Candidate, ControlPath, Motion, NavigationPosition, Position, Turn,
     MIN_SPEED,
 };
-use openpilot_navd::stock_turn::{DISTANCE_TOLERANCE, MIN_DISTANCE};
+use openpilot_mapsd::stock_route::{ControlRoute, DisplayPath};
+use openpilot_navd::stock_turn::{CITY_TRACKING_WINDOW, DISTANCE_TOLERANCE, MIN_DISTANCE};
 use std::path::Path;
+
+// A 1 Hz vehicle fix can correct the extrapolated position by ~8 m.
+// Only a continuous, already aligned approach may use the wider window.
+const FIX_CORRECTION: f64 = 10.;
+
+struct CityLead {
+    start: f64,
+    offset: f64,
+    nearest: f64,
+}
+
+enum LeadUpdate {
+    Continue,
+    Converged,
+    Jump,
+}
+
+impl CityLead {
+    fn follow(&mut self, offset: f64, distance: f64) -> LeadUpdate {
+        let correction = offset - self.offset;
+        if distance - self.nearest > FIX_CORRECTION
+            || (correction.abs() > FIX_CORRECTION && offset.abs() >= self.offset)
+        {
+            return LeadUpdate::Jump;
+        }
+        // A fix can remove a real bias in a single sample. Drop the extra
+        // allowance and recheck ordinary alignment on this very sample.
+        if offset <= 0. || correction.abs() > FIX_CORRECTION {
+            return LeadUpdate::Converged;
+        }
+        self.offset = offset;
+        self.nearest = self.nearest.min(distance);
+        LeadUpdate::Continue
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Junction {
+    pub(super) candidate: Candidate,
+    pub(super) distance: f64,
+    pub(super) proven_city_lead: bool,
+}
 
 /// A published control path remains bound to both the route epoch and the
 /// selected path. Display geometry and display distances never grant a match.
@@ -14,10 +57,14 @@ pub(super) struct Tracking {
     pub(super) motion: Motion,
     selection: u64,
     last_stock: f64,
+    stock_at: f64,
+    city_lead: Option<CityLead>,
+    suspended: bool,
     aligned: bool,
     course_at: f64,
+    vehicle_only: bool,
     waiting_since: Option<f64>,
-    pub(super) junction: Option<(Candidate, f64)>,
+    pub(super) junction: Option<Junction>,
 }
 
 fn in_window(candidate: Candidate, distance: f64) -> bool {
@@ -38,22 +85,39 @@ impl Tracking {
         now: f64,
     ) -> Option<Self> {
         let distance = path.advance(motion, now)?;
+        let aligned = in_window(candidate, distance);
+        // A lead just below 10 m can grow on the next fix. Require 10 m of
+        // actual approach below, independently of the size of the first bias.
+        let city_lead = (candidate.turn.city && aligned && candidate.distance > distance)
+            .then_some(CityLead {
+                start: candidate.distance,
+                offset: candidate.distance - distance,
+                nearest: distance,
+            });
         Some(Self {
             path,
             motion,
             course_at: now,
+            vehicle_only: false,
             selection: car
                 .get_vehicle_navi_display_route()
                 .get_display_start_mono_time(),
             last_stock: candidate.distance,
-            aligned: in_window(candidate, distance),
+            stock_at: now,
+            city_lead,
+            aligned,
+            suspended: false,
             waiting_since: None,
-            junction: Some((candidate, distance)),
+            junction: Some(Junction {
+                candidate,
+                distance,
+                proven_city_lead: false,
+            }),
         })
     }
 
     pub(super) fn renderable(&self) -> bool {
-        self.aligned
+        self.aligned && !self.suspended
     }
 
     pub(super) fn locked(&self) -> bool {
@@ -120,63 +184,147 @@ impl Tracking {
         {
             return false;
         }
-        let mut heading_held = false;
+        let elapsed = now - self.course_at;
+        if let Some(c) = same {
+            // A gap in the fused pose must not lengthen the allowed step
+            // between two successive OEM observations.
+            let moved = self.last_stock - c.distance;
+            let speed = self.motion.speed.max(f64::from(car.get_v_ego()));
+            if turn.city && !(0. ..=speed * (now - self.stock_at) + 2.).contains(&moved) {
+                return false;
+            }
+            self.last_stock = c.distance;
+            self.stock_at = now;
+        }
+        let proven_lead = self.aligned
+            && same.is_some()
+            && self
+                .city_lead
+                .as_ref()
+                .is_some_and(|lead| lead.start - self.last_stock >= 10.);
         let motion = if let Some(m) = motion {
             self.course_at = now;
+            self.vehicle_only = false;
             m
         } else if let Some(fix) = vehicle.filter(|f| {
             locked
                 && self.path.near_turn()
                 && turn.city
                 && f.speed >= MIN_SPEED
-                && !f.bearing.is_finite()
-                && (0. ..=2.).contains(&(now - self.course_at))
+                // carState can recover one frame before the fused position.
+                // Only bridge an existing course hold on a brand-new fix.
+                && (!f.bearing.is_finite()
+                    || (self.vehicle_only && proven_lead && f.fix_time > self.course_at && now - f.fix_time <= 0.1))
+                && (0. ..=2.).contains(&elapsed)
                 && (0. ..=1.5).contains(&(now - f.fix_time))
         }) {
             // GPS can briefly lose course mid-corner. Never reuse coordinates,
             // extend the course deadline, initiate a match or publish a speed.
-            heading_held = true;
+            self.vehicle_only = true;
             Motion {
                 pose: Position {
                     longitude: fix.longitude,
                     latitude: fix.latitude,
-                    bearing: self.motion.pose.bearing,
+                    bearing: if fix.bearing.is_finite() {
+                        fix.bearing
+                    } else {
+                        self.motion.pose.bearing
+                    },
                 },
                 speed: fix.speed,
             }
+        } else if proven_lead && !locked
+            && (0. ..=1.).contains(&elapsed)
+        {
+            // Keep the original polyline for a brief fix gap. Publish neither
+            // geometry nor a junction, and never move the recovery deadline.
+            self.suspended = true;
+            self.junction = None;
+            return true;
         } else {
             return false;
         };
+        self.suspended = false;
         let Some(distance) = self.path.advance(motion, now) else {
             return false;
         };
-        if same.is_some_and(|c| (distance - c.distance).abs() > DISTANCE_TOLERANCE) {
-            return false;
-        }
-        if !self.path.passed() {
-            if let Some(c) = same {
-                // The GPS projection can lead the odometer as the car cuts
-                // the corner. Keep only an already aligned model inside the
-                // junction tolerance. Never use this exception to acquire it.
-                self.aligned = in_window(c, distance)
-                    || (self.aligned && turn.city && distance <= DISTANCE_TOLERANCE);
-                self.last_stock = c.distance;
-            } else if self.last_stock > 5. || now - *self.waiting_since.get_or_insert(now) > 3. {
-                // The OEM countdown can reach zero just before the mapped apex.
-                // A withheld live candidate (lane/driver veto) is not passage.
+        let mut continuing = false;
+        if let Some(c) = same {
+            let offset = c.distance - distance;
+            if let Some(lead) = &mut self.city_lead {
+                match lead.follow(offset, distance) {
+                    LeadUpdate::Continue => {}
+                    LeadUpdate::Converged => self.city_lead = None,
+                    LeadUpdate::Jump => return false,
+                }
+            }
+            // Require a strict initial match, then at least 10 m of the
+            // same countdown before surviving a shrinking window. Never
+            // transfer this exception to a new turn, path or opposite bias.
+            continuing = proven_lead && self.city_lead.is_some() && offset <= CITY_TRACKING_WINDOW;
+            if !(offset.abs() <= DISTANCE_TOLERANCE || continuing) {
                 return false;
             }
+            if !self.path.passed() {
+                self.aligned = in_window(c, distance)
+                    || continuing
+                    || (self.aligned && turn.city && distance <= DISTANCE_TOLERANCE);
+            }
+        } else if !self.path.passed()
+            && (self.last_stock > 5. || now - *self.waiting_since.get_or_insert(now) > 3.)
+        {
+            // The OEM countdown can reach zero just before the mapped apex.
+            // A withheld live candidate (lane/driver veto) is not passage.
+            return false;
         }
         self.motion = motion;
         self.junction = same
-            .filter(|_| !heading_held && !self.path.passed() && distance >= MIN_DISTANCE)
-            .map(|c| (c, distance));
+            .filter(|_| !self.vehicle_only && !self.path.passed() && distance >= MIN_DISTANCE)
+            .map(|candidate| Junction {
+                candidate,
+                distance,
+                proven_city_lead: continuing,
+            });
         true
+    }
+}
+
+// Pin both the junction and its first outgoing edge across a loss of
+// position. A fresh lookup may start on another segment of the approach.
+#[derive(Clone, Copy)]
+struct CityBranch {
+    turn: Turn,
+    selection: u64,
+    edge: [[f64; 2]; 2],
+}
+
+impl CityBranch {
+    fn read(path: &DisplayPath, turn: Turn, selection: u64) -> Option<Self> {
+        let at = path.turn?;
+        let index = path.points.iter().position(|&p| p == at)?;
+        Some(Self {
+            turn,
+            selection,
+            edge: [at, *path.points.get(index + 1)?],
+        })
+    }
+
+    fn permits(self, next: Self) -> bool {
+        self.turn.epoch != next.turn.epoch
+            || self.turn.stamp != next.turn.stamp
+            || (self.turn == next.turn
+                && self.selection == next.selection
+                && self
+                    .edge
+                    .iter()
+                    .zip(next.edge)
+                    .all(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Refresh {
+    city_branch: Option<CityBranch>,
     lookup: Option<(Turn, f64)>,
     junction: Option<(Turn, bool, f64)>,
     active: Option<Turn>,
@@ -186,6 +334,36 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
+    pub(super) fn acquire(
+        &mut self,
+        route: ControlRoute,
+        candidate: Candidate,
+        motion: Motion,
+        car: car_state::Reader<'_>,
+        now: f64,
+    ) -> Option<Tracking> {
+        let branch = if candidate.turn.city {
+            let next = CityBranch::read(
+                &route.path,
+                candidate.turn,
+                car.get_vehicle_navi_display_route()
+                    .get_display_start_mono_time(),
+            )?;
+            if self.city_branch.is_some_and(|old| !old.permits(next)) {
+                return None;
+            }
+            Some(next)
+        } else {
+            None
+        };
+        let path = ControlPath::from_route(route, motion, candidate)?;
+        let tracking = Tracking::new(path, candidate, motion, car, now)?;
+        if branch.is_some() {
+            self.city_branch = branch;
+        }
+        Some(tracking)
+    }
+
     pub(super) fn reset_match(&mut self) {
         self.lookup = None;
         self.junction = None;
@@ -485,11 +663,383 @@ mod tests {
         (msg, tracked)
     }
 
+    fn city_motion(distance: f64) -> Motion {
+        Motion {
+            pose: Position {
+                latitude: -distance / 111195.,
+                longitude: 0.,
+                bearing: 0.,
+            },
+            speed: 13.,
+        }
+    }
+
+    fn approach(car: car_state::Reader<'_>, city: bool, stock: f64, map: f64) -> Tracking {
+        let c = Candidate {
+            turn: Turn {
+                epoch: 100,
+                stamp: 120,
+                side: 2,
+                city,
+            },
+            distance: stock,
+        };
+        let m = city_motion(map);
+        let path = ControlPath::new(
+            DisplayPath {
+                points: vec![[0., -0.004], [0., 0.], [0.001, 0.]],
+                turn: Some([0., 0.]),
+            },
+            m,
+            c,
+        )
+        .unwrap();
+        Tracking::new(path, c, m, car, 1.).unwrap()
+    }
+
+    #[test]
+    fn confirmed_city_approach_survives_shrinking_window_and_fix_corrections() {
+        let (msg, _) = tracked_city();
+        let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        let mut s06 = approach(car, true, 216.1, 197.5);
+        for i in 1..=15 {
+            let stock = 216.1 - 10. * f64::from(i);
+            let bias = if i == 3 {
+                11.6
+            } else if i < 10 {
+                18.6
+            } else {
+                23.5
+            };
+            let c = Candidate {
+                turn: s06.path.turn,
+                distance: stock,
+            };
+            assert!(s06.follow(
+                car,
+                Some(c),
+                Some(city_motion(stock - bias)),
+                None,
+                1. + f64::from(i)
+            ));
+            assert!(s06.renderable() && s06.junction.is_some());
+        }
+        let mut s07 = approach(car, true, 299.5, 283.9);
+        for (i, (stock, map)) in [
+            (287., 269.),
+            (275., 253.8),
+            (268.9, 245.),
+            (256., 231.),
+            (243., 218.),
+            (230., 205.),
+            (217., 193.),
+            (204.7, 176.8),
+            (198.3, 167.9),
+            (187.6, 166.8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = Candidate {
+                turn: s07.path.turn,
+                distance: stock,
+            };
+            assert!(s07.follow(car, Some(c), Some(city_motion(map)), None, 2. + i as f64));
+            assert!(s07.renderable());
+            let j = s07.junction.unwrap();
+            assert!(j.proven_city_lead);
+            assert!(c
+                .remaining_with_lead(c.turn, j.distance, c.distance, j.proven_city_lead)
+                .is_some());
+        }
+        // No geometry or speed on missing fixes. The same validated path
+        // can resume immediately without a second choice of junction.
+        let c = Candidate {
+            turn: s07.path.turn,
+            distance: 181.,
+        };
+        assert!(s07.follow(car, Some(c), None, None, 11.5));
+        assert!(!s07.renderable() && s07.junction.is_none());
+        assert!(s07.follow(
+            car,
+            Some(Candidate {
+                distance: 175.,
+                ..c
+            }),
+            Some(city_motion(149.)),
+            None,
+            12.
+        ));
+        assert!(s07.renderable() && s07.junction.is_some());
+    }
+
+    #[test]
+    fn gps_convergence_withdraws_only_the_extra_allowance() {
+        let (msg, _) = tracked_city();
+        let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        for (initial, corrected) in [(10.5, 0.), (10.5, -0.5), (18., 7.5)] {
+            let mut tr = approach(car, true, 220., 220. - initial);
+            let mut c = tr.junction.unwrap().candidate;
+            c.distance = 208.;
+            assert!(tr.follow(car, Some(c), Some(city_motion(208. - initial)), None, 2.));
+            assert!(tr.junction.unwrap().proven_city_lead);
+            c.distance = 196.;
+            let motion = city_motion(196. - corrected);
+            // Use the projected distance for an exact zero despite earth-radius rounding.
+            if corrected == 0. {
+                c.distance = tr.path.distance(motion).unwrap();
+            }
+            assert!(tr.follow(car, Some(c), Some(motion), None, 3.));
+            assert!(tr.renderable() && tr.city_lead.is_none());
+            assert!(!tr.junction.unwrap().proven_city_lead);
+            c.distance = 184.;
+            assert!(tr.follow(car, Some(c), Some(city_motion(184.)), None, 4.));
+            assert!(tr.renderable() && tr.junction.is_some());
+            c.distance = 172.;
+            assert!(!tr.follow(car, Some(c), Some(city_motion(141.)), None, 5.));
+        }
+    }
+
+    #[test]
+    fn city_lead_needs_real_approach_even_when_the_first_fix_is_just_below_ten_metres() {
+        let (msg, _) = tracked_city();
+        let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        let mut tr = approach(car, true, 240., 230.5);
+        let mut c = tr.junction.unwrap().candidate;
+        assert!(!tr.junction.unwrap().proven_city_lead);
+        for (i, (stock, bias)) in [(235., 15.), (230., 21.), (220., 29.), (210., 36.)]
+            .into_iter()
+            .enumerate()
+        {
+            c.distance = stock;
+            assert!(tr.follow(
+                car,
+                Some(c),
+                Some(city_motion(stock - bias)),
+                None,
+                2. + i as f64
+            ));
+            assert!(tr.renderable());
+            assert_eq!(tr.junction.unwrap().proven_city_lead, stock <= 230.);
+        }
+        c.distance = 200.;
+        assert!(!tr.follow(car, Some(c), Some(city_motion(159.9)), None, 6.));
+        let mut tr = approach(car, true, 240., 218.5);
+        c.distance = 231.;
+        assert!(!tr.follow(car, Some(c), Some(city_motion(200.)), None, 2.));
+        let mut tr = approach(car, true, 240., 241.);
+        assert!(tr.city_lead.is_none());
+        c.distance = 228.;
+        assert!(!tr.follow(car, Some(c), Some(city_motion(197.)), None, 2.));
+    }
+
+    #[test]
+    fn s07_city_lead_keeps_the_map_and_junction_together_at_fifty_kph() {
+        let (msg, _) = tracked_city();
+        let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        let mut tr = approach(car, true, 168., 153.);
+        let mut c = tr.junction.unwrap().candidate;
+        let speed = 50. / 3.6;
+        for i in 1..=80 {
+            let bias = [15., 23., 31., 34., 37., 32., 35., 31.][(i - 1) / 10];
+            let t = i as f64 * 0.1;
+            c.distance = 168. - speed * t;
+            let m = Motion {
+                speed,
+                ..city_motion(c.distance - bias)
+            };
+            assert!(tr.follow(car, Some(c), Some(m), None, 1. + t));
+            assert!(tr.renderable());
+            let j = tr.junction.unwrap();
+            let d = c
+                .remaining_with_lead(
+                    j.candidate.turn,
+                    j.distance,
+                    j.candidate.distance,
+                    j.proven_city_lead,
+                )
+                .unwrap();
+            assert!((d - (c.distance - bias)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn lead_cannot_authorize_acquisition_ramps_jumps_or_recalculation() {
+        let (mut msg, _) = tracked_city();
+        let mut builder = msg.get_root::<car_state::Builder>().unwrap();
+        builder.set_vehicle_navi_curve_route_active(true);
+        builder.set_vehicle_navi_curve_route_state(1);
+        builder.set_vehicle_navi_curve_road_allowed(true);
+        let car = builder.reborrow_as_reader();
+        assert!(!approach(car, true, 200., 175.).renderable());
+        for (city, stock, map) in [
+            (true, 288., 268.),  // OEM reversal
+            (true, 248., 228.),  // impossible countdown step
+            (true, 275., 240.),  // discontinuous projection
+            (true, 275., 280.),  // map reversal
+            (false, 275., 244.), // highway tolerance remains 30 m
+        ] {
+            let mut tr = approach(car, city, 299., 283.);
+            let c = Candidate {
+                turn: tr.path.turn,
+                distance: 287.,
+            };
+            assert!(tr.follow(car, Some(c), Some(city_motion(266.)), None, 2.));
+            assert!(!tr.follow(
+                car,
+                Some(Candidate {
+                    distance: stock,
+                    ..c
+                }),
+                Some(city_motion(map)),
+                None,
+                3.
+            ));
+        }
+        let mut tr = approach(car, true, 299., 283.);
+        let c = tr.junction.unwrap().candidate;
+        assert!(!tr.follow(car, Some(c), None, None, 1.5));
+        let mut tr = approach(car, true, 299., 283.);
+        let c = Candidate {
+            distance: 287.,
+            ..c
+        };
+        assert!(tr.follow(car, Some(c), Some(city_motion(271.)), None, 2.));
+        assert!(tr.follow(car, Some(c), None, None, 2.5));
+        assert!(!tr.follow(car, Some(c), None, None, 3.1));
+        for bad in [282., 276.] {
+            let mut tr = approach(car, true, 299., 283.);
+            let mut c = tr.junction.unwrap().candidate;
+            c.distance = 287.;
+            assert!(tr.follow(car, Some(c), Some(city_motion(271.)), None, 2.));
+            c.distance = 281.;
+            assert!(tr.follow(car, Some(c), None, None, 2.5));
+            c.distance = bad;
+            assert!(!tr.follow(car, Some(c), None, None, 2.51));
+        }
+        for reason in 0..4 {
+            let (mut msg, _) = tracked_city();
+            let mut car = msg.get_root::<car_state::Builder>().unwrap();
+            let mut tr = approach(car.reborrow_as_reader(), true, 299., 283.);
+            let mut c = tr.junction.unwrap().candidate;
+            match reason {
+                0 => car
+                    .reborrow()
+                    .get_vehicle_navi_display_route()
+                    .set_status(3),
+                1 => car
+                    .reborrow()
+                    .get_vehicle_navi_display_route()
+                    .set_display_start_mono_time(111),
+                2 => car.set_left_blinker(true),
+                _ => c.turn.side = 1,
+            }
+            assert!(!tr.follow(
+                car.into_reader(),
+                Some(c),
+                Some(city_motion(283.)),
+                None,
+                1.1
+            ));
+        }
+    }
+
+    #[test]
+    fn same_city_observation_can_only_rematch_the_original_outgoing_edge() {
+        let (_, tr) = tracked_city();
+        let turn = tr.path.turn;
+        let branch = |at, exit| {
+            CityBranch::read(
+                &DisplayPath {
+                    points: vec![[0., -0.001], [0., at], [0.001, exit]],
+                    turn: Some([0., at]),
+                },
+                turn,
+                110,
+            )
+            .unwrap()
+        };
+        let old = branch(0., 0.);
+        assert!(old.permits(branch(0., 0.)));
+        for offset in [-0.0002, 0.0002] {
+            assert!(!old.permits(branch(offset, offset)));
+            assert!(!old.permits(branch(0., offset)));
+        }
+        assert!(!old.permits(CityBranch {
+            selection: 111,
+            ..old
+        }));
+        assert!(old.permits(CityBranch {
+            turn: Turn { stamp: 220, ..turn },
+            ..branch(0.0002, 0.0002)
+        }));
+    }
+
+    #[test]
+    fn recovered_vehicle_course_bridges_only_an_existing_hold_without_speed() {
+        let (msg, mut ordinary) = tracked_city();
+        let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
+        let mut tr = approach(car, true, 140., 128.);
+        let mut c = tr.junction.unwrap().candidate;
+        for i in 1..=10 {
+            c.distance -= 12.;
+            assert!(tr.follow(
+                car,
+                Some(c),
+                Some(city_motion(c.distance - 12.)),
+                None,
+                1. + f64::from(i)
+            ));
+        }
+        c.distance = 15.;
+        let fix = NavigationPosition {
+            latitude: -3. / 111195.,
+            longitude: 0.,
+            bearing: f64::NAN,
+            speed: 4.,
+            time: 11.5,
+            fix_time: 11.5,
+        };
+        assert!(tr.follow(car, Some(c), None, Some(fix), 11.5));
+        let recovered = NavigationPosition {
+            bearing: 0.,
+            fix_time: 12.5,
+            time: 12.5,
+            ..fix
+        };
+        assert!(tr.follow(car, Some(c), None, Some(recovered), 12.51));
+        assert!(tr.renderable() && tr.junction.is_none());
+        assert!(!tr.follow(car, Some(c), None, Some(recovered), 12.62));
+        let c = ordinary.junction.unwrap().candidate;
+        assert!(ordinary.follow(
+            car,
+            Some(c),
+            None,
+            Some(NavigationPosition {
+                time: 1.5,
+                fix_time: 1.5,
+                ..fix
+            }),
+            1.5
+        ));
+        assert!(!ordinary.follow(
+            car,
+            Some(c),
+            None,
+            Some(NavigationPosition {
+                time: 2.5,
+                fix_time: 2.5,
+                ..recovered
+            }),
+            2.51
+        ));
+    }
+
     #[test]
     fn corner_course_loss_is_bounded_and_after_passage_only_a_new_turn_can_supply_speed() {
         let (msg, mut tracked) = tracked_city();
         let car = msg.get_root_as_reader::<car_state::Reader>().unwrap();
-        let candidate = tracked.junction.unwrap().0;
+        let candidate = tracked.junction.unwrap().candidate;
         let fix = NavigationPosition {
             latitude: -2. / 111195.,
             longitude: 0.,

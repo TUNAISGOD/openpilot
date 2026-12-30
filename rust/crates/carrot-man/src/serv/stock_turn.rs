@@ -1,5 +1,5 @@
 use super::{settings::Settings, speed::current_speed, CarState};
-use openpilot_navd::stock_turn::{Turn, DISTANCE_TOLERANCE, MIN_DISTANCE};
+use openpilot_navd::stock_turn::{Turn, CITY_TRACKING_WINDOW, DISTANCE_TOLERANCE, MIN_DISTANCE};
 
 const COMFORT_DECEL: f64 = 1.0;
 const MIN_MARGIN: f64 = 8.;
@@ -14,6 +14,8 @@ pub(crate) enum Block {
     Inactive,
     Invalid,
     Driver,
+    // A distant accelerator input suppresses this tick without retiring it.
+    Accelerating,
     Stale,
     NoRoute,
     NoTurn(u64),
@@ -28,7 +30,7 @@ impl Block {
             Self::Driver if speed => "driver_speed",
             Self::Invalid if speed => "invalid_speed",
             Self::Inactive if speed => "inactive_speed",
-            Self::Driver => "driver",
+            Self::Driver | Self::Accelerating => "driver",
             Self::Invalid => "invalid",
             Self::Inactive => "inactive",
             Self::RouteOff => "route_off",
@@ -85,6 +87,11 @@ impl Approach {
 pub struct Profile {
     last: Option<(Turn, f64, f64)>,
     approach: Option<Approach>,
+    // The current active approach can outlive a short map gap, but never
+    // an inactive tick. The longer-lived started key is for gas only.
+    active_city: Option<Turn>,
+    // Unlike last (cap smoothing), this survives an inactive tick or map gap.
+    started: Option<Turn>,
     ramp: Option<Turn>,
     retired: Option<(Turn, Block)>,
     steering_cancelled: Option<Turn>,
@@ -93,7 +100,40 @@ pub struct Profile {
     pub(super) pass_epoch: Option<u64>,
 }
 
+fn cluster_ratio(ratio: f64) -> f64 {
+    if (0.5..=1.2).contains(&ratio) {
+        ratio
+    } else {
+        1.
+    }
+}
+
+fn braking_start(ego: f64, target: f64, margin: f64, decel: f64) -> f64 {
+    (ego.powi(2) - target.powi(2)).max(0.) / (2. * decel) + margin
+}
+
 impl super::CarrotServ {
+    pub(crate) fn tracking_stock_city(&self, turn: Turn) -> bool {
+        self.stock_turn.active_city == Some(turn)
+    }
+
+    pub(crate) fn distant_stock_gas(
+        &self,
+        candidate: openpilot_navd::stock_turn::Candidate,
+        ego: f64,
+        ratio: f64,
+    ) -> bool {
+        // The 100 Hz edge may have no live map. Even the closest admissible
+        // speed match must still be outside both turn and braking ranges.
+        self.stock_turn.distant(
+            &self.settings,
+            candidate.turn,
+            candidate.distance - CITY_TRACKING_WINDOW,
+            ego,
+            ratio,
+        )
+    }
+
     /// A driver edge can arrive while the map match is briefly withdrawn.
     /// Remember only the OEM candidate present on the edge itself.
     pub(crate) fn cancel_stock_turn(&mut self, turn: Turn, steering_only: bool) {
@@ -103,6 +143,7 @@ impl super::CarrotServ {
             // The edge identifies its own candidate. Do not overwrite it
             // with the previous tick's approach when observing Driver.
             self.stock_turn.approach = None;
+            self.stock_turn.active_city = None;
             self.stock_turn.ramp = None;
             self.stock_turn.retired = Some((turn, Block::Driver));
         }
@@ -110,6 +151,35 @@ impl super::CarrotServ {
 }
 
 impl Profile {
+    fn distant(
+        &self,
+        settings: &Settings,
+        turn: Turn,
+        distance: f64,
+        ego: f64,
+        ratio: f64,
+    ) -> bool {
+        let target = settings.stock_atc_turn_speed * cluster_ratio(ratio) / 3.6;
+        let margin = (target * settings.stock_atc_turn_end).max(MIN_MARGIN);
+        let start = braking_start(
+            ego,
+            target,
+            margin,
+            settings.deceleration.min(COMFORT_DECEL),
+        );
+        turn.city
+            && matches!(settings.stock_atc_mode, 1..=3)
+            && self.started != Some(turn)
+            && self.retired.is_none_or(|(t, _)| t != turn)
+            && (1. ..=145.).contains(&settings.stock_atc_turn_speed)
+            && settings.stock_atc_turn_end.is_finite()
+            && settings.deceleration.is_finite()
+            && settings.deceleration > 0.
+            && ego.is_finite()
+            && ego >= 0.
+            && distance > start.max(TURN_DISTANCE)
+    }
+
     fn check_ramp(&mut self, turn: Turn, driver: bool) -> Result<(), Block> {
         if driver {
             self.retired = Some((turn, Block::Driver));
@@ -150,6 +220,12 @@ impl Profile {
             settings.stock_atc_turn_speed,
             settings.stock_atc_turn_end,
         ));
+        if !settings.vehicle_route_drive
+            || self.settings != config
+            || !matches!(observed, Err(NoMatch | Stale | Accelerating))
+        {
+            self.active_city = None;
+        }
         if self.settings != config {
             self.settings = config;
             pass_epoch = None;
@@ -198,12 +274,15 @@ impl Profile {
             return Err(Invalid);
         }
         if car.gas_pressed || car.brake_pressed {
-            if let Some(turn) = observed
-                .ok()
-                .map(|m| m.junction.turn)
-                .or_else(|| previous.map(|p| p.junction.turn))
-            {
-                self.retired = Some((turn, Driver));
+            if let Ok(matched) = observed {
+                let j = matched.junction;
+                if car.brake_pressed
+                    || !self.distant(settings, j.turn, j.distance, car.v_ego, car.v_clu_ratio)
+                {
+                    self.retired = Some((j.turn, Driver));
+                }
+            } else if let Some(old) = previous {
+                self.retired = Some((old.junction.turn, Driver));
             }
             return Err(Driver);
         }
@@ -270,6 +349,7 @@ impl Profile {
                 junction.distance = junction.distance.min(remaining);
             }
         }
+        self.active_city = Some(turn);
         self.approach = Some(Approach {
             junction: *junction,
             now,
@@ -338,11 +418,7 @@ impl Profile {
             (target, 3., "stock_ramp")
         };
         let decel = settings.deceleration.min(COMFORT_DECEL);
-        let ratio = if (0.5..=1.2).contains(&car.v_clu_ratio) {
-            car.v_clu_ratio
-        } else {
-            1.
-        };
+        let ratio = cluster_ratio(car.v_clu_ratio);
         let target_ms = target * ratio / 3.6;
         let ego = car.v_ego;
         let cruise = car.v_cruise.min(145.);
@@ -357,7 +433,7 @@ impl Profile {
         }
 
         let margin = (target_ms * end_seconds).max(MIN_MARGIN);
-        let start = (ego.powi(2) - target_ms.powi(2)).max(0.) / (2. * decel) + margin;
+        let start = braking_start(ego, target_ms, margin, decel);
         let continuous = previous.filter(|(turn, stamp, _)| {
             *turn == junction.turn && (0. ..=MAX_TICK_GAP).contains(&(now - stamp))
         });
@@ -384,6 +460,10 @@ impl Profile {
             .max(last_cap.min(cruise) - decel * 3.6 / ratio * (now - stamp))
             .min(last_cap)
             .min(cruise);
+        if city {
+            // The profile has started even if another limit wins this tick.
+            self.started = Some(junction.turn);
+        }
         self.last = Some((junction.turn, now, cap));
         (cap < cruise).then_some((cap, source))
     }
@@ -622,6 +702,32 @@ mod tests {
         assert!(!d.stock_atc_pass && !d.stock_atc_idle);
         let d = serv.tick_with_stock_junction(input, Some(j));
         assert!(!d.stock_atc_pass && !d.stock_atc_idle);
+    }
+
+    #[test]
+    fn matched_distant_gas_releases_but_a_started_profile_cannot_rearm() {
+        let (mut serv, mut input, mut j) = city(2);
+        j.distance = 198.;
+        input.car.as_mut().unwrap().gas_pressed = true;
+        let d = serv.tick_with_stock_junction(input.clone(), Some(j));
+        assert_ne!(d.source, "stock_turn");
+        input.car.as_mut().unwrap().gas_pressed = false;
+        j.distance = 50.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j)).source,
+            "stock_turn"
+        );
+        serv.tick_with_stock_observation(input.clone(), Err(Block::Stale));
+        j.distance = 190.;
+        input.car.as_mut().unwrap().gas_pressed = true;
+        serv.tick_with_stock_junction(input.clone(), Some(j));
+        input.car.as_mut().unwrap().gas_pressed = false;
+        j.distance = 50.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input, Some(j))
+                .stock_atc_status,
+            "driver"
+        );
     }
 
     #[test]

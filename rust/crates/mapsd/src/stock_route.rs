@@ -4,7 +4,9 @@ use crate::{
     renderer::{mercator, Position},
     vector_tile::HighwayRoad,
 };
-use openpilot_navd::stock_turn::{CITY_MAX_DISTANCE, DISTANCE_TOLERANCE, RAMP_MAX_DISTANCE};
+use openpilot_navd::stock_turn::{
+    CITY_MAX_DISTANCE, CITY_TRACKING_WINDOW, DISTANCE_TOLERANCE, RAMP_MAX_DISTANCE,
+};
 use std::collections::HashMap;
 
 const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
@@ -782,6 +784,8 @@ impl Graph {
                             exit.distance
                                 + if long_tail {
                                     DISPLAY_COMPETING_WINDOW
+                                } else if exit.city_turn {
+                                    CITY_TRACKING_WINDOW
                                 } else {
                                     window
                                 },
@@ -1006,7 +1010,7 @@ impl Graph {
                     }
                 && turn.distance <= request.horizon
         }) {
-            if !self.competing_junction_before(start, exit) {
+            if !self.competing_junction_before(start, exit, DISPLAY_COMPETING_WINDOW) {
                 let mut result = TurnMatch {
                     failure: MatchFailure::BranchMismatch,
                     connector: false,
@@ -1088,7 +1092,12 @@ impl Graph {
 
     // Look for a second same-side branch before the tolerance window as well.
     // trace_turn checks the known continuation beyond the selected junction.
-    fn competing_junction_before(&self, start: (usize, usize, Point), exit: Exit) -> bool {
+    fn competing_junction_before(
+        &self,
+        start: (usize, usize, Point),
+        exit: Exit,
+        window: f64,
+    ) -> bool {
         let (mut previous, mut current, snapped) = start;
         let mut traveled = distance(snapped, self.nodes[current].0);
         let direction = if exit.side == 1 { -1. } else { 1. };
@@ -1111,7 +1120,7 @@ impl Graph {
                 .map(|next| (turn(incoming, self.outgoing_bearing(current, next)), next))
                 .collect();
             if choices.len() > 1
-                && traveled >= exit.distance - DISPLAY_COMPETING_WINDOW
+                && traveled >= exit.distance - window
                 && (choices
                     .iter()
                     .any(|(angle, _)| angles.contains(&(direction * angle)))
@@ -1290,6 +1299,11 @@ impl Graph {
         let start = self
             .display_start(heading)
             .ok_or(MatchFailure::RoadPosition)?;
+        // A biased countdown can put an earlier same-side street just
+        // outside the acquisition window. It is a veto, never a fallback.
+        if exit.city_turn && self.competing_junction_before(start, exit, CITY_TRACKING_WINDOW) {
+            return Err(MatchFailure::CompetingJunction);
+        }
         let mut failure = MatchFailure::RoadContinuation;
         let path = self.trace_turn_with(start, exit, false, None, None, &mut failure);
         path.ok_or(failure)
@@ -1992,6 +2006,31 @@ mod tests {
         ] {
             assert!(Exit::selected(active, state, kind, side, distance).is_none());
         }
+    }
+
+    #[test]
+    fn city_tracking_veto_covers_both_sides_without_widening_acquisition() {
+        let city = Exit::city_turn(2, 150.).unwrap();
+        for extra in [112_f64, 188.] {
+            let mut g = Graph::default();
+            let mut from = -25.;
+            for y in [extra.min(150.), extra.max(150.)] {
+                g.edge([0., from], [0., y], 0, 1);
+                g.edge([0., y], [250., y], 0, 1);
+                from = y;
+            }
+            g.edge([0., from], [0., 360.], 0, 1);
+            assert_eq!(
+                g.model_path(0., city).err(),
+                Some(MatchFailure::CompetingJunction)
+            );
+        }
+        let mut g = Graph::default();
+        g.edge([0., -25.], [0., 188.], 0, 1);
+        g.edge([0., 188.], [0., 360.], 0, 1);
+        g.edge([0., 188.], [250., 188.], 0, 1);
+        assert!(g.model_path(0., city).is_err());
+        assert!(g.model_path(0., Exit::city_turn(2, 188.).unwrap()).is_ok());
     }
 
     #[test]

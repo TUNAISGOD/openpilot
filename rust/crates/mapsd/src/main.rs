@@ -367,19 +367,21 @@ fn exit_for(candidate: Candidate) -> Option<Exit> {
     }
 }
 
-fn send_match(publisher: &mut PubMaster, at: f64, matched: Option<(Candidate, f64)>) {
+fn send_match(publisher: &mut PubMaster, at: f64, matched: Option<stock_refresh::Junction>) {
     let mut message = capnp::message::Builder::new_default();
     let mut event = message.init_root::<event::Builder>();
     event.set_log_mono_time((at * 1e9) as u64);
     event.set_valid(matched.is_some());
     let mut state = event.init_map_render_state().init_stock_junction();
-    if let Some((candidate, distance)) = matched {
+    if let Some(junction) = matched {
+        let candidate = junction.candidate;
         state.set_route_start_mono_time(candidate.turn.epoch);
         state.set_turn_mono_time(candidate.turn.stamp);
         state.set_side(candidate.turn.side);
         state.set_city_turn(candidate.turn.city);
-        state.set_distance(distance as f32);
+        state.set_distance(junction.distance as f32);
         state.set_stock_distance(candidate.distance as f32);
+        state.set_proven_city_lead(junction.proven_city_lead);
     }
     if let Err(error) = publisher.send(
         "mapRenderState",
@@ -939,14 +941,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match path {
                             Ok(route) => {
                                 observation_reason = Some("stock_path_invalid");
-                                ControlPath::from_route(route, motion, candidate).and_then(|path| {
-                                    stock_refresh::Tracking::new(
-                                        path,
-                                        candidate,
-                                        motion,
-                                        stock_input?,
-                                        now,
-                                    )
+                                stock_input.and_then(|car| {
+                                    refresh.acquire(route, candidate, motion, car, now)
                                 })
                             }
                             Err(failure) => {

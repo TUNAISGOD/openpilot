@@ -198,28 +198,57 @@ pub fn fallback(state: &State) -> Result<Option<nav_instruction::Reader<'_>>, Er
     Ok(Some(topic!(state, "navInstruction", NavInstruction)))
 }
 
-fn speed_override(car: car_state::Reader<'_>) -> Result<bool, Block> {
+// A press that engaged cruise may be released after the first active tick.
+// Suppress only its own release, never another press, a brake or a Cancel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EngagePress {
+    turn: Turn,
+    button: car_state::button_event::Type,
+    at: u64,
+}
+
+fn speed_button(
+    car: car_state::Reader<'_>,
+    now: u64,
+    held: &mut Option<EngagePress>,
+) -> Result<bool, Block> {
     use car_state::button_event::Type;
-    Ok(car.get_gas_pressed()
-        || car.get_brake_pressed()
-        || car.get_cruise_cancel_state()
-        || car
-            .get_button_events()
-            .map_err(|_| Block::Invalid)?
-            .iter()
-            .any(|button| {
-                matches!(
-                    button.get_type(),
-                    Ok(Type::AccelCruise
-                        | Type::DecelCruise
-                        | Type::SetCruise
-                        | Type::ResumeCruise
-                        | Type::Cancel
-                        | Type::MainCruise
-                        | Type::PaddleLeft
-                        | Type::PaddleRight)
-                )
-            }))
+    let mut intervention = car.get_cruise_cancel_state();
+    for button in car.get_button_events().map_err(|_| Block::Invalid)? {
+        match button.get_type() {
+            Ok(kind @ (Type::SetCruise | Type::ResumeCruise | Type::MainCruise)) => {
+                let turn = Candidate::read(car, now).map(|c| c.turn).filter(|t| t.city);
+                let previous = held.take();
+                if button.get_pressed() {
+                    *held = turn.map(|turn| EngagePress {
+                        turn,
+                        button: kind,
+                        at: now,
+                    });
+                } else if previous.is_some_and(|p| {
+                    Some(p.turn) == turn
+                        && p.button == kind
+                        && now
+                            .checked_sub(p.at)
+                            .is_some_and(|age| age <= 1_000_000_000)
+                }) {
+                    continue;
+                }
+                intervention = true;
+            }
+            Ok(
+                Type::AccelCruise
+                | Type::DecelCruise
+                | Type::Cancel
+                | Type::PaddleLeft
+                | Type::PaddleRight,
+            ) => {
+                intervention = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(intervention)
 }
 
 fn steering_override(car: car_state::Reader<'_>) -> bool {
@@ -234,12 +263,14 @@ pub(crate) struct StockInputs {
     pub(crate) speed: bool,
     pub(crate) steering: bool,
     fault: Option<Block>,
+    held: Option<EngagePress>,
     speed_turn: Option<Turn>,
+    retire: bool,
     steering_turn: Option<Turn>,
 }
 
 impl StockInputs {
-    pub(crate) fn observe(&mut self, mut bytes: &[u8]) -> Result<(), Block> {
+    pub(crate) fn observe(&mut self, mut bytes: &[u8], serv: &CarrotServ) -> Result<(), Block> {
         let msg = capnp::serialize::read_message_from_flat_slice(&mut bytes, Default::default())
             .map_err(|_| Block::Invalid)?;
         let event = msg
@@ -252,11 +283,36 @@ impl StockInputs {
             self.fault = Some(Block::Invalid);
             return Ok(());
         }
-        let speed = speed_override(car)?;
+        // A malformed button list must not hide an independent brake tap.
+        let button =
+            speed_button(car, event.get_log_mono_time(), &mut self.held).unwrap_or_else(|fault| {
+                self.fault = Some(fault);
+                false
+            });
+        let priority = car.get_brake_pressed() || button;
+        let speed = priority || car.get_gas_pressed();
         let steering = steering_override(car);
         if speed || steering {
-            let turn = Candidate::read(car, event.get_log_mono_time()).map(|c| c.turn);
+            let candidate = Candidate::read(car, event.get_log_mono_time());
+            let turn = candidate.map(|c| c.turn);
             if speed {
+                // Check every frame. A later gas sample must not downgrade a
+                // button, a brake tap, or an override inside braking range.
+                if turn.is_some() && self.speed_turn.is_some() && turn != self.speed_turn {
+                    // A queued edge for the previous instruction cannot
+                    // retire a distant gas-only sample on its successor.
+                    self.retire = false;
+                }
+                // Gas can already be held when the first candidate appears
+                // within this batch. Only classify it against its own turn.
+                self.retire |= priority
+                    || candidate.is_some_and(|c| {
+                        !serv.distant_stock_gas(
+                            c,
+                            f64::from(car.get_v_ego()),
+                            f64::from(car.get_v_clu_ratio()),
+                        )
+                    });
                 self.speed = true;
                 self.speed_turn = turn.or(self.speed_turn);
             }
@@ -277,12 +333,25 @@ impl StockInputs {
         // Ramp speed control is independent of the city ATC setting.
         if !serv.settings.vehicle_route_drive
             || matches!(observation, Err(RouteOff | External | NonCity | NoRoute))
-            || (!ramp && (mode == 0 || matches!(observation, Err(Inactive))))
+            || (!ramp && mode == 0)
         {
             return observation;
         }
+        // Inactive is also the last sample before engagement. Only the
+        // falling edge of this same active approach can cancel it here.
+        if !ramp && matches!(observation, Err(Inactive)) {
+            if let Some(turn) = self
+                .speed_turn
+                .filter(|&turn| self.retire && serv.tracking_stock_city(turn))
+            {
+                serv.cancel_stock_turn(turn, false);
+            }
+            return observation;
+        }
         let same = |turn: Option<Turn>| turn.zip(current).is_none_or(|(a, b)| a == b);
-        if self.speed && same(self.speed_turn) {
+        // If the whole burst lacked a candidate, retain the existing
+        // Driver fallback for a previously matched turn or ramp.
+        if self.speed && (self.retire || self.speed_turn.is_none()) && same(self.speed_turn) {
             if let Some(turn) = self.speed_turn {
                 serv.cancel_stock_turn(turn, false);
             }
@@ -298,7 +367,13 @@ impl StockInputs {
                 _ => {}
             }
         }
-        self.fault.map_or(observation, Err)
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        if self.speed && same(self.speed_turn) {
+            return Err(Accelerating);
+        }
+        observation
     }
 }
 
@@ -306,10 +381,11 @@ impl StockInputs {
 pub(super) struct StockDriver {
     queue: Option<openpilot_msgq::MultiSubscriber>,
     packet: Vec<u8>,
+    held: Option<EngagePress>,
 }
 
 impl StockDriver {
-    fn drain(&mut self) -> Result<StockInputs, Block> {
+    fn drain(&mut self, serv: &CarrotServ) -> Result<StockInputs, Block> {
         if self.queue.is_none() {
             let service =
                 openpilot_messaging::services::lookup("carState").ok_or(Block::Invalid)?;
@@ -328,7 +404,10 @@ impl StockDriver {
             return Err(Block::Stale);
         }
         let queue = self.queue.as_mut().ok_or(Block::Invalid)?;
-        let mut batch = StockInputs::default();
+        let mut batch = StockInputs {
+            held: self.held,
+            ..Default::default()
+        };
         // Normally five frames. Bound work after a stall and reject the
         // observation while the queue catches up.
         for _ in 0..32 {
@@ -338,7 +417,7 @@ impl StockDriver {
             {
                 return Ok(batch);
             }
-            if batch.observe(&self.packet).is_err() {
+            if batch.observe(&self.packet, serv).is_err() {
                 batch.fault = Some(Block::Invalid);
             }
         }
@@ -355,22 +434,48 @@ impl StockDriver {
     ) -> Observation {
         if !onroad || !serv.settings.vehicle_route_drive {
             self.queue = None;
+            self.held = None;
             return junction;
         }
-        let batch = self.drain();
+        let batch = self.drain(serv);
         if (serv.settings.stock_atc_mode == 0 && junction.is_ok_and(|m| m.junction.turn.city))
             || matches!(
                 junction,
                 Err(Block::RouteOff | Block::External | Block::NonCity | Block::NoRoute)
             )
         {
+            self.held = None;
             return junction;
         }
-        batch?.apply(serv, junction)
+        self.apply_batch(serv, batch?, junction)
+    }
+
+    fn apply_batch(
+        &mut self,
+        serv: &mut CarrotServ,
+        batch: StockInputs,
+        junction: Observation,
+    ) -> Observation {
+        self.held = batch.held.filter(|p| {
+            batch.fault.is_none()
+                && (self.held == Some(*p)
+                    || (matches!(junction, Err(Block::Inactive))
+                        && !serv.tracking_stock_city(p.turn)))
+        });
+        batch.apply(serv, junction)
+    }
+
+    pub(super) fn stock_junction(&self, state: &State, now: f64, mode: u8) -> Observation {
+        read_stock_junction(state, now, mode, self.held)
     }
 }
 
-pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
+fn read_stock_junction(
+    state: &State,
+    now: f64,
+    mode: u8,
+    mut held: Option<EngagePress>,
+) -> Observation {
     use Block::*;
     // Do not reuse the last 800 ms match while mapsd withdraws it.
     if fallback(state)
@@ -422,7 +527,7 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
         if car.get_vehicle_sensors_invalid() {
             return Err(Invalid);
         }
-        if speed_override(car)? {
+        if speed_button(car, car_state.get_log_mono_time(), &mut held)? {
             return Err(Driver);
         }
     }
@@ -469,7 +574,7 @@ pub fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
         .filter(|t| t.seen)
         .and_then(|t| t.event().ok())
         .and_then(|e| lane_evidence(e, now_ns));
-    if !candidate.turn.city && speed_override(car)? {
+    if !candidate.turn.city && speed_button(car, car_state.get_log_mono_time(), &mut held)? {
         return Err(Driver);
     }
     if !candidate.allows_speed(car, lanes) {
@@ -508,10 +613,11 @@ fn map_junction(state: &State, now: f64, candidate: Candidate) -> Result<Junctio
         city: matched.get_city_turn(),
     };
     let distance = candidate
-        .remaining(
+        .remaining_with_lead(
             turn,
             f64::from(matched.get_distance()),
             f64::from(matched.get_stock_distance()),
+            matched.get_proven_city_lead(),
         )
         .ok_or(NoMatch)?;
     Ok(Junction { turn, distance })
@@ -667,6 +773,10 @@ mod stock_tests {
     use openpilot_messaging::state::Options;
     use Block::*;
 
+    fn stock_junction(state: &State, now: f64, mode: u8) -> Observation {
+        StockDriver::default().stock_junction(state, now, mode)
+    }
+
     fn frame(fill: impl FnOnce(event::Builder<'_>)) -> Vec<u8> {
         let mut msg = capnp::message::Builder::new_default();
         let mut e = msg.init_root::<event::Builder>();
@@ -705,6 +815,394 @@ mod stock_tests {
         Ok((CarrotServ::new(settings), input))
     }
 
+    fn city_edge(
+        distance: f32,
+        speed: f32,
+        change: impl FnOnce(car_state::Builder<'_>),
+    ) -> Vec<u8> {
+        frame(|e| {
+            let mut car = e.init_car_state();
+            car.set_can_valid(true);
+            car.set_gear_shifter(car_state::GearShifter::Drive);
+            car.set_vehicle_navi_map_turn_side(2);
+            car.set_v_ego(speed);
+            car.set_v_clu_ratio(1.);
+            let mut route = car.reborrow().init_vehicle_navi_display_route();
+            route.set_status(2);
+            route.set_start_mono_time(100);
+            route.set_turn_mono_time(200);
+            route.set_turn_side(2);
+            route.set_city_turn(true);
+            route.set_turn_distance(distance);
+            change(car);
+        })
+    }
+
+    #[test]
+    fn distant_gas_pauses_only_until_release_but_the_s06_cruise_edge_retires() -> Result<(), Error>
+    {
+        let (mut serv, mut input) = setup(2)?;
+        serv.settings.stock_atc_turn_speed = 25.;
+        serv.settings.stock_atc_turn_end = 2.;
+        let mut j = Junction {
+            turn: Turn {
+                epoch: 100,
+                stamp: 200,
+                side: 2,
+                city: true,
+            },
+            distance: 197.5,
+        };
+        input.car.as_mut().unwrap().v_ego = 7.;
+        serv.tick_with_stock_junction(input.clone(), Some(j));
+        let mut actual = serv.clone();
+        let mut batch = StockInputs::default();
+        batch
+            .observe(
+                &city_edge(211.4, 7., |c| {
+                    c.init_button_events(1).get(0).set_type(Type::AccelCruise)
+                }),
+                &actual,
+            )
+            .unwrap();
+        batch
+            .observe(&city_edge(210., 7., |_| {}), &actual)
+            .unwrap();
+        assert_eq!(batch.apply(&mut actual, Err(NoMatch)).unwrap_err(), Driver);
+        for stock in [207., 175., 150., 118.] {
+            input.now += 0.05;
+            input.car.as_mut().unwrap().gas_pressed = true;
+            for s in [&mut serv, &mut actual] {
+                let mut batch = StockInputs::default();
+                batch
+                    .observe(&city_edge(stock, 9.2, |mut c| c.set_gas_pressed(true)), s)
+                    .unwrap();
+                let obs = batch.apply(s, Err(Driver));
+                let d = s.tick_with_stock_observation(input.clone(), obs);
+                assert_ne!(d.source, "stock_turn");
+            }
+        }
+        input.car.as_mut().unwrap().gas_pressed = false;
+        input.car.as_mut().unwrap().v_ego = 10.;
+        input.now += 0.1;
+        j.distance = 32.;
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j)).source,
+            "stock_turn"
+        );
+        assert_eq!(
+            actual
+                .tick_with_stock_junction(input, Some(j))
+                .stock_atc_status,
+            "driver"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gas_held_before_the_first_city_candidate_cannot_retire_it() -> Result<(), Error> {
+        let (mut serv, mut input) = setup(2)?;
+        let mut batch = StockInputs::default();
+        for distance in [0., 0., 0., 177.6, 177.5] {
+            batch
+                .observe(
+                    &city_edge(distance, 9.5, |mut c| c.set_gas_pressed(true)),
+                    &serv,
+                )
+                .unwrap();
+        }
+        assert_eq!(batch.apply(&mut serv, Err(Inactive)).unwrap_err(), Inactive);
+        input.now += 0.05;
+        let j = Junction {
+            turn: Turn {
+                epoch: 100,
+                stamp: 200,
+                side: 2,
+                city: true,
+            },
+            distance: 25.,
+        };
+        assert_eq!(
+            serv.tick_with_stock_junction(input, Some(j)).source,
+            "stock_turn"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_braking_and_cruise_engagement_leave_the_city_turn_available() -> Result<(), Error> {
+        let (serv, input) = setup(2)?;
+        for button in [Type::SetCruise, Type::ResumeCruise, Type::MainCruise] {
+            let (mut publisher, mut driver) = driver_queue()?;
+            let mut s = serv.clone();
+            let mut next = input.clone();
+            for i in 0..4 {
+                let bytes = city_edge(180.9, 0., |mut c| match i {
+                    0 | 1 => c.set_brake_pressed(true),
+                    3 => {
+                        let mut edge = c.init_button_events(1).get(0);
+                        edge.set_type(button);
+                        edge.set_pressed(true);
+                    }
+                    _ => {}
+                });
+                publisher.send(&bytes).unwrap();
+                let obs = driver.guard(&mut s, true, Err(Inactive));
+                assert_eq!(
+                    s.tick_with_stock_observation(next.clone(), obs)
+                        .stock_atc_status,
+                    "inactive"
+                );
+                next.now += 0.05;
+            }
+            // Both the latest-state reader and the queued reader see the
+            // release on the first active tick. A second press is a veto.
+            let mut state = State::new(
+                &["carState", "carControl", "mapRenderState", "navInstruction"],
+                Options::default(),
+            )?;
+            for pressed in [false, true] {
+                let bytes = city_edge(180., 8., |c| {
+                    let mut edge = c.init_button_events(1).get(0);
+                    edge.set_type(button);
+                    edge.set_pressed(pressed);
+                });
+                publisher.send(&bytes).unwrap();
+                let control = frame(|e| {
+                    let mut cc = e.init_car_control();
+                    cc.set_long_active(true);
+                    cc.set_lat_active(true);
+                });
+                let map = frame(|e| {
+                    let mut j = e.init_map_render_state().init_stock_junction();
+                    j.set_route_start_mono_time(100);
+                    j.set_turn_mono_time(200);
+                    j.set_side(2);
+                    j.set_city_turn(true);
+                    j.set_stock_distance(180.);
+                    j.set_distance(175.);
+                });
+                state.update(next.now, &[bytes, control, map])?;
+                let matched = driver.stock_junction(&state, next.now, 2);
+                let obs = driver.guard(&mut s, true, matched);
+                let result = s.tick_with_stock_observation(next.clone(), obs);
+                assert_eq!(
+                    result.stock_atc_status,
+                    if pressed { "driver" } else { "approach" }
+                );
+                next.now += 0.05;
+                if !pressed {
+                    let mut approaching = s.clone();
+                    let near = Junction {
+                        distance: 25.,
+                        ..obs.unwrap().junction
+                    };
+                    approaching.tick_with_stock_observation(next.clone(), Err(NoMatch));
+                    assert_eq!(
+                        approaching
+                            .tick_with_stock_junction(next.clone(), Some(near))
+                            .source,
+                        "stock_turn"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disengagement_retires_only_the_current_active_approach() -> Result<(), Error> {
+        let (mut serv, mut input) = setup(2)?;
+        let j = Junction {
+            turn: Turn {
+                epoch: 100,
+                stamp: 200,
+                side: 2,
+                city: true,
+            },
+            distance: 25.,
+        };
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j)).source,
+            "stock_turn"
+        );
+        let brake = |s: &mut CarrotServ, stamp| {
+            let mut b = StockInputs::default();
+            b.observe(
+                &city_edge(45., 8., |mut c| {
+                    c.set_brake_pressed(true);
+                    c.get_vehicle_navi_display_route().set_turn_mono_time(stamp);
+                }),
+                s,
+            )
+            .unwrap();
+            b.apply(s, Err(Inactive))
+        };
+        let mut gap = serv.clone();
+        input.now += 0.05;
+        gap.tick_with_stock_observation(input.clone(), Err(NoMatch));
+        let obs = brake(&mut gap, j.turn.stamp);
+        gap.tick_with_stock_observation(input.clone(), obs);
+        assert_eq!(
+            gap.tick_with_stock_junction(input.clone(), Some(j))
+                .stock_atc_status,
+            "driver"
+        );
+
+        // A past start is not evidence of an active-to-inactive transition.
+        serv.tick_with_stock_observation(input.clone(), Err(Inactive));
+        let obs = brake(&mut serv, j.turn.stamp);
+        serv.tick_with_stock_observation(input.clone(), obs);
+        assert_eq!(
+            serv.tick_with_stock_junction(input.clone(), Some(j)).source,
+            "stock_turn"
+        );
+        let obs = brake(&mut serv, 201);
+        serv.tick_with_stock_observation(input.clone(), obs);
+        let next = Junction {
+            turn: Turn {
+                stamp: 201,
+                ..j.turn
+            },
+            ..j
+        };
+        assert_eq!(
+            serv.tick_with_stock_junction(input, Some(next)).source,
+            "stock_turn"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distant_gas_reserves_the_closest_city_match_and_never_masks_a_queue_fault(
+    ) -> Result<(), Error> {
+        let (mut s, _) = setup(2)?;
+        s.settings.stock_atc_turn_speed = 25.;
+        s.settings.stock_atc_turn_end = 2.;
+        for (distance, fault, reason) in [
+            (69., None, Driver),
+            (71., None, Accelerating),
+            (200., Some(Stale), Stale),
+            (200., Some(Invalid), Invalid),
+        ] {
+            let mut serv = s.clone();
+            let mut batch = StockInputs {
+                fault,
+                ..Default::default()
+            };
+            batch
+                .observe(
+                    &city_edge(distance, 7., |mut c| c.set_gas_pressed(true)),
+                    &serv,
+                )
+                .unwrap();
+            assert_eq!(batch.apply(&mut serv, Err(NoMatch)).unwrap_err(), reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn city_priority_edges_survive_gaps_inactive_ticks_and_later_gas() -> Result<(), Error> {
+        let (serv, mut input) = setup(2)?;
+        let j = Junction {
+            turn: Turn {
+                epoch: 100,
+                stamp: 200,
+                side: 2,
+                city: true,
+            },
+            distance: 25.,
+        };
+        input.now += 0.05;
+        for button in [
+            None,
+            Some(Type::MainCruise),
+            Some(Type::Cancel),
+            Some(Type::AccelCruise),
+            Some(Type::DecelCruise),
+            Some(Type::ResumeCruise),
+            Some(Type::SetCruise),
+        ] {
+            let mut s = serv.clone();
+            let mut previous = input.clone();
+            previous.now -= 0.05;
+            let far = Junction {
+                distance: 190.,
+                ..j
+            };
+            assert_eq!(
+                s.tick_with_stock_junction(previous, Some(far))
+                    .stock_atc_status,
+                "approach"
+            );
+            let mut batch = StockInputs::default();
+            for i in 0..5 {
+                batch
+                    .observe(
+                        &city_edge(207., 8., |mut c| match i {
+                            1 => {
+                                if let Some(kind) = button {
+                                    let mut edge = c.init_button_events(1).get(0);
+                                    edge.set_type(kind);
+                                    edge.set_pressed(true);
+                                } else {
+                                    c.set_brake_pressed(true)
+                                }
+                            }
+                            2 => c.set_gas_pressed(true),
+                            _ => {}
+                        }),
+                        &s,
+                    )
+                    .unwrap();
+            }
+            let obs = batch.apply(&mut s, Err(Inactive));
+            assert_eq!(obs.unwrap_err(), Inactive);
+            s.tick_with_stock_observation(input.clone(), obs);
+            assert_eq!(
+                s.tick_with_stock_junction(input.clone(), Some(j))
+                    .stock_atc_status,
+                "driver"
+            );
+            let next = Junction {
+                turn: Turn {
+                    epoch: 300,
+                    stamp: 400,
+                    ..j.turn
+                },
+                ..j
+            };
+            assert_eq!(
+                s.tick_with_stock_junction(input.clone(), Some(next)).source,
+                "stock_turn"
+            );
+        }
+        for (started, distance, speed) in [(true, 207., 7.), (false, 55., 7.), (false, 140., 19.)] {
+            let mut s = serv.clone();
+            if started {
+                assert_eq!(
+                    s.tick_with_stock_junction(input.clone(), Some(j)).source,
+                    "stock_turn"
+                );
+                s.tick_with_stock_observation(input.clone(), Err(Stale));
+            }
+            let mut batch = StockInputs::default();
+            batch
+                .observe(
+                    &city_edge(distance, speed, |mut c| c.set_gas_pressed(true)),
+                    &s,
+                )
+                .unwrap();
+            assert_eq!(batch.apply(&mut s, Err(NoMatch)).unwrap_err(), Driver);
+            assert_eq!(
+                s.tick_with_stock_junction(input.clone(), Some(j))
+                    .stock_atc_status,
+                "driver"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn stock_driver_keeps_a_single_edge_between_latest_samples() -> Result<(), Error> {
         let (mut serv, input) = setup(2)?;
@@ -722,6 +1220,7 @@ mod stock_tests {
             turn_block: None,
         };
         let matched = Ok(city);
+        let initial = serv.clone();
         let batch = |change: fn(car_state::Builder<'_>)| {
             let mut batch = StockInputs::default();
             for i in 0..5 {
@@ -743,7 +1242,7 @@ mod stock_tests {
                         change(c);
                     }
                 });
-                batch.observe(&packet).unwrap();
+                batch.observe(&packet, &initial).unwrap();
             }
             batch
         };
@@ -1117,6 +1616,61 @@ mod stock_tests {
                 .source,
             "stock_ramp"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn s07_proven_city_lead_keeps_a_continuous_speed_profile_at_fifty_kph() -> Result<(), Error> {
+        let (mut serv, mut input) = setup(2)?;
+        serv.settings.stock_atc_turn_speed = 25.;
+        serv.settings.stock_atc_turn_end = 2.;
+        serv.settings.deceleration = 1.;
+        let speed = 50. / 3.6;
+        input.car.as_mut().unwrap().v_ego = speed;
+        let mut state = State::new(
+            &["carState", "carControl", "mapRenderState", "navInstruction"],
+            Options::default(),
+        )?;
+        let mut started = false;
+        for i in 0..160 {
+            let bias = [15., 23., 31., 34., 37., 32., 35., 31.][i / 20];
+            let elapsed = i as f64 * 0.05;
+            let stock = 168. - speed * elapsed;
+            input.distance_traveled = elapsed * speed;
+            input.now = 10. + elapsed;
+            let mut messages = vec![
+                city_edge(stock as f32, speed as f32, |_| {}),
+                frame(|e| {
+                    let mut control = e.init_car_control();
+                    control.set_long_active(true);
+                    control.set_lat_active(true);
+                }),
+            ];
+            if i % 10 == 0 {
+                messages.push(frame(|mut e| {
+                    e.set_log_mono_time((input.now * 1e9) as u64);
+                    let mut j = e.init_map_render_state().init_stock_junction();
+                    j.set_route_start_mono_time(100);
+                    j.set_turn_mono_time(200);
+                    j.set_side(2);
+                    j.set_city_turn(true);
+                    j.set_distance((stock - bias) as f32);
+                    j.set_stock_distance(stock as f32);
+                    j.set_proven_city_lead(i >= 20);
+                }));
+            }
+            state.update(input.now, &messages)?;
+            let observation = stock_junction(&state, input.now, 2);
+            let distance = observation.unwrap().junction.distance;
+            assert!((distance - (stock - bias)).abs() < 0.01);
+            let d = serv.tick_with_stock_observation(input.clone(), observation);
+            if started || distance < 85. {
+                assert_eq!(d.source, "stock_turn");
+            }
+            started |= d.source == "stock_turn";
+            assert_eq!(d.stock_atc_turn.is_some(), distance < 30.);
+        }
+        assert!(started);
         Ok(())
     }
 

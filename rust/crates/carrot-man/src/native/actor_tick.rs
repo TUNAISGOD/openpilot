@@ -207,7 +207,7 @@ pub(super) fn tick(context: Tick<'_>) -> Result<(), Error> {
     } else if !onroad || !inputs.selfdrive_active {
         Err(Block::Inactive)
     } else {
-        bus::stock_junction(&sub.state, mono, owner.serv.settings.stock_atc_mode)
+        stock_driver.stock_junction(&sub.state, mono, owner.serv.settings.stock_atc_mode)
     };
     // The button edge which engages cruise can precede the first active tick.
     let junction = stock_driver.guard(&mut owner.serv, onroad, junction);

@@ -7,6 +7,8 @@ use openpilot_cereal::{
 };
 
 pub const DISTANCE_TOLERANCE: f64 = 30.;
+/// Only a confirmed city approach may put the map point this far before the OEM point.
+pub const CITY_TRACKING_WINDOW: f64 = DISTANCE_TOLERANCE + 10.;
 pub const CITY_MAX_DISTANCE: f64 = 300.;
 pub const RAMP_MAX_DISTANCE: f64 = 450.;
 pub const MIN_DISTANCE: f64 = 1.;
@@ -220,9 +222,29 @@ impl Candidate {
     /// Correct the matched map distance with the latest decrement in the
     /// same stock candidate. Both distances are to fixed points on approach.
     pub fn remaining(self, turn: Turn, map_distance: f64, stock_distance: f64) -> Option<f64> {
-        let offset = map_distance - stock_distance;
-        let distance = self.distance + offset;
-        (self.turn == turn && offset.abs() <= DISTANCE_TOLERANCE && distance >= MIN_DISTANCE)
+        self.remaining_with_lead(turn, map_distance, stock_distance, false)
+    }
+
+    /// Only mapsd can attest to the same unambiguous branch and its approach
+    /// history. A new lookup or an older publisher has no such evidence.
+    pub fn remaining_with_lead(
+        self,
+        turn: Turn,
+        map_distance: f64,
+        stock_distance: f64,
+        proven_city_lead: bool,
+    ) -> Option<f64> {
+        let lead = stock_distance - map_distance;
+        let distance = self.distance - lead;
+        let extended = proven_city_lead
+            && turn.city
+            && self.distance <= stock_distance
+            && stock_distance <= CITY_MAX_DISTANCE
+            && map_distance >= MIN_DISTANCE
+            && (0. ..=CITY_TRACKING_WINDOW).contains(&lead);
+        (self.turn == turn
+            && (lead.abs() <= DISTANCE_TOLERANCE || extended)
+            && distance >= MIN_DISTANCE)
             .then_some(distance)
     }
 }
@@ -273,6 +295,59 @@ mod tests {
                 .set_status(status);
             assert!(Candidate::read(car.reborrow_as_reader(), 300).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_proven_city_lead_extends_the_published_distance_in_one_direction() {
+        let mut candidate = Candidate {
+            turn: Turn {
+                epoch: 1,
+                stamp: 2,
+                side: 2,
+                city: true,
+            },
+            distance: 95.,
+        };
+        let turn = candidate.turn;
+        assert_eq!(candidate.remaining(turn, 69., 100.), None);
+        for (map, proof, expected) in [
+            (70., false, Some(65.)),
+            (69., false, None),
+            (69., true, Some(64.)),
+            (60., true, Some(55.)),
+            (59.99, true, None),
+            (130., true, Some(125.)),
+            (130.01, true, None),
+            (f64::NAN, true, None),
+        ] {
+            assert_eq!(
+                candidate.remaining_with_lead(turn, map, 100., proof),
+                expected
+            );
+        }
+        for other in [
+            Turn { epoch: 3, ..turn },
+            Turn { stamp: 4, ..turn },
+            Turn { side: 1, ..turn },
+        ] {
+            assert!(candidate
+                .remaining_with_lead(other, 69., 100., true)
+                .is_none());
+        }
+        candidate.distance = 101.;
+        assert!(candidate
+            .remaining_with_lead(turn, 69., 100., true)
+            .is_none());
+        candidate.distance = 31.;
+        assert!(candidate
+            .remaining_with_lead(turn, 69., 100., true)
+            .is_none());
+        candidate.turn.city = false;
+        candidate.distance = 95.;
+        assert_eq!(
+            candidate.remaining_with_lead(candidate.turn, 69., 100., true),
+            None
+        );
     }
 
     #[test]
