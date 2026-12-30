@@ -408,6 +408,70 @@ mod tests {
         assert!(inputs.pt.states.contains_key(&0x4DC));
     }
 
+    #[test]
+    fn hda_clock_waits_for_a_usable_country_and_keeps_the_zone() {
+        use super::super::state::{CanSetup, State};
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = openpilot_params::Params::open(root.path(), "d").unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc");
+        let mut state = State::new(
+            canfd("HYUNDAI_TUCSON_4TH_GEN"),
+            settings,
+            CanSetup {
+                path: &path,
+                fingerprints: &[(0, vec![(0x4F0, 8)])],
+                now_ns: 0,
+            },
+        )
+        .unwrap();
+        // Register the capture normally discovered by the monitor after startup.
+        state.inputs.pt.add("HDA_INFO_4A3", None, false, 0).unwrap();
+        assert!(state
+            .inputs
+            .capture((Channel::Pt, "HDA_INFO_4A3", "hda_info_4a3"), false, 0)
+            .unwrap());
+        let mut packer = openpilot_can::packer::Packer::new(Arc::clone(&state.inputs.pt.dbc));
+        let clock = packer
+            .pack(
+                "LOCAL_TIME",
+                &[("YEAR", 26.), ("MONTH", 12.), ("DATE", 31.), ("HOURS", 10.)],
+                None,
+            )
+            .unwrap();
+        // 10:00 in Seoul is 01:00 UTC.
+        let seoul = 1_798_678_800_000;
+        for (mono_time, country, expected, datetime) in [
+            (1_000_000_000, 1023., None, 0),
+            (1_200_000_000, 0., None, 0),
+            (1_400_000_000, 410., Some("Asia/Seoul"), seoul),
+            (1_600_000_000, 1023., Some("Asia/Seoul"), seoul),
+        ] {
+            let hda = packer
+                .pack("HDA_INFO_4A3", &[("CountryCode", country)], None)
+                .unwrap();
+            let frames = [(0x4A3, hda), (0x4F0, clock.clone())]
+                .map(|(address, data)| openpilot_can::Frame {
+                    address,
+                    bus: 0,
+                    data,
+                })
+                .into();
+            let message = state
+                .update(&[Packet { mono_time, frames }], mono_time)
+                .unwrap();
+            assert_eq!(state.time_zone, expected, "{country}");
+            assert_eq!(state.zone.is_some(), expected.is_some(), "{country}");
+            let out = message
+                .get_root_as_reader::<openpilot_cereal::car_capnp::car_state::Reader>()
+                .unwrap();
+            assert_eq!(out.get_datetime(), datetime, "{country}");
+            // Waiting for the country must not delay the CAN alive check of LOCAL_TIME.
+            assert!(state.inputs.pt.states.contains_key(&0x4F0), "{country}");
+        }
+    }
+
     /// Tucson ramp PROSHORT is on 0x4DC; other CAN-FD cars keep the old 0x4B0 assumption.
     #[test]
     fn tucson_captures_ramp_from_4dc_and_others_from_4b0() {

@@ -239,7 +239,9 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     super::fd_cruise::update(state, ret.reborrow(), now)?;
     super::fd_corner::update(state, ret.reborrow())?;
     let mut camera = false;
+    let mut hda = false;
     if let Some(data) = state.inputs.captured("hda_info_4a3")? {
+        hda = true;
         let mut limit = get(&data, "SPEED_LIMIT")?;
         if !state.metric {
             limit *= 1.609344;
@@ -247,11 +249,13 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         ret.set_speed_limit(float32(if limit < 255. { limit } else { 0. })?);
         camera = get(&data, "MapSource")?.trunc() == 2.;
         if state.time_zone.is_none() {
-            let zone = super::local_time::country_zone(
-                get(&data, "CountryCode")?.to_i32().ok_or(Error::Numeric)?,
-            );
-            state.time_zone = Some(zone);
-            state.zone = Some(super::local_time::Zone::load(zone)?);
+            // The head unit can send 1023 for up to 30 seconds after a cold start.
+            let country = get(&data, "CountryCode")?.to_i32().ok_or(Error::Numeric)?;
+            if !matches!(country, 0 | 1023) {
+                let zone = super::local_time::country_zone(country);
+                state.time_zone = Some(zone);
+                state.zone = Some(super::local_time::Zone::load(zone)?);
+            }
         }
     }
     if state.navigation.wrapped {
@@ -309,10 +313,13 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         }
     }
     if state.capabilities.local_time {
-        if let Some(zone) = &state.zone {
+        // Watch LOCAL_TIME from the first HDA frame, so a late country cannot change CAN validity.
+        if hda {
             state
                 .inputs
                 .signal(Channel::Pt, "LOCAL_TIME", "YEAR", now)?;
+        }
+        if let Some(zone) = &state.zone {
             if let Some(value) = super::local_time::timestamp(
                 zone,
                 &state.inputs.values(Channel::Pt, "LOCAL_TIME")?,
