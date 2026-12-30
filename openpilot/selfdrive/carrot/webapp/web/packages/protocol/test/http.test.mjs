@@ -293,3 +293,43 @@ test('cancellation before dispatch and during body reads is distinct from a dead
   assert.equal(visit.signal.aborted, false);
   assert.equal(fetch.mock.callCount(), 2);
 });
+
+test('blackbox requires a separate POST and accepts only a bounded camera-specific MP4', async t => {
+  const { downloadBlackbox, dashcamDownloadUrl } = await import('@carrot/protocol');
+  const { signal } = new AbortController();
+  const video = Uint8Array.of(0, 0, 0, 32, 102, 116, 121, 112);
+  const name = '2026-12-30_081523_fcamera_blackbox.mp4';
+  const headers = { 'Content-Type': 'video/mp4', 'Content-Length': String(video.length),
+    'Content-Disposition': 'attachment; filename="' + name + '"' };
+  const replies = [
+    new Response(video, { headers }),
+    new Response(video, { headers: { ...headers, 'Content-Length': String(96 * 1024 ** 2 + 1) } }),
+    new Response(new Uint8Array(8), { headers }),
+    new Response(video, { headers }),
+  ];
+  const fetch = intercept(t, () => replies.shift());
+  const save = (camera = 'fcamera') => downloadBlackbox('route--7', { camera, corner: 'top_right' }, signal);
+  assert.doesNotMatch(dashcamDownloadUrl('route', { revision: 'r', stamp: 's', all: true, kinds: 'front' }), /blackbox/);
+  assert.equal(fetch.mock.calls.length, 0);
+  const file = await save();
+  assert.equal(file.name, name);
+  assert.deepEqual(new Uint8Array(await file.blob.arrayBuffer()), video);
+  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(url.pathname, '/api/v1/logs/segments/route--7/blackbox');
+  assert.equal(init.method, 'POST');
+  assert.deepEqual(JSON.parse(init.body), { camera: 'fcamera', corner: 'top_right' });
+  await assert.rejects(save(), { kind: 'invalid' });
+  await assert.rejects(save(), { kind: 'invalid' });
+  await assert.rejects(save('ecamera'), { kind: 'invalid' });
+});
+
+test('blackbox exposes parked, busy and invalid clock errors without retrying', async t => {
+  const { downloadBlackbox } = await import('@carrot/protocol');
+  const statuses = [409, 429, 422];
+  const fetch = intercept(t, () => new Response(null, { status: statuses.shift() }));
+  for (const status of [409, 429, 422]) {
+    await assert.rejects(downloadBlackbox('route--0', { camera: 'ecamera', corner: 'bottom_right' },
+      new AbortController().signal), { kind: 'http', status });
+  }
+  assert.equal(fetch.mock.calls.length, 3);
+});

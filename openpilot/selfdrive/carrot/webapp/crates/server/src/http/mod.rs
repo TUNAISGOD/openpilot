@@ -173,7 +173,7 @@ async fn capabilities(
                 DASHCAM_RECENT => logs.dashcam.as_ref().is_some_and(|source| {
                     source.recent_enabled(*name == stringify!(mark_dashcam_recent))
                 }),
-                DASHCAM_THUMBNAIL | DASHCAM_PREVIEW | DASHCAM_VIDEO => {
+                DASHCAM_THUMBNAIL | DASHCAM_PREVIEW | DASHCAM_VIDEO | DASHCAM_BLACKBOX => {
                     logs.dashcam.is_some() && logs.media_enabled()
                 }
                 RECORDINGS | RECORDING_INFO | RECORDING_VIDEO | RECORDING_DOWNLOAD => {
@@ -285,11 +285,21 @@ fn problem_response(
     code: ErrorCode,
     result: Option<carrot_protocol::ApplyResult>,
 ) -> Response {
+    problem_with_detail(id, status, code, result, None)
+}
+
+fn problem_with_detail(
+    id: RequestId,
+    status: StatusCode,
+    code: ErrorCode,
+    result: Option<carrot_protocol::ApplyResult>,
+    detail: Option<&str>,
+) -> Response {
     let problem = ApiError {
         problem_type: "about:blank".into(),
         title: status.canonical_reason().unwrap_or("Unknown status").into(),
         status: status.as_u16(),
-        detail: None,
+        detail: detail.map(str::to_owned),
         code,
         request_id: id.0.to_string(),
         result,
@@ -412,6 +422,7 @@ routes!(
     get DASHCAM_FILE => read_dashcam_file: Read,
     get DASHCAM_DOWNLOAD_PREVIEW => preview_dashcam_download: Read,
     get DASHCAM_DOWNLOAD => download_dashcam: Read,
+    post DASHCAM_BLACKBOX => download_blackbox: Maintenance,
     get DASHCAM_RECENT => read_dashcam_recent: Read,
     patch DASHCAM_RECENT => mark_dashcam_recent: Maintenance,
     get DASHCAM_THUMBNAIL => dashcam_thumbnail: Read,

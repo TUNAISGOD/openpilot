@@ -42,6 +42,9 @@ subtle = "2"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bzip2 = "0.6"
+chrono = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 wire.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 rustix = { workspace = true, features = ["process", "thread", "time", "pty", "termios"] }

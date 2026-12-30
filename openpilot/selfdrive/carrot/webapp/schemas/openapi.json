@@ -2229,6 +2229,92 @@
         }
       }
     },
+    "/api/v1/logs/segments/{segment}/blackbox": {
+      "post": {
+        "tags": [],
+        "operationId": "download_blackbox",
+        "parameters": [
+          {
+            "name": "segment",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlackboxDownload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "H.264 MP4 with KST date and time burned into one camera recording",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Offroad state cannot be confirmed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Recording time or camera index unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Another export is running",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/logs/segments/{segment}/sources": {
       "get": {
         "tags": [],
@@ -6902,6 +6988,38 @@
           },
           "payload": {
             "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "BlackboxCamera": {
+        "type": "string",
+        "enum": [
+          "fcamera",
+          "ecamera"
+        ]
+      },
+      "BlackboxCorner": {
+        "type": "string",
+        "enum": [
+          "bottom_right",
+          "top_right",
+          "top_left"
+        ]
+      },
+      "BlackboxDownload": {
+        "type": "object",
+        "description": "A separate export request. No option on a source, playlist or archive can burn in text.",
+        "required": [
+          "camera",
+          "corner"
+        ],
+        "properties": {
+          "camera": {
+            "$ref": "#/components/schemas/BlackboxCamera"
+          },
+          "corner": {
+            "$ref": "#/components/schemas/BlackboxCorner"
           }
         },
         "additionalProperties": false

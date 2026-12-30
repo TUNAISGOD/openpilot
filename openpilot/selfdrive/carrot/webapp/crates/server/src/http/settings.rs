@@ -316,6 +316,7 @@ impl SettingsSource {
             return false;
         }
         match path {
+            super::DASHCAM_BLACKBOX => self.root.is_some(),
             #[cfg(unix)]
             super::ASSISTANT => self.assistant.is_some(),
             #[cfg(target_os = "linux")]

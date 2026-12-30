@@ -1,5 +1,7 @@
 //! The host supplies the recording tree independently of the writable web state.
 #[cfg(target_os = "linux")]
+pub(crate) mod blackbox;
+#[cfg(target_os = "linux")]
 pub(crate) mod media;
 pub(crate) mod recordings;
 #[cfg(unix)]

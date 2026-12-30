@@ -768,6 +768,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/logs/segments/{segment}/blackbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["download_blackbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/logs/segments/{segment}/sources": {
         parameters: {
             query?: never;
@@ -2276,6 +2292,15 @@ export interface components {
             expected_revision: string;
             keys: string[];
             payload: string;
+        };
+        /** @enum {string} */
+        BlackboxCamera: "fcamera" | "ecamera";
+        /** @enum {string} */
+        BlackboxCorner: "bottom_right" | "top_right" | "top_left";
+        /** @description A separate export request. No option on a source, playlist or archive can burn in text. */
+        BlackboxDownload: {
+            camera: components["schemas"]["BlackboxCamera"];
+            corner: components["schemas"]["BlackboxCorner"];
         };
         BluetoothChange: {
             /** @enum {string} */
@@ -5887,6 +5912,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DashcamSegments"];
+                };
+            };
+            /** @description Request failed */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    download_blackbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                segment: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlackboxDownload"];
+            };
+        };
+        responses: {
+            /** @description H.264 MP4 with KST date and time burned into one camera recording */
+            200: {
+                headers: {
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "video/mp4": Blob;
+                };
+            };
+            /** @description Offroad state cannot be confirmed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Recording time or camera index unavailable */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Another export is running */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Request failed */

@@ -195,6 +195,16 @@ Logs has `Dashcam` and `Screen Record` tabs.
 
 See [Sending Dashcam Logs for Analysis](dashcam-log-sharing.md) for the complete problem-selection and upload procedure.
 
+#### Blackbox mode download
+
+1. Park and turn off the ignition. In the download dialog for one segment, choose `Blackbox mode download`.
+2. Select the high-resolution front camera (`fcamera.hevc`) or wide camera (`ecamera.hevc`). The date and time default to the bottom right. You can also choose the top right or top left.
+3. Select `Convert to MP4` and keep the dialog open. When ready, tap `Save MP4`. An example filename is `2026-12-30_081523_fcamera_blackbox.mp4`.
+
+The H.264 MP4 copy shows only the Korean date and time, such as `2026-12-30 08:15:23 KST`. The text remains visible with subtitles disabled. The original recording, normal playback, downloads and uploads stay unchanged.
+
+Only one camera and segment can be converted at a time. Turning on the ignition or closing the dialog cancels conversion. The time depends on the recorded device clock and camera index. An incorrect device clock can produce an incorrect timestamp. Missing timing data or conflicting clock readings prevent conversion. You can still download the original.
+
 ### Screen Record
 
 The newest files appear first with name, saved time, and size. Select a row to play it or use the download button on the right to save the original. This tab displays existing recordings; start and stop recording with `Record` on the Drive page.

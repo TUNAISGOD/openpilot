@@ -290,3 +290,19 @@ export function navigationPreview(signal: AbortSignal): Promise<{ status: string
     return { status, image: await readBlob(response, mime, active, downloads[route]) };
   });
 }
+
+const blackboxRoute = '/api/v1/logs/segments/{segment}/blackbox';
+export type BlackboxDownload = components['schemas']['BlackboxDownload'];
+
+/** A user gesture starts one bounded export. Keep the resulting Blob for an explicit save tap on iOS. */
+export function downloadBlackbox(segment: string, body: BlackboxDownload, signal: AbortSignal) {
+  return request('post', blackboxRoute, { path: { segment }, body, signal, timeoutMs: 300_000 },
+    async (response, mime, active) => {
+      const disposition = response.headers.get('content-disposition') ?? '';
+      const match = /^attachment; filename="(\d{4}-\d{2}-\d{2}_\d{6}_(fcamera|ecamera)_blackbox\.mp4)"$/.exec(disposition);
+      if (!match || match[2] !== body.camera) throw new HttpError('invalid');
+      const blob = await readBlob(response, mime, active, { mime: 'video/mp4', maxBytes: 96 * 1024 * 1024, signature: [] });
+      if (await blob.slice(4, 8).text() !== 'ftyp') throw new HttpError('invalid');
+      return { name: match[1], blob };
+    });
+}

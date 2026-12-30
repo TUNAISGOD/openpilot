@@ -33,6 +33,7 @@ mod native;
 mod navi;
 #[cfg(feature = "native")]
 mod navi_collector;
+pub mod recording;
 #[cfg(feature = "native")]
 mod relay;
 

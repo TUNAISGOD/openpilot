@@ -149,3 +149,29 @@ pub struct ScreenRecordingInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frames: Option<u32>,
 }
+
+/// A separate export request. No option on a source, playlist or archive can burn in text.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct BlackboxDownload {
+    pub camera: BlackboxCamera,
+    pub corner: BlackboxCorner,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum BlackboxCamera {
+    Fcamera,
+    Ecamera,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum BlackboxCorner {
+    BottomRight,
+    TopRight,
+    TopLeft,
+}

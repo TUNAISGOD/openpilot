@@ -111,7 +111,8 @@ impl Key {
 }
 
 pub(crate) struct Media {
-    executable: PathBuf,
+    pub(super) executable: PathBuf,
+    pub(crate) blackbox: std::sync::Arc<Semaphore>,
     waiting: Semaphore,
     workers: Semaphore,
     cache: Mutex<VecDeque<(Key, Bytes)>>,
@@ -120,7 +121,7 @@ pub(crate) struct Media {
 }
 
 /// Never on the recording disk, and gone with its last reader.
-fn memory() -> Result<File, Error> {
+pub(super) fn memory() -> Result<File, Error> {
     use rustix::fs::{MemfdFlags, memfd_create};
     memfd_create("dashcam-video", MemfdFlags::CLOEXEC)
         .map(File::from)
@@ -136,6 +137,7 @@ impl Media {
     pub(crate) fn new(executable: PathBuf) -> Self {
         Self {
             executable,
+            blackbox: std::sync::Arc::new(Semaphore::new(1)),
             waiting: Semaphore::new(16),
             workers: Semaphore::new(2),
             cache: Mutex::default(),

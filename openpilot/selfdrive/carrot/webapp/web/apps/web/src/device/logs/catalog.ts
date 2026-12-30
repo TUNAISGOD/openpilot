@@ -85,6 +85,7 @@ export function createLogCatalog(features: Capabilities, sort: () => Order, vide
     /** The transfer that was just started, by its job. */
     sent, openSent: (id: string) => { setSent(id); }, closeSent: () => setSent(undefined),
     trip, openTrip: setTrip, closeTrip: () => setTrip(undefined),
+    canBlackbox: canPlay && supportsFeature(features, 'download_blackbox'),
     canPlay, canConvert, playback, supported, wide, order, setOrder, refresh, segmentsOf,
     routes: routes.items, routeTotal: routes.total, loadingRoutes: routes.loading, routeError: routes.failed,
     hasMoreRoutes: routes.more, loadRoutes: () => { void loadRoutes(); },

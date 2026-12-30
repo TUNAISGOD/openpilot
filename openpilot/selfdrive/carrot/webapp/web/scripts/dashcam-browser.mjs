@@ -39,7 +39,7 @@ export async function checkDashcam(page, base) {
     if (mode === 'read-only') {
       data.supported_features = data.supported_features.filter(name =>
         !name.includes('upload') && !name.includes('thumbnail') && !['dashcam_preview', 'delete_screen_recording', 'cancel_job'].includes(name));
-    } else data.supported_features.push('mark_dashcam_recent');
+    } else data.supported_features.push('mark_dashcam_recent', 'download_blackbox');
     if (mode === 'convert') data.supported_features.push('dashcam_video');
     return route.fulfill({ json: data });
   };

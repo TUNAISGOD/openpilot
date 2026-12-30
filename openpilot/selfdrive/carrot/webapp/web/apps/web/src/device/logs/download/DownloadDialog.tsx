@@ -8,12 +8,13 @@ import { labels } from '../labels';
 import { downloadLabels } from './labels';
 import { defaults, downloadUrl, individual, previewDownload } from './session';
 import type { SegmentSelection } from '../snapshot';
+import { BlackboxDialog } from './BlackboxDialog';
 import './download.css';
 
 type Kind = DashcamFile['kind'];
 
 export function DownloadDialog(props: {
-  locale: Locale; selection: SegmentSelection; single: boolean; convert: boolean; close: () => void; done?: () => void;
+  locale: Locale; selection: SegmentSelection; single: boolean; convert: boolean; blackbox: boolean; close: () => void; done?: () => void;
 }) {
   const t = () => downloadLabels[props.locale];
   const logs = () => labels[props.locale];
@@ -28,6 +29,11 @@ export function DownloadDialog(props: {
   const [preview, setPreview] = createSignal<DashcamDownloadPreview>();
   const [failed, setFailed] = createSignal(false);
   const [kinds, setKinds] = createSignal(defaults);
+  const [blackbox, setBlackbox] = createSignal(false);
+  const segment = () => {
+    const { route, all, ids } = props.selection;
+    return props.blackbox && !all && ids.length === 1 ? route + '--' + ids[0] : undefined;
+  };
 
   createEffect(() => ({ selection: props.selection, attempt: attempt() }), ({ selection }) => {
     const request = new AbortController();
@@ -61,6 +67,9 @@ export function DownloadDialog(props: {
   };
 
   return (
+    <Show when={!blackbox()} fallback={
+      <BlackboxDialog locale={props.locale} segment={segment()!} back={() => setBlackbox(false)} close={props.close} saved={saved} />
+    }>
     <Dialog open class="log-download" title={t().title} closeLabel={logs().close} onClose={props.close}
       footer={<>
         <Button onClick={props.close}>{t().cancel}</Button>
@@ -89,6 +98,9 @@ export function DownloadDialog(props: {
           <LoadingDelay><span role="status"><Spinner size="sm" /> {logs().loading}</span></LoadingDelay>
         }>{data => <>
           <p class="log-download__summary cw-supporting-text" role="status">{summary()}</p>
+          <Show when={segment() && (option('front')?.files || option('wide')?.files)}>
+            <Button onClick={() => setBlackbox(true)}>{t().blackbox}</Button>
+          </Show>
           <Show when={props.single}>
             <details class="log-download__single">
               <summary>{t().single} · {props.selection.route}--{props.selection.ids[0]}</summary>
@@ -106,5 +118,6 @@ export function DownloadDialog(props: {
         </>}</Show>
       </Show>
     </Dialog>
+    </Show>
   );
 }

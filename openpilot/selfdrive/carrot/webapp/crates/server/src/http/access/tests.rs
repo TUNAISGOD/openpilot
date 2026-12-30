@@ -12,6 +12,8 @@ use tower::ServiceExt;
 mod assistant;
 #[cfg(unix)]
 mod audit;
+#[cfg(target_os = "linux")]
+mod blackbox;
 #[cfg(unix)]
 mod popular;
 #[cfg(unix)]

@@ -1,7 +1,9 @@
 #[cfg(unix)]
 mod archive;
+mod blackbox;
 #[cfg(unix)]
 mod download;
+pub(super) use blackbox::*;
 
 use super::{ApiPath, Dashcam, LogSources, RequestId, failure, invalid_json};
 use axum::{

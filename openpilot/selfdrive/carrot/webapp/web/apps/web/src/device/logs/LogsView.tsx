@@ -189,7 +189,7 @@ function DashcamList(props: {
         <TransferDialog id={id} inbox={props.inbox} locale={props.locale} close={catalog.closeSent} />
       }</Show>
       <Show keyed when={catalog.download()}>{({ source, done, single }) =>
-        <DownloadDialog selection={source} single={!!single} convert={catalog.canConvert} locale={props.locale}
+        <DownloadDialog selection={source} single={!!single} convert={catalog.canConvert} blackbox={catalog.canBlackbox} locale={props.locale}
           close={catalog.closeDownload} done={done} />
       }</Show>
       <Show when={catalog.supported} fallback={<p role="status" class="logs-empty">{props.t.unsupported}</p>}>
