@@ -50,11 +50,23 @@ impl TunaRelay {
 
     /// The route of the stock navigation, with the reason why there is none.
     /// None if the other server did not answer in its own words.
-    pub(super) async fn map(self) -> Option<Response> {
-        let response = self
-            .0
-            .forward(Method::GET, "navigation/map.png", Bytes::new())
-            .await;
+    pub(super) async fn map(self, query: &str) -> Option<Response> {
+        // Only forward the two camera controls. Never relay arbitrary query
+        // strings into the other service.
+        let mut path = String::from("navigation/map.png");
+        if query.split('&').any(|part| part == "follow=1") {
+            path.push_str("?follow=1");
+            if let Some(bg) = query.split('&').find_map(|part| part.strip_prefix("bg="))
+                && (1..=64).contains(&bg.len())
+                && bg
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                path.push_str("&bg=");
+                path.push_str(bg);
+            }
+        }
+        let response = self.0.forward(Method::GET, path, Bytes::new()).await;
         response
             .headers()
             .contains_key("x-nav-map-status")

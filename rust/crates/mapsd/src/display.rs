@@ -50,37 +50,74 @@ pub struct TurnNotice {
     pub phase: Option<RampPhase>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Maneuver {
+    Turn,
+    Exit,
+    Ramp,
+    Merge,
+    Ahead,
+}
+
 impl TurnNotice {
-    pub fn label(self) -> String {
+    pub fn maneuver(self) -> Option<Maneuver> {
         match self.phase {
-            Some(RampPhase::Ramp) => return "RAMP".into(),
-            Some(RampPhase::Merge) => return format!("MERGE {}", self.distance_label()),
+            Some(RampPhase::Ramp) => return Some(Maneuver::Ramp),
+            Some(RampPhase::Merge) => return Some(Maneuver::Merge),
             None => {}
         }
-        // An OEM stub can arrive long before the first usable junction.
-        // A direction is actionable only once matched to the current road.
-        if !self.confirmed || !matches!(self.side, 1 | 2) {
+        if !matches!(self.side, 1 | 2) {
+            return None;
+        }
+        // Never give an actionable direction to an unconfirmed OEM stub.
+        if !self.confirmed {
             let window = if self.city {
                 openpilot_navd::stock_turn::CITY_MAX_DISTANCE
             } else {
                 1000.
             };
-            return if self.distance > window && matches!(self.side, 1 | 2) {
-                format!("AHEAD {}", self.distance_label())
-            } else {
-                "CHECKING ROUTE".into()
-            };
+            return (self.distance > window).then_some(Maneuver::Ahead);
         }
-        let arrow = if self.side == 1 { "<" } else { ">" };
-        let maneuver = if self.city { "TURN" } else { "EXIT" };
-        format!("{maneuver} {arrow} {}", self.distance_label())
-    }
-
-    fn distance_label(self) -> String {
-        if self.distance >= 1_000. {
-            format!("{:.1} KM", self.distance / 1_000.)
+        Some(if self.city {
+            Maneuver::Turn
         } else {
-            format!("{} M", (self.distance / 10.).ceil() as u32 * 10)
+            Maneuver::Exit
+        })
+    }
+}
+
+/// Only display data crosses the HTTP boundary. No GPS or OEM identifiers.
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct MapGuidance {
+    pub status: String,
+    pub maneuver: Option<Maneuver>,
+    pub direction: Option<String>,
+    pub distance_m: Option<f64>,
+    pub confirmed: bool,
+    pub noo: bool,
+}
+
+impl MapGuidance {
+    pub fn new(status: &str, notice: Option<TurnNotice>, noo: bool) -> Self {
+        let maneuver = notice.and_then(TurnNotice::maneuver);
+        let direction = notice
+            .filter(|_| matches!(maneuver, Some(Maneuver::Turn | Maneuver::Exit)))
+            .map(|n| if n.side == 1 { "left" } else { "right" }.into());
+        let status = if status == "route_match" && maneuver == Some(Maneuver::Ahead) {
+            "ready"
+        } else if !noo && notice.is_some() && maneuver.is_none() {
+            "route_match"
+        } else {
+            status
+        };
+        Self {
+            status: status.into(),
+            maneuver,
+            direction,
+            distance_m: notice.map(|n| n.distance),
+            confirmed: notice.is_some_and(|n| n.confirmed),
+            noo,
         }
     }
 }
@@ -528,7 +565,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uncertainty_and_merge_use_live_rounded_up_distances() {
+    fn only_matched_directions_are_actionable() {
         let notice = TurnNotice {
             side: 2,
             distance: 162.,
@@ -536,71 +573,61 @@ mod tests {
             confirmed: false,
             phase: None,
         };
-        assert_eq!(notice.label(), "CHECKING ROUTE");
+        let info = |n| MapGuidance::new("ready", Some(n), false);
+        let checking = info(notice);
+        assert_eq!(checking.status, "route_match");
+        assert_eq!(checking.direction, None);
         assert_eq!(
-            TurnNotice {
+            info(TurnNotice {
                 side: 0,
                 confirmed: true,
                 ..notice
-            }
-            .label(),
-            "CHECKING ROUTE"
+            })
+            .maneuver,
+            None
         );
-        assert_eq!(
-            TurnNotice {
-                distance: 1069.,
-                ..notice
-            }
-            .label(),
-            "AHEAD 1.1 KM"
-        );
-        assert_eq!(
-            TurnNotice {
-                confirmed: true,
-                ..notice
-            }
-            .label(),
-            "TURN > 170 M"
-        );
-        assert_eq!(
-            TurnNotice {
-                city: false,
-                side: 1,
-                confirmed: true,
-                ..notice
-            }
-            .label(),
-            "EXIT < 170 M"
-        );
-        let near = TurnNotice {
-            distance: 58.,
+        let far = info(TurnNotice {
+            distance: 1069.,
             ..notice
-        };
-        assert_eq!(near.label(), "CHECKING ROUTE");
-        assert_eq!(
-            TurnNotice {
-                confirmed: true,
-                ..near
-            }
-            .label(),
-            "TURN > 60 M"
+        });
+        assert_eq!(far.maneuver, Some(Maneuver::Ahead));
+        assert_eq!(far.direction, None);
+        let ahead = MapGuidance::new(
+            "route_match",
+            Some(TurnNotice {
+                distance: 1200.,
+                ..notice
+            }),
+            false,
         );
-        assert_eq!(
-            TurnNotice {
-                phase: Some(RampPhase::Ramp),
-                ..near
-            }
-            .label(),
-            "RAMP"
-        );
-        assert_eq!(
-            TurnNotice {
-                phase: Some(RampPhase::Merge),
-                ..near
-            }
-            .label(),
-            "MERGE 60 M"
-        );
+        assert_eq!(ahead.status, "ready");
+        assert_eq!(ahead.maneuver, Some(Maneuver::Ahead));
+        let turn = info(TurnNotice {
+            confirmed: true,
+            ..notice
+        });
+        assert_eq!(turn.direction.as_deref(), Some("right"));
+        assert_eq!(turn.maneuver, Some(Maneuver::Turn));
+        assert_eq!(turn.distance_m, Some(162.));
+        let exit = info(TurnNotice {
+            side: 1,
+            city: false,
+            confirmed: true,
+            ..notice
+        });
+        assert_eq!(exit.direction.as_deref(), Some("left"));
+        assert_eq!(exit.maneuver, Some(Maneuver::Exit));
+        for (phase, kind) in [
+            (RampPhase::Ramp, Maneuver::Ramp),
+            (RampPhase::Merge, Maneuver::Merge),
+        ] {
+            let ramp = info(TurnNotice {
+                phase: Some(phase),
+                ..notice
+            });
+            assert_eq!(ramp.direction, None);
+            assert_eq!(ramp.maneuver, Some(kind));
+        }
     }
 
     #[test]

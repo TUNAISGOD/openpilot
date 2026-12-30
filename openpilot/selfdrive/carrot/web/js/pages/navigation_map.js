@@ -87,6 +87,7 @@
           follow?.clear();
           $("map").src = next; if (imageUrl) URL.revokeObjectURL(imageUrl); imageUrl = next;
           $("map").hidden = false; $("mapStatus").hidden = true;
+          follow?.showStill?.(response.headers.get("X-Nav-Map-Guidance"));
         } else if (!(reason === "route_match" && follow?.roadsOnly())) {
           waiting(reasons[reason] || reasons.waiting);
         }

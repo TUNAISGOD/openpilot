@@ -1,6 +1,7 @@
 import { protocolVersion, type components, type operations } from './schema.ts';
 
 export { protocolVersion };
+export type { CameraPose, FollowFrame, MapGuidance, MapPoint } from './map.ts';
 export { createMemory } from './memory.ts';
 export { type BlackboxDownload, downloadBlackbox, apiJson, recordingUrl, dashcamFrameUrl, dashcamFileUrl, dashcamDownloadUrl, dashcamVideoUrl, prepareDashcamVideo, readDashcamFile, readRecordingTs, readSavedTmux, guidePageBlob, navigationPreview, exchange, HttpError } from './http.ts';
 export { readSoundAsset, readSoundConfig, requestRecording } from './drive.ts';

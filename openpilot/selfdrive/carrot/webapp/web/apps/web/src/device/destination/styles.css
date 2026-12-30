@@ -26,6 +26,36 @@
     object-fit: contain;
   }
 
+  .device-map__notice {
+    position: absolute;
+    inset-inline-start: 50%;
+    inset-block-start: var(--cw-space-2);
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    width: max-content;
+    max-width: calc(100% - 2 * var(--cw-space-4));
+    gap: var(--cw-space-2);
+    padding: var(--cw-space-2) var(--cw-space-4);
+    border-radius: var(--cw-radius-xl);
+    box-shadow: var(--cw-shadow-floating);
+    background: var(--cw-bg-surface);
+    color: var(--cw-fg-default);
+    font-size: var(--cw-text-size-md);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    pointer-events: none;
+  }
+
+  .device-map__noo {
+    color: var(--cw-status-success-fg);
+    font-size: var(--cw-text-size-sm);
+    font-weight: var(--cw-text-weight-semibold);
+    white-space: nowrap;
+  }
+
   .device-map__credits {
     position: absolute;
     inset-block-end: 0;

@@ -495,6 +495,29 @@ impl ControlPath {
         Some(0.)
     }
 
+    /// Read-only projection of the already accepted path. No second graph match.
+    pub fn display_notice(
+        &self,
+        motion: Motion,
+        now: f64,
+        merge: Option<MergeNotice>,
+    ) -> Option<TurnNotice> {
+        let progress = self.path.project(motion.pose)?.progress;
+        if self.passed() {
+            return self.path.ramp.as_ref().map(|_| {
+                self.path
+                    .ramp_notice(self.merge_at.unwrap_or(progress) - progress, now, merge)
+            });
+        }
+        Some(TurnNotice {
+            side: self.turn.side,
+            city: self.turn.city,
+            confirmed: true,
+            distance: (self.path.turn_at? - progress).max(0.),
+            phase: None,
+        })
+    }
+
     pub fn points(&self) -> &[[f64; 2]] {
         &self.path.geometry.points
     }

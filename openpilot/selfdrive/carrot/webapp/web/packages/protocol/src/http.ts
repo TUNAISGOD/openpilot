@@ -1,5 +1,6 @@
 import type { components, paths } from './schema.ts';
 import { forget } from './memory.ts';
+import { isFollowFrame, mapGuidance, type FollowFrame, type MapGuidance } from './map.ts';
 
 type Method = 'get' | 'post' | 'patch' | 'delete';
 type Json<T> = { content: { 'application/json': T } };
@@ -279,15 +280,37 @@ export async function guidePageBlob(page: number, signal: AbortSignal): Promise<
 }
 
 /** A pending preview is a normal reply. Never treat an error page as a map. */
-export function navigationPreview(signal: AbortSignal): Promise<{ status: string; image?: Blob }> {
+export function navigationPreview(signal: AbortSignal, background?: string):
+  Promise<{ status: string; image?: Blob; frame?: FollowFrame; guidance?: MapGuidance | undefined }> {
   const route = '/api/v1/navigation/map.png';
-  return exchange('get', endpoint(route), { signal }, async (response, mime, active) => {
+  const query = background === undefined ? undefined : { follow: 1, bg: background };
+  return exchange('get', endpoint(route, undefined, query), { signal }, async (response, mime, active) => {
     const pending = response.status === 204;
     await checkResponse(response, mime, pending ? 204 : 200, active);
     const status = response.headers.get('x-nav-map-status');
     if (!status || (status === 'ready') === pending) throw new HttpError('invalid', response.status);
     if (pending) return { status };
-    return { status, image: await readBlob(response, mime, active, downloads[route]) };
+    const header = response.headers.get('x-nav-map-guidance');
+    let guidance: MapGuidance | undefined;
+    if (header) {
+      try {
+        guidance = mapGuidance(JSON.parse(header));
+      } catch {
+        // Optional guidance must never discard a valid map image.
+        guidance = undefined;
+      }
+    }
+    if (query && mime === 'application/json') {
+      const size = Number(response.headers.get('content-length'));
+      if (!Number.isSafeInteger(size) || size <= 0 || size > downloads[route].maxBytes)
+        throw new HttpError('invalid', response.status);
+      const bytes = await readBytes(response, active, size);
+      if (bytes.length !== size) throw new HttpError('invalid', response.status);
+      const frame = JSON.parse(new TextDecoder().decode(bytes));
+      if (!isFollowFrame(frame) || (!frame.png && frame.id !== background)) throw new HttpError('invalid', response.status);
+      return { status, frame, guidance: mapGuidance(frame.guidance) ?? guidance };
+    }
+    return { status, guidance, image: await readBlob(response, mime, active, downloads[route]) };
   });
 }
 

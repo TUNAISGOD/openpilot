@@ -41,7 +41,6 @@ pub(super) fn pack(
     pose: Position,
     view: f64,
     points: &[[f64; 2]],
-    label: Option<&str>,
     failure: Option<&str>,
     lifetime: u64,
     now: f64,
@@ -88,7 +87,7 @@ pub(super) fn pack(
         "id":b.id(lifetime), "previous":b.previous, "at":now, "until":valid_until,
         "position":offset(b.anchor,[pose.longitude,pose.latitude]), "bearing":pose.bearing,
         "width":b.width, "view":view, "ego":EGO_FRACTION, "route":route,
-        "label":label, "reason":failure
+        "reason":failure
     });
     let Ok(json) = serde_json::to_vec(&data) else {
         return legacy;
@@ -149,7 +148,6 @@ mod tests {
                 anchor,
                 300.,
                 &[],
-                None,
                 None,
                 1,
                 10.,

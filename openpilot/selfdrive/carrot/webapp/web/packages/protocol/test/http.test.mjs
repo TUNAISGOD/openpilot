@@ -333,3 +333,47 @@ test('blackbox exposes parked, busy and invalid clock errors without retrying', 
   }
   assert.equal(fetch.mock.calls.length, 3);
 });
+
+test('a malformed guidance header leaves a ready PNG intact', async t => {
+  intercept(t, () => new Response(png, { headers: {
+    ...imageHeaders, 'X-Nav-Map-Status': 'ready', 'X-Nav-Map-Guidance': '{"status":"ready",',
+  } }));
+  const { signal } = new AbortController();
+  for (const background of [undefined, '1-234']) {
+    const still = await navigationPreview(signal, background);
+    assert.equal(still.status, 'ready');
+    assert.equal(still.guidance, undefined);
+    assert.deepEqual(await still.image.bytes(), png);
+  }
+});
+
+test('follow requests carry one cache id and accept either a bounded camera snapshot or a static PNG', async t => {
+  const guidance = { status: 'ready', noo: true, maneuver: 'turn', direction: 'right', distance_m: 162, confirmed: true };
+  const camera = { id: '1-234', position: [0, 1], bearing: 359, width: 660, view: 300, ego: 0.72,
+    route: [[0, 0], [1, -20]], at: 10, ttl: 1600, guidance };
+  const json = data => {
+    const text = JSON.stringify(data);
+    return new Response(text, { headers: {
+      'Content-Type': 'application/json', 'Content-Length': String(text.length), 'X-Nav-Map-Status': 'ready',
+    } });
+  };
+  const replies = [
+    json({ ...camera, png: 'iVBORw0KGgoAAA' }), json(camera),
+    new Response(png, { headers: { ...imageHeaders, 'X-Nav-Map-Status': 'ready', 'X-Nav-Map-Guidance': JSON.stringify(guidance) } }),
+    json(camera), json({ ...camera, ttl: 2001 }), json({ ...camera, route: [[1]] }),
+    json({ ...camera, previous: ['a', [1, null], 1] }), json({ ...camera, png: 'bad' }), json(camera),
+  ];
+  const fetch = intercept(t, () => replies.shift());
+  const { signal } = new AbortController();
+  assert.equal((await navigationPreview(signal, '')).frame.id, camera.id);
+  assert.deepEqual((await navigationPreview(signal, camera.id)).frame, camera);
+  const calls = fetch.mock.calls;
+  assert.equal(calls[0].arguments[0].search, '?follow=1&bg=');
+  assert.equal(calls[1].arguments[0].search, '?follow=1&bg=1-234');
+  const still = await navigationPreview(signal, camera.id);
+  assert.deepEqual(still.guidance, guidance);
+  assert.deepEqual(await still.image.bytes(), png);
+  await assert.rejects(navigationPreview(signal, 'another'), { kind: 'invalid' });
+  for (let i = 0; i < 4; i++) await assert.rejects(navigationPreview(signal, camera.id), { kind: 'invalid' });
+  await assert.rejects(navigationPreview(signal), { kind: 'invalid' });
+});

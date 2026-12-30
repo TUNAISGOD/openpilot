@@ -378,6 +378,9 @@ impl NavMap {
             || frame.is_some_and(|f| {
                 f.status == "location" || (f.status == "route_wait" && f.points.is_empty())
             });
+        let language = context
+            .translations
+            .update(|catalog| MapLanguage::new(catalog.language()));
         let status = panel_status(
             self.has_token,
             frame.map(|f| f.status.as_str()),
@@ -466,8 +469,11 @@ impl NavMap {
                 draw.circle(ego, 12., color(30, 120, 255, 255))?;
             }
         }
-        let status = status.or_else(|| (drawn == 0).then_some("Loading map"));
-        if let Some(text) = status {
+        let status = status.or_else(|| {
+            (drawn == 0).then_some(["지도 불러오는 중", "Loading map", "正在加载地图"])
+        });
+        if let Some(message) = status {
+            let text = language.pick(message);
             Self::label(
                 draw,
                 text,
@@ -479,7 +485,7 @@ impl NavMap {
             )?;
         }
         if let Some(notice) = notice {
-            let text = notice.label();
+            let text = language.notice(notice);
             Self::label(
                 draw,
                 &text,
@@ -515,18 +521,71 @@ impl Default for NavMap {
     }
 }
 
-fn panel_status(has_token: bool, status: Option<&str>, has_pose: bool) -> Option<&'static str> {
-    if !has_token {
-        return Some("Mapbox token needed (Carrot Web)");
+type MapCopy = [&'static str; 3];
+
+#[derive(Clone, Copy)]
+struct MapLanguage(usize);
+
+impl MapLanguage {
+    fn new(language: &str) -> Self {
+        Self(match language.split(['-', '_']).next() {
+            Some("ko") => 0,
+            Some("zh") => 2,
+            _ => 1,
+        })
     }
+
+    fn pick(self, copy: MapCopy) -> &'static str {
+        copy[self.0]
+    }
+
+    fn notice(self, turn: display::TurnNotice) -> String {
+        use display::Maneuver::*;
+        let action = match turn.maneuver() {
+            None => {
+                return self
+                    .pick(["경로 확인 중", "Checking route", "正在确认路线"])
+                    .into()
+            }
+            Some(Ramp) => return self.pick(["램프 주행", "On ramp", "匝道行驶"]).into(),
+            Some(Merge) => ["합류", "Merge", "汇入"],
+            Some(Ahead) => ["직진", "Ahead", "直行"],
+            Some(Turn) if turn.side == 1 => ["좌회전", "Turn left", "左转"],
+            Some(Turn) => ["우회전", "Turn right", "右转"],
+            Some(Exit) if turn.side == 1 => ["좌측 진출", "Exit left", "左侧驶出"],
+            Some(Exit) => ["우측 진출", "Exit right", "右侧驶出"],
+        };
+        let distance = if turn.distance >= 1000. {
+            format!("{:.1}km", turn.distance / 1000.)
+        } else {
+            format!("{}m", (turn.distance / 10.).ceil() as u32 * 10)
+        };
+        format!("{} {distance}", self.pick(action))
+    }
+}
+
+fn panel_status(has_token: bool, status: Option<&str>, has_pose: bool) -> Option<MapCopy> {
+    if !has_token {
+        return Some([
+            "당근웹에서 Mapbox 키 설정 필요",
+            "Mapbox token needed (Carrot Web)",
+            "请在 Carrot Web 设置 Mapbox 密钥",
+        ]);
+    }
+    let position = ["위치 확인 중", "Waiting for position", "正在定位"];
     match status {
-        // Recalculation deliberately clears the previous camera and route.
-        Some("route_recalculating") => Some("Recalculating route"),
-        _ if !has_pose => Some("Waiting for position"),
-        Some("last_fix") => Some("LAST FIX"),
-        Some("route_position") => Some("Route departure suspected"),
-        Some("route_wait") => Some("Waiting for route"),
-        Some("position") => Some("Waiting for position"),
+        Some("route_recalculating") => {
+            Some(["경로 재탐색 중", "Recalculating route", "正在重新规划路线"])
+        }
+        _ if !has_pose => Some(position),
+        Some("last_fix") => Some(["마지막 위치", "Last position", "最后位置"]),
+        Some("route_position") => Some([
+            "경로 이탈 확인 중",
+            "Checking route departure",
+            "正在确认路线偏离",
+        ]),
+        Some("route_wait") => Some(["경로 대기 중", "Waiting for route", "正在等待路线"]),
+        Some("position") => Some(position),
         _ => None,
     }
 }
@@ -544,23 +603,34 @@ mod tests {
     #[test]
     fn recalculating_does_not_require_the_previous_camera() {
         let recalc = Some("route_recalculating");
+        let ko = MapLanguage::new("ko-KR");
         assert_eq!(
-            panel_status(true, recalc, false),
-            Some("Recalculating route")
+            ko.pick(panel_status(true, recalc, false).unwrap()),
+            "경로 재탐색 중"
         );
         assert_eq!(
-            panel_status(false, recalc, false),
-            Some("Mapbox token needed (Carrot Web)")
+            ko.pick(panel_status(false, recalc, false).unwrap()),
+            "당근웹에서 Mapbox 키 설정 필요"
         );
         assert_eq!(
-            panel_status(true, None, false),
-            Some("Waiting for position")
+            ko.pick(panel_status(true, None, false).unwrap()),
+            "위치 확인 중"
         );
         assert_eq!(
-            panel_status(true, Some("route_wait"), true),
-            Some("Waiting for route")
+            ko.pick(panel_status(true, Some("route_wait"), true).unwrap()),
+            "경로 대기 중"
         );
         assert_eq!(panel_status(true, Some("active"), true), None);
+        let notice = display::TurnNotice {
+            side: 2,
+            city: true,
+            distance: 162.,
+            confirmed: true,
+            phase: None,
+        };
+        assert_eq!(ko.notice(notice), "우회전 170m");
+        assert_eq!(MapLanguage::new("zh_Hans").notice(notice), "右转 170m");
+        assert_eq!(MapLanguage::new("en").notice(notice), "Turn right 170m");
     }
 
     #[test]

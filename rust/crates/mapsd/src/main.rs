@@ -12,6 +12,7 @@ use openpilot_logging::{
 };
 use openpilot_mapsd::{
     display,
+    noo::{self, model},
     output::{self, Map, DEMAND_PATH, MAP_BYTES},
     policy::MapRetry,
     preview,
@@ -621,6 +622,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = TileConfig::read(&params);
     let mut tiles = ModelTiles::new(&config)?;
     let mut web_stock = WebStock::default();
+    let mut noo_tracker = noo::Tracker::new();
     let mut vehicle_display = VehicleDisplay::default();
     let mut city_course = CityCourse::default();
     let mut invalid_external_route = false;
@@ -772,49 +774,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Target::Off
             }
         };
-        web_stock.update(
-            display_target,
-            panel_style.is_some(),
-            web_wanted,
-            now,
-            || config.connect(),
-            &stop,
-        );
-        // The panel file has one writer. Its fallback is the selected external
-        // route or an empty line when that source does not have usable geometry.
-        if let Some(style) = panel_style {
-            let frame = web_stock.panel_frame(now);
-            let view = frame
-                .as_ref()
-                .map_or(display::DEFAULT_VIEW_METERS, |frame| frame.view_meters);
-            let key = frame
-                .as_ref()
-                .map_or((false, route_generation, false), |frame| {
-                    (true, frame.revision, !frame.points.is_empty())
-                });
-            if panel_route.is_none_or(|(old, at)| old != key || (key.0 && now - at >= 0.8)) {
-                let path = Path::new(display::ROUTE_PATH);
-                let result = match frame {
-                    Some(frame) => display::write_frame(path, &frame),
-                    None => display::write_route(
-                        path,
-                        tracker.as_ref().map_or(&[], RouteTracker::route),
-                    ),
-                };
-                match result {
-                    Ok(()) => panel_route = Some((key, now)),
-                    Err(error) => eprintln!("mapsd: write panel route: {error}"),
-                }
-            }
-            let center = match display_target {
-                Target::Off => fix.as_ref().map(|f| (f.longitude, f.latitude)),
-                _ => display_target.pose().map(|p| (p.longitude, p.latitude)),
-            };
-            panel.aim(center.map(|(lon, lat)| (style, lon, lat, view)));
-        } else {
-            panel_route = None;
-            panel.aim(None);
-        }
         let motion = fix
             .as_ref()
             .filter(|f| f.bearing.is_finite() && f.speed >= MIN_SPEED)
@@ -1066,6 +1025,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         let stock_active = stock.is_some() || approach_map.is_some();
+        // Only copy a model path after selection. The display worker has no
+        // access to the model renderer, match publisher or control tracker.
+        let verified = if display_allowed && (web_wanted || panel_style.is_some()) {
+            stock
+                .map(|tracked| web_stock::Verified::control(tracked, display_target, now))
+                .or_else(|| {
+                    let (pose, points) = approach_map?;
+                    Some(web_stock::Verified::approach(hint?.candidate, pose, points))
+                })
+        } else {
+            None
+        };
+        let display_target = verified
+            .as_ref()
+            .map_or(display_target, |path| path.target(display_target));
+        // Sample the badge after this tick's model publication (including any
+        // withdrawal). An open panel or page can request geometry on any model.
+        let update_display = |route: Option<&RouteTracker>| {
+            let sampled = monotonic();
+            let noo_active = noo_tracker.read(
+                sampled,
+                || {
+                    params.get_bool("UsbGpuActive").unwrap_or(false)
+                        || model::noo_model_active(Path::new(model::MODEL_STATUS), sampled)
+                },
+                instruction,
+            ) == Some(noo::State::Active);
+            web_stock.update(
+                (display_target, verified, noo_active),
+                panel_style.is_some(),
+                web_wanted,
+                now,
+                || config.connect(),
+                &stop,
+            );
+            // The panel file has one writer. Its fallback is the selected external
+            // route or an empty line when that source does not have usable geometry.
+            if let Some(style) = panel_style {
+                let frame = web_stock.panel_frame(now);
+                let view = frame
+                    .as_ref()
+                    .map_or(display::DEFAULT_VIEW_METERS, |frame| frame.view_meters);
+                let key = frame
+                    .as_ref()
+                    .map_or((false, route_generation, false), |frame| {
+                        (true, frame.revision, !frame.points.is_empty())
+                    });
+                if panel_route.is_none_or(|(old, at)| old != key || (key.0 && now - at >= 0.8)) {
+                    let path = Path::new(display::ROUTE_PATH);
+                    let result = match frame {
+                        Some(frame) => display::write_frame(path, &frame),
+                        None => display::write_route(path, route.map_or(&[], RouteTracker::route)),
+                    };
+                    match result {
+                        Ok(()) => panel_route = Some((key, now)),
+                        Err(error) => eprintln!("mapsd: write panel route: {error}"),
+                    }
+                }
+                let center = match display_target {
+                    Target::Off => fix.as_ref().map(|f| (f.longitude, f.latitude)),
+                    _ => display_target.pose().map(|p| (p.longitude, p.latitude)),
+                };
+                panel.aim(center.map(|(lon, lat)| (style, lon, lat, view)));
+            } else {
+                panel_route = None;
+                panel.aim(None);
+            }
+        };
         let route_source = stock_diagnostic::source(tracker.is_some(), stock_input);
         let ready = (wanted && tracker.is_some() && fix.is_some() && instruction) || stock_active;
         if refresh.update(offered.filter(|_| stock_active)) {
@@ -1074,6 +1101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if now < next_render && (ready || !was_ready) {
             was_ready = ready;
+            update_display(tracker.as_ref());
             let sample = diagnostic.before_render(ready, observation_reason);
             diagnostic.observe(sample, route_source, now, logger.as_mut());
             continue;
@@ -1220,6 +1248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 render_failure = Some("stock_publish_error");
             }
         }
+        update_display(tracker.as_ref());
         let sample = diagnostic.rendered(observation_reason, render_failure);
         diagnostic.observe(sample, route_source, now, logger.as_mut());
         // The shared preview for Carrot Web and the cluster HUD, twice a

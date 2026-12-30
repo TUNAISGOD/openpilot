@@ -219,6 +219,36 @@ async fn the_map_of_the_stock_route_is_shown_with_its_reason() {
 }
 
 #[tokio::test]
+async fn follow_forwards_only_a_bounded_background_id_and_snapshot_headers() {
+    let (port, asked) = upstream(
+        "200 OK",
+        "Content-Type: application/json\r\nX-Nav-Map-Status: ready\r\nX-Nav-Map-Guidance: {\"noo\":true}\r\n",
+        r#"{"id":"3-456"}"#,
+    );
+    let app = web(Some(port));
+    for (query, expected) in [
+        ("?bg=3-456&follow=1&unrelated=x", "?follow=1&bg=3-456"),
+        ("?follow=1&bg=../bad", "?follow=1"),
+        ("?bg=abc&follow=0", ""),
+    ] {
+        let request = Request::builder()
+            .uri(format!("{NAVIGATION_PREVIEW}{query}"))
+            .header("host", HOST)
+            .header("origin", format!("http://{HOST}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-nav-map-guidance"], r#"{"noo":true}"#);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            asked.recv().unwrap(),
+            format!("GET /api/navigation/map.png{expected}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_own_address_works_and_a_foreign_page_does_not() {
     let app = web(None);
     let request = |host: &str, origin: &str| {

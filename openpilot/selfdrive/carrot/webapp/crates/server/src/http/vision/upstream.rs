@@ -101,8 +101,9 @@ fn exchange(
         .get(header::CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-    // The one header of another service that a page of this web reads.
+    // Only forward the navigation snapshot metadata.
     let map = upstream.headers().get("x-nav-map-status").cloned();
+    let guidance = upstream.headers().get("x-nav-map-guidance").cloned();
     let mut bytes = Vec::new();
     let mut reader = upstream.body_mut().as_reader();
     if let Some(total) = declared {
@@ -138,6 +139,9 @@ fn exchange(
     let mut response = (status, [(header::CONTENT_TYPE, content_type)], bytes).into_response();
     if let Some(map) = map {
         response.headers_mut().insert("x-nav-map-status", map);
+        if let Some(value) = guidance {
+            response.headers_mut().insert("x-nav-map-guidance", value);
+        }
     }
     Ok(response)
 }

@@ -14,6 +14,29 @@
     view: mix(a.view,b.view,t),
   });
 
+  function guidanceText(info) {
+    if (!info) return "";
+    const lang = globalThis.localStorage?.getItem("language") || document.documentElement?.lang || globalThis.navigator?.language || "ko";
+    const text = (ko, en, zh) => lang.startsWith("zh") ? zh : lang.startsWith("ko") ? ko : en;
+    if (info.status === "route_wait") return text("경로 대기 중", "Waiting for route", "正在等待路线");
+    if (info.status === "route_match") return text("경로 확인 중", "Checking route", "正在确认路线");
+    if (info.status === "last_fix") return text("마지막 위치", "Last position", "最后位置");
+    const badge = info.noo ? "NOO" : "";
+    const left = info.direction === "left";
+    const meters = info.distance_m;
+    const action = {
+      turn: left ? text("좌회전", "Turn left", "左转") : text("우회전", "Turn right", "右转"),
+      exit: left ? text("좌측 진출", "Exit left", "左侧驶出") : text("우측 진출", "Exit right", "右侧驶出"),
+      ramp: text("램프 주행", "On ramp", "匝道行驶"),
+      merge: text("합류", "Merge", "汇入"),
+      ahead: text("직진", "Ahead", "直行"),
+    }[info.maneuver];
+    if (!action || (!info.confirmed && info.maneuver !== "ahead")) return badge;
+    const distance = info.maneuver === "ramp" || !Number.isFinite(meters) ? "" :
+      meters >= 1000 ? (meters / 1000).toFixed(1) + "km" : Math.ceil(meters / 10) * 10 + "m";
+    return [badge, action, distance].filter(Boolean).join(" ");
+  }
+
   function create(img, expired) {
     if (!globalThis.requestAnimationFrame || !globalThis.Image || !img?.parentElement) return null;
     const canvas = document.createElement("canvas");
@@ -26,7 +49,22 @@
     img.parentElement.append(canvas);
     let layer, last, camera, expiry, raf, grace, version = 0;
 
+    let still;
+    function showStill(header) {
+      let label;
+      try { label = guidanceText(JSON.parse(header)); } catch { return; }
+      if (!label) return;
+      if (!still) {
+        still = document.createElement("span");
+        still.style.cssText = "position:absolute;left:50%;bottom:6%;transform:translateX(-50%);padding:6px 12px;border-radius:12px;color:white;background:#111e;white-space:nowrap;pointer-events:none";
+        img.parentElement.append(still);
+      }
+      still.textContent = label;
+      still.hidden = false;
+    }
+
     function clear() {
+      if (still) still.hidden = true;
       version++;
       cancelAnimationFrame(raf);
       clearTimeout(expiry);
@@ -67,7 +105,7 @@
       ctx.fillStyle = "#fff"; ctx.fill();
       ctx.restore();
       if (frame.label) {
-        ctx.font = "bold 24px monospace";
+        ctx.font = "bold 24px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         const w = ctx.measureText(frame.label).width + 26;
@@ -85,7 +123,8 @@
           || frame.view <= 0 || frame.width <= 0 || frame.ttl > 2000 || frame.ego < 0 || frame.ego > 1) {
         throw new Error("Invalid map frame");
       }
-      frame = {...frame, bearing: normalizeBearing(frame.bearing)};
+      frame = {...frame, bearing: normalizeBearing(frame.bearing),
+        label: frame.guidance ? guidanceText(frame.guidance) : frame.label};
       const changed = !layer || last?.id !== frame.id;
       let next = layer;
       if (changed) {
@@ -99,7 +138,16 @@
       const remaining = started + frame.ttl - now;
       if (remaining <= 0) throw new Error("Map frame expired");
       if (!changed && frame.at < last.at) return false;
-      if (!changed && frame.at === last.at && grace === undefined) return true;
+      if (!changed && frame.at === last.at && grace === undefined) {
+        // A model switch can change the badge without a new camera pose.
+        // Keep the original expiry and let any ongoing animation use it too.
+        if (last.label !== frame.label) {
+          last.label = frame.label;
+          canvas.setAttribute("aria-label", last.label || img.alt || "Map");
+          draw(last, camera);
+        }
+        return true;
+      }
       cancelAnimationFrame(raf);
       clearTimeout(expiry);
       clearTimeout(grace);
@@ -118,6 +166,7 @@
         ? Math.min(320, delay) : 0;
       layer = next;
       last = frame;
+      if (still) still.hidden = true;
       canvas.hidden = false;
       canvas.setAttribute("aria-label", frame.label || img.alt || "Map");
       canvas.dataset.matchReason = frame.reason || "";
@@ -145,9 +194,9 @@
         return true;
       },
       url: () => "/api/navigation/map.png?follow=1&bg=" + encodeURIComponent(last?.id || ""),
-      active: () => !canvas.hidden, clear, show,
+      active: () => !canvas.hidden, clear, show, showStill,
     };
   }
 
-  globalThis.CarrotMapFollow = Object.freeze({create,pose});
+  globalThis.CarrotMapFollow = Object.freeze({create,pose,guidanceText});
 })();

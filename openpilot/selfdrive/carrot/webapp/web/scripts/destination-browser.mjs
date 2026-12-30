@@ -33,10 +33,30 @@ function destinationTrial(api, compact) {
         Object.assign(state, { destination, distance_m: destination && 2430, has_waypoints: false, revision: String(writes.length + 1).padStart(16, '0') });
         return route.fulfill({ json: state });
       }
-      if (request.url() === api + 'map.png') {
+      if (request.url().split('?')[0] === api + 'map.png') {
         assert.equal(request.method(), 'GET');
         trial.frames++;
+        const query = new URL(request.url()).searchParams;
+        if (trial.map === 'follow' || trial.map === 'follow-no-model') {
+          assert.equal(query.get('follow'), '1');
+          const cached = query.get('bg') === '1-100';
+          trial.reused ||= cached;
+          // Reissue the same raster when only model availability changes.
+          if (trial.map === 'follow') trial.raster = trial.frames;
+          return route.fulfill({
+            headers: { 'X-Nav-Map-Status': 'ready' },
+            json: { id: '1-100', at: trial.raster / 5, ttl: 1800, width: 660, view: 300, ego: 0.72,
+              position: [trial.raster % 3, 0], bearing: 359, route: [[0, 0], [0, -162], [-80, -162]],
+              png: cached ? undefined : png.toString('base64'),
+              guidance: { status: 'ready', noo: trial.map === 'follow', maneuver: 'turn', direction: 'left', distance_m: 162, confirmed: true } },
+          });
+        }
         const headers = { 'X-Nav-Map-Status': trial.map };
+        if (trial.map === 'ready' && !query.has('follow')) {
+          headers['X-Nav-Map-Guidance'] = JSON.stringify({
+            status: 'ready', noo: false, maneuver: 'exit', direction: 'right', distance_m: 295, confirmed: true,
+          });
+        }
         return route.fulfill(trial.map === 'ready'
           ? { headers, contentType: 'image/png', body: png }
           : { headers, status: 204 });
@@ -142,6 +162,37 @@ export async function checkDestination(page, base, checkAccessibility) {
     trial.map = 'ready';
     await frame.waitFor();
     await inspect('destination-map-pane');
+    trial.map = 'route_match';
+    const start = trial.frames;
+    while (trial.frames === start) await delay(25);
+    assert.equal(await frame.count(), 1, 'one matching tick preserves the still');
+    trial.map = 'follow';
+    const canvas = pane.locator('canvas');
+    await canvas.waitFor();
+    await pane.getByText(lang.noo, { exact: true }).waitFor();
+    await pane.getByText(lang.turnLeft + ' 170m', { exact: true }).waitFor();
+    await frame.waitFor({ state: 'detached' });
+    const followStart = trial.frames;
+    while (trial.frames < followStart + 2) await delay(50);
+    assert.ok(trial.reused);
+    trial.map = 'follow-no-model';
+    await pane.getByText(lang.noo, { exact: true }).waitFor({ state: 'detached' });
+    assert.ok(await canvas.isVisible());
+    assert.ok(await pane.getByText(lang.turnLeft + ' 170m', { exact: true }).isVisible());
+    trial.map = 'follow';
+    await pane.getByText(lang.noo, { exact: true }).waitFor();
+    for (const gap of ['route_match', 'tiles']) {
+      trial.map = gap;
+      await pane.locator('.device-map__notice').waitFor({ state: 'detached' });
+      assert.ok(await canvas.isVisible(), 'buffer only the road layer');
+      trial.map = 'follow';
+      await pane.getByText(lang.noo, { exact: true }).waitFor();
+    }
+    trial.map = 'route_match';
+    await pane.locator('.live-map-wait').waitFor({ timeout: 2500 });
+    assert.ok(await canvas.isHidden(), 'repeated matching replies cannot renew the grace period');
+    trial.map = 'ready';
+    await frame.waitFor();
     await pane.locator('.drive-mapbox__search').click();
     await page.getByRole('dialog').locator('.destination-picker').waitFor();
     await page.keyboard.press('Escape');
@@ -194,6 +245,7 @@ export async function checkDestination(page, base, checkAccessibility) {
     await result.waitFor();
     trial.late.resolve();
     await map('ready').locator('img').evaluate(img => img.decode());
+    await map('ready').getByText(t.exitRight + ' 300m', { exact: true }).waitFor();
     await inspect('destination-search');
     assert.equal(await picker.locator('.destination-result').count(), 1);
     await result.getByText(place.address, { exact: true }).waitFor();

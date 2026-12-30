@@ -2,7 +2,7 @@ import { Show, createEffect, createSignal, onSettled } from 'solid-js';
 import { apiJson, supportsFeature, type Capabilities } from '@carrot/protocol';
 import { Button, IconButton, IconSearch } from '@carrot/ui';
 import type { Locale } from '@/shared/lib/shell-copy';
-import { MapFrame } from '../../destination/DestinationMap';
+import { MapFrame, MapNotice } from '../../destination/DestinationMap';
 import { labels } from '../../destination/labels';
 import { createPreview } from '../../destination/preview';
 import { mapboxHref } from '../../menus';
@@ -17,7 +17,7 @@ export function MapPane(props: {
   openDestination?: (billing?: boolean) => void;
 }) {
   const t = () => labels[props.locale];
-  // mapsd publishes two frames a second.
+  // Follow frames use a quicker poll while the camera is active.
   const preview = createPreview(500);
   const [needsKey, setNeedsKey] = createSignal(false);
   onSettled(() => {
@@ -29,14 +29,16 @@ export function MapPane(props: {
     return () => controller.abort();
   });
   // A frame proves the key works, for example after it was added in another tab.
-  createEffect(preview.url, url => { if (url) setNeedsKey(false); });
-  const status = () => preview.url() ? 'ready' : needsKey() ? 'key' : preview.reason();
+  createEffect(preview.visible, visible => { if (visible) setNeedsKey(false); });
+  const status = () => preview.visible() ? 'ready' : needsKey() ? 'key' : preview.reason();
   const message = () => needsKey() ? t().missing : t()[preview.reason()];
   const search = (billing?: boolean) => props.openDestination?.(billing);
 
   return (
     <section class="drive-pane drive-mapbox device-pane" aria-label={props.name} data-map-status={status()}>
-      <Show when={preview.url()} fallback={
+      <canvas ref={preview.attach} class="device-map__image" hidden={!preview.moving()}
+        role="img" aria-label={t().preview} />
+      <Show when={preview.visible()} fallback={
         <div class="live-map-wait">
           <strong>{props.name}</strong>
           <p role="status">{message()}</p>
@@ -48,14 +50,20 @@ export function MapPane(props: {
             </div>
           </Show>
         </div>
-      }>{src => <>
-        <MapFrame preview={preview} src={src()} locale={props.locale} />
+      }>
+        <Show when={preview.url()}>{src =>
+          <MapFrame preview={preview} src={src()} locale={props.locale} />
+        }</Show>
+        <Show when={preview.moving()}>
+          <span class="device-map__credits">© Mapbox © OpenStreetMap · Protomaps</span>
+        </Show>
+        <MapNotice preview={preview} locale={props.locale} />
         <Show when={props.openDestination}>
           <IconButton variant="floating" class="drive-mapbox__search" label={t().search} aria-haspopup="dialog" onClick={() => search()}>
             <IconSearch class="cw-icon" />
           </IconButton>
         </Show>
-      </>}</Show>
+      </Show>
     </section>
   );
 }

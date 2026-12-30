@@ -79,76 +79,33 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
-/// The existing web transport displays an image. Draw the same short turn
-/// label as the onroad panel without requiring a font decoder in mapsd.
-pub fn draw_turn_label(image: &mut [u8], size: usize, label: &str) {
-    let width = label.len() * 12;
-    let y = size * 4 / 5 + 5;
-    if size < width + 10 || y + 18 >= size || image.len() != size * size {
-        return;
-    }
-    let left = (size - width) / 2;
-    for row in y - 4..y + 18 {
-        image[row * size + left - 5..row * size + left + width + 5].fill(0);
-    }
-    for (i, ch) in label.bytes().enumerate() {
-        let rows = match ch {
-            b'0' => [14, 17, 19, 21, 25, 17, 14],
-            b'1' => [4, 12, 4, 4, 4, 4, 14],
-            b'2' => [14, 17, 1, 2, 4, 8, 31],
-            b'3' => [30, 1, 1, 14, 1, 1, 30],
-            b'4' => [2, 6, 10, 18, 31, 2, 2],
-            b'5' => [31, 16, 16, 30, 1, 1, 30],
-            b'6' => [6, 8, 16, 30, 17, 17, 14],
-            b'7' => [31, 1, 2, 4, 8, 8, 8],
-            b'8' => [14, 17, 17, 14, 17, 17, 14],
-            b'9' => [14, 17, 17, 15, 1, 2, 12],
-            b'C' => [14, 17, 16, 16, 16, 17, 14],
-            b'D' => [30, 17, 17, 17, 17, 17, 30],
-            b'H' => [17, 17, 17, 31, 17, 17, 17],
-            b'O' => [14, 17, 17, 17, 17, 17, 14],
-            b'W' => [17, 17, 17, 21, 21, 21, 10],
-            b'M' => [17, 27, 21, 21, 17, 17, 17],
-            b'L' => [16, 16, 16, 16, 16, 16, 31],
-            b'A' => [14, 17, 17, 31, 17, 17, 17],
-            b'S' => [15, 16, 16, 14, 1, 1, 30],
-            b'F' => [31, 16, 16, 30, 16, 16, 16],
-            b'K' => [17, 18, 20, 24, 20, 18, 17],
-            b'E' => [31, 16, 16, 30, 16, 16, 31],
-            b'X' => [17, 17, 10, 4, 10, 17, 17],
-            b'I' => [14, 4, 4, 4, 4, 4, 14],
-            b'T' => [31, 4, 4, 4, 4, 4, 4],
-            b'U' => [17, 17, 17, 17, 17, 17, 14],
-            b'R' => [30, 17, 17, 30, 20, 18, 17],
-            b'N' => [17, 25, 21, 19, 17, 17, 17],
-            b'P' => [30, 17, 17, 30, 16, 16, 16],
-            b'G' => [14, 17, 16, 23, 17, 17, 14],
-            b'<' => [1, 2, 4, 8, 4, 2, 1],
-            b'>' => [16, 8, 4, 2, 4, 8, 16],
-            b'?' => [14, 17, 1, 2, 4, 0, 4],
-            b'.' => [0, 0, 0, 0, 0, 12, 12],
-            _ => [0; 7],
-        };
-        for (row, bits) in rows.into_iter().enumerate() {
-            for column in 0..5 {
-                if bits & (16 >> column) != 0 {
-                    let offset = (y + 2 * row) * size + left + 12 * i + 2 * column;
-                    image[offset..offset + 2].fill(255);
-                    image[offset + size..offset + size + 2].fill(255);
-                }
-            }
-        }
-    }
-}
-
-/// The web status and optional PNG form one snapshot, including when a route
-/// is withdrawn. The model and cluster preview files stay independent.
-pub fn write_stock_web(path: &Path, reason: &str, png: &[u8]) -> std::io::Result<()> {
-    let mut bytes = Vec::with_capacity(reason.len() + 1 + png.len());
+/// Commit status, still image, optional camera layers and guidance together.
+/// The trailer also works for static locations and stopped cars without FOL1.
+pub fn write_stock_web(
+    path: &Path,
+    reason: &str,
+    png: &[u8],
+    guidance: Option<&crate::display::MapGuidance>,
+) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(reason.len() + 1 + png.len() + 192);
     bytes.extend_from_slice(reason.as_bytes());
     bytes.push(b'\n');
     bytes.extend_from_slice(png);
+    if let Some(info) = guidance.filter(|_| !png.is_empty()) {
+        let start = bytes.len();
+        serde_json::to_writer(&mut bytes, info)?;
+        bytes.extend_from_slice(&((bytes.len() - start) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"NAV1");
+    }
     replace(path, &bytes)
+}
+
+pub fn stock_guidance(bytes: &[u8]) -> Option<(&[u8], crate::display::MapGuidance)> {
+    let body = bytes.strip_suffix(b"NAV1")?;
+    let (body, size) = body.split_at_checked(body.len().checked_sub(4)?)?;
+    let length = u32::from_le_bytes(size.try_into().ok()?) as usize;
+    let (png, meta) = body.split_at_checked(body.len().checked_sub(length)?)?;
+    Some((png, serde_json::from_slice(meta).ok()?))
 }
 
 /// Split the optional follow layers without copying the background. The image
@@ -222,9 +179,14 @@ mod tests {
         );
         assert!(fresh(&dir.join("carrot_nav_map.png")));
         let web = dir.join("stock_web");
-        write_stock_web(&web, "ready", b"png").unwrap();
+        let guidance = crate::display::MapGuidance::new("last_fix", None, false);
+        write_stock_web(&web, "ready", b"png", Some(&guidance)).unwrap();
+        let data = std::fs::read(&web).unwrap();
+        assert_eq!(stock_guidance(&data[6..]), Some((&b"png"[..], guidance)));
+        assert!(stock_guidance(b"badNAV1").is_none());
+        write_stock_web(&web, "ready", b"png", None).unwrap();
         assert_eq!(std::fs::read(&web).unwrap(), b"ready\npng");
-        write_stock_web(&web, "route_recalculating", &[]).unwrap();
+        write_stock_web(&web, "route_recalculating", &[], None).unwrap();
         assert_eq!(std::fs::read(&web).unwrap(), b"route_recalculating\n");
         assert_eq!(
             std::fs::read_to_string(dir.join("carrot_nav_status.json")).unwrap(),

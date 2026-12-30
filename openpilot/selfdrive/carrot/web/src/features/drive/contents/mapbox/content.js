@@ -114,6 +114,7 @@ export function createMapboxContent({ target = globalThis, document = target.doc
         if (request !== controller || controller.signal.aborted) return;
         state = "ready";
         setImage(target.URL.createObjectURL(blob));
+        follow?.showStill?.(response.headers.get("X-Nav-Map-Guidance"));
       } else if (request === controller) {
         if (response.ok && reason === "route_match" && follow?.roadsOnly()) {
           state = reason;

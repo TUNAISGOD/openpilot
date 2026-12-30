@@ -51,6 +51,17 @@ test("repeat responses cannot renew a stale frame and reset drops all cached lay
   assert.ok(follow.url().endsWith("bg="));
   await assert.rejects(()=>follow.show({...frame,png:undefined},90,()=>true));
 });
+test("a repeated pose drops the NOO badge without losing the turn or renewing its expiry", async () => {
+  const {follow, delays, labels, images} = harness();
+  const guidance = {status:"ready", noo:true, confirmed:true, maneuver:"turn", direction:"left", distance_m:168};
+  await follow.show({...frame, guidance}, 80, () => true);
+  assert.equal(labels.at(-1), "NOO 좌회전 170m");
+  await follow.show({...frame, png:null, guidance:{...guidance, noo:false}}, 99, () => true);
+  assert.equal(labels.at(-1), "좌회전 170m");
+  assert.equal(images(), 1);
+  assert.equal(delays.length, 1);
+  assert.equal(delays[0][1], 980);
+});
 test("reject a delayed response after source change, hidden page or expiry",async()=>{
   const {follow,env}=harness();
   assert.equal(await follow.show(frame,80,()=>false),false);
@@ -106,4 +117,18 @@ test("one-second turns interpolate, while stale or near-opposite frames never sw
   await follow.show({...locator, png: null, at: 4, bearing: 270}, 80, () => true);
   assert.equal(ticks.length, 0);
   assert.ok(Math.abs(calls.at(-1) + 3 * Math.PI / 2) < 1e-8);
+});
+
+test("structured guidance replaces legacy labels and keeps the chosen language", async () => {
+  const {follow, env, labels} = harness();
+  const guidance = {status:"ready", noo:true, confirmed:true, maneuver:"exit", direction:"right", distance_m:291};
+  await follow.show({...frame, guidance}, 80, () => true);
+  assert.equal(labels.at(-1), "NOO 우측 진출 300m");
+  const text = env.CarrotMapFollow.guidanceText;
+  assert.equal(text({status:"route_match"}), "경로 확인 중");
+  assert.equal(text({status:"last_fix"}), "마지막 위치");
+  env.document.documentElement = {lang:"zh-CN"};
+  assert.equal(text({status:"route_wait"}), "正在等待路线");
+  env.document.documentElement.lang = "en";
+  assert.equal(text({...guidance, maneuver:"ramp"}), "NOO On ramp");
 });

@@ -1,10 +1,10 @@
 //! Source display status: saved HELLO is identity; only fresh telemetry is health.
 use crate::peer::{self, Kind};
+pub use openpilot_mapsd::noo::model::{fresh, noo_model_active, MODEL_STATUS};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{fs, net::IpAddr, path::Path};
 pub const LINK_STATUS: &str = "/dev/shm/carrot-jetlink.json";
-pub const MODEL_STATUS: &str = "/dev/shm/carrot-jetlink-model.json";
 pub const RECOVERY_STATUS: &str = "/dev/shm/carrot-egpu-recovery.json";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Badge {
@@ -56,13 +56,6 @@ pub fn read_json(path: &Path) -> Value {
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}))
 }
-/// Written within the last 3 s. Callers sample `now` before reading, so a
-/// concurrent atomic replacement can carry a timestamp up to that read later
-/// than `now` (carrot d3268a253); such a report is fresh, not stale. Status
-/// files live in /dev/shm, so no earlier boot's clock can appear here.
-pub fn fresh(value: &Value, now: f64) -> bool {
-    numeric(&value["updated"]).is_some_and(|updated| (-1. ..3.).contains(&(now - updated)))
-}
 pub fn read_fresh(path: &Path, now: f64) -> Value {
     let value = read_json(path);
     if fresh(&value, now) {
@@ -70,17 +63,6 @@ pub fn read_fresh(path: &Path, now: f64) -> Value {
     } else {
         json!({})
     }
-}
-/// The route demand can briefly outlive a navigation session. A newly active
-/// Springbok has no map input, even if that old demand is still fresh.
-pub fn noo_model_active(path: &Path, now: f64) -> bool {
-    let model = read_fresh(path, now);
-    model["active"] == true
-        && model["sha256"] != crate::jetson_pick::SPRINGBOK_SHA
-        && (model["sha256"] != crate::jetson_pick::PARALLAX_SHA
-            || model["grid8_profile"] == crate::jetson_pick::NOO_V8_ID)
-        && (model["sha256"] != crate::jetson_pick::R2_SHA
-            || model["grid8_profile"] == crate::jetson_pick::R2_ID)
 }
 pub fn read_recovery(path: &Path, now: f64) -> Value {
     let value = read_fresh(path, now);
@@ -540,6 +522,7 @@ mod freshness_tests {
             (crate::jetson_pick::T6W5_SHA, true),
             (crate::jetson_pick::SPRINGBOK_SHA, false),
             (crate::jetson_pick::PARALLAX_SHA, false),
+            (crate::jetson_pick::R2_SHA, false),
         ] {
             super::write(
                 &path,
@@ -549,15 +532,20 @@ mod freshness_tests {
             assert_eq!(super::noo_model_active(&path, 100.1), enabled);
             assert!(!super::noo_model_active(&path, 105.));
         }
-        for (id, enabled) in [
-            (crate::jetson_pick::NOO_V8_ID, true),
-            (crate::jetson_pick::PARALLAX421_ID, false),
-            (crate::jetson_pick::PARALLAX_ID, false),
+        use crate::jetson_pick::{
+            NOO_V8_ID, PARALLAX421_ID, PARALLAX_ID, PARALLAX_SHA, R2_ID, R2_SHA,
+        };
+        for (sha, id, enabled) in [
+            (PARALLAX_SHA, NOO_V8_ID, true),
+            (PARALLAX_SHA, PARALLAX421_ID, false),
+            (PARALLAX_SHA, PARALLAX_ID, false),
+            (R2_SHA, NOO_V8_ID, false),
+            (R2_SHA, R2_ID, true),
         ] {
             super::write(
                 &path,
                 &serde_json::json!({
-                    "active":true, "updated":100., "sha256":crate::jetson_pick::PARALLAX_SHA,
+                    "active":true, "updated":100., "sha256":sha,
                     "grid8_profile":id,
                 }),
             )

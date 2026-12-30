@@ -5,6 +5,8 @@
 use crate::{output, preview};
 use std::path::Path;
 
+pub mod model;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// The model is driving on the route map.
@@ -46,17 +48,35 @@ impl Tracker {
         external: impl FnOnce() -> bool,
         guided: bool,
     ) -> Option<State> {
-        if !preview::fresh(Path::new(output::DEMAND_PATH)) || !external() {
+        self.read_from(
+            now,
+            external,
+            guided,
+            Path::new(output::DEMAND_PATH),
+            Path::new(output::PATH),
+            Path::new(preview::STATUS_PATH),
+        )
+    }
+
+    fn read_from(
+        &mut self,
+        now: f64,
+        external: impl FnOnce() -> bool,
+        guided: bool,
+        demand: &Path,
+        map: &Path,
+        status: &Path,
+    ) -> Option<State> {
+        if !preview::fresh(demand) || !external() {
             self.mapped = None;
             return None;
         }
-        let status = Path::new(preview::STATUS_PATH);
         let reason = preview::fresh(status)
             .then(|| preview::reason(status))
             .flatten();
         Some(self.step(
             &Inputs {
-                map: output::availability(Path::new(output::PATH), (now * 1e9) as u64),
+                map: output::availability(map, (now * 1e9) as u64),
                 reason: reason.as_deref(),
                 guided,
             },
@@ -97,6 +117,61 @@ mod tests {
             },
             now,
         )
+    }
+
+    #[test]
+    fn a_display_request_cannot_activate_noo_without_a_live_navigation_model() {
+        let dir = std::env::temp_dir().join(format!("noo-inputs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let demand = dir.join("demand");
+        let map = dir.join("map");
+        let status = dir.join("status");
+        let model = dir.join("model");
+        let mut tracker = Tracker::new();
+        let mut state = |now, usb| {
+            tracker.read_from(
+                now,
+                || usb || model::noo_model_active(&model, now),
+                true,
+                &demand,
+                &map,
+                &status,
+            )
+        };
+        let report = |profile| {
+            let value = serde_json::json!({
+                "active": true, "updated": 10., "sha256": model::PARALLAX,
+                "grid8_profile": profile,
+            });
+            std::fs::write(&model, value.to_string()).unwrap();
+        };
+        report("springbock_noo_v8");
+        assert_eq!(state(10., false), None);
+        std::fs::write(&demand, []).unwrap();
+        assert_eq!(state(10., false), Some(State::NoMap));
+        output::write(
+            &map,
+            &output::Map {
+                rendered_ns: 10_000_000_000,
+                route_id: 0,
+                valid: true,
+                image: vec![1; output::MAP_BYTES],
+            },
+        )
+        .unwrap();
+        report("parallax421");
+        assert_eq!(state(10.1, false), None);
+        assert_eq!(state(10.1, true), Some(State::Active));
+        assert_eq!(state(10.2, false), None);
+        report("springbock_noo_v8");
+        assert_eq!(state(10.25, false), Some(State::Active));
+        assert_eq!(state(12.24, false), Some(State::Active));
+        assert_eq!(state(12.25, false), Some(State::NoMap));
+        assert_eq!(state(13., false), None);
+        std::fs::remove_file(demand).unwrap();
+        std::fs::remove_file(map).unwrap();
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

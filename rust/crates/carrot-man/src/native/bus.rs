@@ -216,7 +216,16 @@ fn speed_button(
     let mut intervention = car.get_cruise_cancel_state();
     for button in car.get_button_events().map_err(|_| Block::Invalid)? {
         match button.get_type() {
-            Ok(kind @ (Type::SetCruise | Type::ResumeCruise | Type::MainCruise)) => {
+            // Hyundai CAN-FD reports RES/+ and SET/- as Accel and Decel.
+            // A press is always an intervention here. Only apply_batch can
+            // carry its release across an inactive -> active transition.
+            Ok(
+                kind @ (Type::SetCruise
+                | Type::ResumeCruise
+                | Type::MainCruise
+                | Type::AccelCruise
+                | Type::DecelCruise),
+            ) => {
                 let turn = Candidate::read(car, now).map(|c| c.turn).filter(|t| t.city);
                 let previous = held.take();
                 if button.get_pressed() {
@@ -236,13 +245,8 @@ fn speed_button(
                 }
                 intervention = true;
             }
-            Ok(
-                Type::AccelCruise
-                | Type::DecelCruise
-                | Type::Cancel
-                | Type::PaddleLeft
-                | Type::PaddleRight,
-            ) => {
+            Ok(Type::Cancel | Type::PaddleLeft | Type::PaddleRight) => {
+                *held = None;
                 intervention = true;
             }
             _ => {}
@@ -932,7 +936,13 @@ mod stock_tests {
     #[test]
     fn inactive_braking_and_cruise_engagement_leave_the_city_turn_available() -> Result<(), Error> {
         let (serv, input) = setup(2)?;
-        for button in [Type::SetCruise, Type::ResumeCruise, Type::MainCruise] {
+        for button in [
+            Type::SetCruise,
+            Type::ResumeCruise,
+            Type::MainCruise,
+            Type::AccelCruise,
+            Type::DecelCruise,
+        ] {
             let (mut publisher, mut driver) = driver_queue()?;
             let mut s = serv.clone();
             let mut next = input.clone();
@@ -1008,6 +1018,45 @@ mod stock_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn canfd_engage_release_is_unique_and_bound_to_the_button_turn_and_second() {
+        for kind in [Type::AccelCruise, Type::DecelCruise] {
+            let event = |button, pressed, stamp, at, held: &mut Option<EngagePress>| {
+                let bytes = city_edge(84.2, 6., |mut c| {
+                    c.reborrow()
+                        .get_vehicle_navi_display_route()
+                        .set_turn_mono_time(stamp);
+                    let mut edge = c.init_button_events(1).get(0);
+                    edge.set_type(button);
+                    edge.set_pressed(pressed);
+                });
+                let msg = capnp::serialize::read_message(&bytes[..], Default::default()).unwrap();
+                let event::CarState(Ok(car)) =
+                    msg.get_root::<event::Reader>().unwrap().which().unwrap()
+                else {
+                    panic!()
+                };
+                speed_button(car, at, held).unwrap()
+            };
+            let at = 10_000_000_000;
+            let mut held = None;
+            assert!(event(kind, true, 200, at, &mut held));
+            let pressed = held;
+            assert!(!event(kind, false, 200, at + 1_000_000_000, &mut held));
+            assert!(event(kind, false, 200, at + 1_000_000_000, &mut held));
+            for (button, stamp, release) in [
+                (Type::MainCruise, 200, at),
+                (kind, 201, at),
+                (kind, 200, at - 1),
+                (kind, 200, at + 1_000_000_001),
+            ] {
+                held = pressed;
+                assert!(event(button, false, stamp, release, &mut held));
+                assert!(held.is_none());
+            }
+        }
     }
 
     #[test]

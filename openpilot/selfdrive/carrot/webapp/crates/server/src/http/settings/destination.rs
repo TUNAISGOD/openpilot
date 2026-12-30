@@ -180,6 +180,7 @@ pub(in crate::http) async fn search_destination(
     (status = "default", description = "Request failed", body = ApiError, content_type = "application/problem+json")
 )))]
 pub(in crate::http) async fn navigation_preview(
+    uri: axum::http::Uri,
     Extension(id): Extension<RequestId>,
     Extension(source): Extension<SettingsSource>,
 ) -> Response {
@@ -187,7 +188,7 @@ pub(in crate::http) async fn navigation_preview(
     {
         // It also draws the route of the stock navigation, and knows why it cannot.
         if let Some(tuna) = source.tuna.clone()
-            && let Some(map) = tuna.map().await
+            && let Some(map) = tuna.map(uri.query().unwrap_or_default()).await
         {
             return map;
         }
@@ -206,5 +207,5 @@ pub(in crate::http) async fn navigation_preview(
         response
     }
     #[cfg(not(unix))]
-    unsupported(id, source)
+    unsupported(id, (source, uri))
 }

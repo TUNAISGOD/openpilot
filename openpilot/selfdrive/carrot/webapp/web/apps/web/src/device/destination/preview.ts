@@ -1,5 +1,6 @@
 import { createSignal, onSettled } from 'solid-js';
-import { navigationPreview } from '@carrot/protocol';
+import { navigationPreview, type MapGuidance } from '@carrot/protocol';
+import { createFollow } from './follow';
 
 const reasons = ['waiting', 'offroad', 'route', 'position', 'instruction', 'tiles', 'slow', 'stale',
   // The stock navigation's own route on a TUNA device.
@@ -13,42 +14,75 @@ const passing: readonly PreviewReason[] = ['waiting', 'slow', 'mapError'];
 export function createPreview(intervalMs: number) {
   const [reason, setReason] = createSignal<PreviewReason>('waiting');
   const [url, setUrl] = createSignal<string>();
+  const [moving, setMoving] = createSignal(false);
+  const [guidance, setGuidance] = createSignal<MapGuidance>();
+  let follow: ReturnType<typeof createFollow>;
+  const attach = (canvas: HTMLCanvasElement) => { follow = createFollow(canvas); };
+  const visible = () => moving() || !!url();
+  let grace: number | undefined;
   let current: string | undefined;
   let latest: PreviewReason = 'stale';
   let expiry: number | undefined;
 
   function clear(status: PreviewReason) {
     clearTimeout(expiry);
+    clearTimeout(grace);
+    grace = undefined;
+    follow?.clear();
+    setMoving(false);
+    setGuidance(undefined);
     if (current) URL.revokeObjectURL(current);
     current = undefined;
     setUrl(undefined);
     setReason(status);
   }
 
-  function show(image: Blob) {
+  function show(image: Blob | undefined, info: MapGuidance | undefined, ttl: number) {
     clearTimeout(expiry);
+    clearTimeout(grace);
+    grace = undefined;
     const previous = current;
-    current = URL.createObjectURL(image);
+    if (image) follow?.clear();
+    current = image && URL.createObjectURL(image);
+    setMoving(!image);
     setUrl(current);
+    setGuidance(info);
     if (previous) URL.revokeObjectURL(previous);
     latest = 'stale';
-    // Keep the device's two-second freshness limit even if the next request stalls.
-    expiry = window.setTimeout(() => clear(latest), 2000);
+    expiry = window.setTimeout(() => clear(latest), ttl);
   }
 
   function report(status: PreviewReason) {
     latest = status;
-    if (!current || !passing.includes(status)) clear(status);
+    if ((status === 'route_match' || (status === 'tiles' && moving())) && visible()) {
+      // One matching cycle may straddle an atomic frame replacement. Keep
+      // the surface mounted, drop stale guidance and never extend its lease.
+      if (grace === undefined) {
+        follow?.roadsOnly();
+        setGuidance(undefined);
+        grace = window.setTimeout(() => clear(latest), 900);
+      }
+      return;
+    }
+    if (!visible() || !passing.includes(status)) clear(status);
   }
 
   onSettled(() => {
     let session: AbortController | undefined;
     let timer: number | undefined;
+    let staticRetry = false;
     async function poll(signal: AbortSignal) {
       try {
-        const { status, image } = await navigationPreview(signal);
+        const started = performance.now();
+        const { status, image, frame, guidance } = await navigationPreview(signal, staticRetry ? undefined : follow?.id());
+        staticRetry = false;
         if (signal.aborted) return;
-        if (status === 'ready' && image) show(image);
+        if (status === 'ready' && frame && follow) {
+          const ttl = await follow.show(frame, started, signal);
+          if (signal.aborted) return;
+          if (ttl === 'unchanged') setGuidance(guidance);
+          else if (ttl !== undefined) show(undefined, guidance, ttl);
+        } else if (status === 'ready' && image) show(image, guidance, 2000);
         else {
           const reason = reasons.find(reason => reason === status) ?? 'mapError';
           // The labels already use the plain word for the place search.
@@ -56,9 +90,10 @@ export function createPreview(intervalMs: number) {
         }
       } catch {
         if (signal.aborted) return;
+        staticRetry = !!follow;
         report('mapError');
       }
-      timer = window.setTimeout(() => void poll(signal), intervalMs);
+      timer = window.setTimeout(() => void poll(signal), moving() || grace !== undefined ? 160 : intervalMs);
     }
 
     function stop() {
@@ -89,7 +124,7 @@ export function createPreview(intervalMs: number) {
 
   /** The browser could not decode the frame it was given. */
   const reject = (src: string) => { if (src === current) clear('mapError'); };
-  return { url, reason, reject };
+  return { url, reason, reject, attach, visible, moving, guidance };
 }
 
 export type Preview = ReturnType<typeof createPreview>;

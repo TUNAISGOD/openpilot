@@ -78,8 +78,20 @@
   }
 
   .device-pane.drive-mapbox[data-map-status="ready"] {
+    container-type: size;
     overflow: hidden;
     background: var(--cw-drive-workspace-stage-live-bg);
+  }
+
+  /* Fill a tall split pane without cropping the route ahead in landscape. */
+  @container (orientation: portrait) {
+    .drive-mapbox canvas.device-map__image { object-fit: cover; }
+  }
+
+  .drive-mapbox .device-map__notice {
+    inset-block-start: auto;
+    inset-block-end: var(--cw-drive-empty-state-inset);
+    font-size: var(--cw-text-size-lg);
   }
 
   .device-pane .drive-mapbox__search {

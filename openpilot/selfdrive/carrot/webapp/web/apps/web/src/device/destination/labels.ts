@@ -1,6 +1,10 @@
+import type { MapGuidance } from '@carrot/protocol';
 import type { Locale } from '@/shared/lib/shell-copy';
 
 const ko = {
+  noo: 'NOO 활성', checking: '경로 확인 중', waitingRoute: '경로 대기 중', lastFix: '마지막 위치',
+  turnLeft: '좌회전', turnRight: '우회전', exitLeft: '좌측 진출', exitRight: '우측 진출',
+  ramp: '램프 주행', merge: '합류', ahead: '직진',
   title: '목적지', resultList: '검색 결과', choose: '{name} · 목적지로 설정', direct: '직선 {distance}',
   external: '외부 내비 안내 중', queued: '대기 중인 목적지', priority: '외부 안내가 끝나면 선택한 목적지로 안내합니다.',
   fees: 'Mapbox 요금 안내',
@@ -32,6 +36,9 @@ const ko = {
 };
 
 const en: typeof ko = {
+  noo: 'NOO active', checking: 'Checking route', waitingRoute: 'Waiting for route', lastFix: 'Last position',
+  turnLeft: 'Turn left', turnRight: 'Turn right', exitLeft: 'Exit left', exitRight: 'Exit right',
+  ramp: 'On ramp', merge: 'Merge', ahead: 'Ahead',
   title: 'Destination', resultList: 'Search results', choose: 'Set {name} as destination', direct: '{distance} direct',
   external: 'External navigation active', queued: 'Queued destination',
   priority: 'Guidance to your selection will start when external guidance ends.',
@@ -64,6 +71,9 @@ const en: typeof ko = {
 };
 
 const zh: typeof ko = {
+  noo: 'NOO 已启用', checking: '正在确认路线', waitingRoute: '正在等待路线', lastFix: '最后位置',
+  turnLeft: '左转', turnRight: '右转', exitLeft: '左侧驶出', exitRight: '右侧驶出',
+  ramp: '匝道行驶', merge: '汇入', ahead: '直行',
   title: '目的地', resultList: '搜索结果', choose: '将{name}设为目的地', direct: '直线 {distance}',
   external: '外部导航中', queued: '待导航目的地', priority: '外部导航结束后将开始前往所选目的地的导航。',
   fees: 'Mapbox 费用',
@@ -110,4 +120,20 @@ export function directDistance(locale: Locale, meters?: number | null) {
   const text = meters < 1000 ? format(locale, 'meter', 0).format(Math.round(meters / 10) * 10)
     : format(locale, 'kilometer', meters < 100_000 ? 1 : 0).format(meters / 1000);
   return labels[locale].direct.replace('{distance}', text);
+}
+
+/** Keep the device's 10 m upward rounding, including at the turn window. */
+export function mapLabel(locale: Locale, info?: MapGuidance) {
+  if (!info) return '';
+  const t = labels[locale];
+  if (info.status === 'route_wait') return t.waitingRoute;
+  if (info.status === 'last_fix') return t.lastFix;
+  if (info.status === 'route_match') return t.checking;
+  const { direction, maneuver, distance_m: meters } = info;
+  if (maneuver === 'ramp') return t.ramp;
+  if (!maneuver || meters === null) return '';
+  const action = maneuver === 'turn' ? direction === 'left' ? t.turnLeft : t.turnRight
+    : maneuver === 'exit' ? direction === 'left' ? t.exitLeft : t.exitRight : t[maneuver];
+  const distance = meters >= 1000 ? (meters / 1000).toFixed(1) + 'km' : Math.ceil(meters / 10) * 10 + 'm';
+  return action + ' ' + distance;
 }

@@ -12,7 +12,7 @@ mod tests;
 
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
-    candidate: Candidate,
+    pub(super) candidate: Candidate,
     motion: Motion,
     gps: [f64; 2],
     gps_time: u64,

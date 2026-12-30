@@ -336,27 +336,46 @@ async fn read_body(request: Request<RequestBody>) -> Option<Vec<u8>> {
 fn preview(app: &Application, head: bool, query: &str) -> Response<Body> {
     let _ = std::fs::write(WEB_DEMAND_PATH, b"");
     if let Some((reason, mut png)) = stock_preview(app) {
+        let guidance = if let Some((image, info)) = openpilot_mapsd::preview::stock_guidance(&png) {
+            png.truncate(image.len());
+            Some(info)
+        } else if png.ends_with(b"NAV1") {
+            return preview_response("route_match", Vec::new(), head);
+        } else {
+            None
+        };
+        let with_guidance = |mut response: Response<Body>| {
+            if let Some(header) = guidance.as_ref().and_then(|info| {
+                header::HeaderValue::from_bytes(&serde_json::to_vec(info).ok()?).ok()
+            }) {
+                response.headers_mut().insert("X-Nav-Map-Guidance", header);
+            }
+            response
+        };
         if let Some((legacy, bg, meta)) = openpilot_mapsd::preview::follow_layers(&png) {
             let args = url::form_urlencoded::parse(query.as_bytes());
             if args.clone().any(|(k, v)| k == "follow" && v == "1") {
                 let id = args.filter(|(k, _)| k == "bg").map(|(_, v)| v).next();
-                let Some(value) =
+                let Some(mut value) =
                     stock_web::camera(meta, bg, id.as_deref(), crate::egpu_library::monotonic())
                 else {
                     return preview_response("route_match", Vec::new(), head);
                 };
+                if let Some(info) = &guidance {
+                    value["guidance"] = json!(info);
+                }
                 let mut response = json_reply(StatusCode::OK, &value, head, true);
                 response.headers_mut().insert(
                     "X-Nav-Map-Status",
                     header::HeaderValue::from_static("ready"),
                 );
-                return response;
+                return with_guidance(response);
             }
             png.truncate(legacy.len());
         } else if png.ends_with(b"FOL1") {
             return preview_response("route_match", Vec::new(), head);
         }
-        return preview_response(&reason, png, head);
+        return with_guidance(preview_response(&reason, png, head));
     }
     let bytes = if fresh(PREVIEW_PATH) {
         std::fs::read(PREVIEW_PATH).ok()
