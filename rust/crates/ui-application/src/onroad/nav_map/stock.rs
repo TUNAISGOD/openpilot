@@ -71,6 +71,7 @@ impl Camera {
         let course = f64::from(gps.get_heading_deg());
         if !gps.get_available()
             || !gps.get_valid()
+            || gps.get_repeated_while_moving()
             || !gps.get_heading_valid()
             || stamp == 0
             || stamp < self.fix_time

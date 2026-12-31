@@ -377,6 +377,7 @@ struct CarState {
     sampleMonoTime @4 :UInt64;
     headingDeg @5 :Float32; # course derived from consecutive positions
     headingValid @6 :Bool;
+    repeatedWhileMoving @7 :Bool; # one unchanged 1 Hz report after >15 m, display only
   }
 
   # Optional original vehicle receive signal. Separate from torque/override.

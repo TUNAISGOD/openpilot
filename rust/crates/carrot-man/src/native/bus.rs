@@ -14,7 +14,7 @@ use openpilot_cereal::{
 use openpilot_messaging::state::State;
 use openpilot_navd::{
     geometry::Coordinate,
-    stock_turn::{lane_evidence, Candidate, Turn, CITY_AGE_NS, RAMP_AGE_NS},
+    stock_turn::{fork_distance, lane_evidence, Candidate, Turn, CITY_AGE_NS, RAMP_AGE_NS},
 };
 
 #[path = "bus_v2.rs"]
@@ -54,85 +54,6 @@ fn text(value: capnp::text::Reader<'_>) -> Result<String, Error> {
         .to_str()
         .map(str::to_owned)
         .map_err(|_| Error::Contract("invalid cereal UTF-8"))
-}
-
-// Use the physical point for the whole countdown. A map match is evidence
-// of the exit, but switching odometers when the driver takes over causes jumps.
-fn fork_distance(
-    car: car_state::Reader<'_>,
-    now: u64,
-    lanes: Option<openpilot_cereal::custom_capnp::noo_aux::Reader<'_>>,
-    matched: Option<Junction>,
-) -> Option<f64> {
-    let side = car.get_vehicle_navi_junction_side();
-    let distance = f64::from(car.get_vehicle_navi_fork_distance());
-    if !car.get_can_valid()
-        || car.get_can_timeout()
-        || car.get_gear_shifter() != Ok(car_state::GearShifter::Drive)
-        || !car.get_vehicle_navi_curve_road_allowed()
-        || car.get_vehicle_navi_junction_type() != 1
-        || !matches!(side, 1 | 2)
-        || !(0. ..=600.).contains(&distance)
-    {
-        return None;
-    }
-    if car.get_vehicle_navi_fork_on_ramp()
-        || matched.is_some_and(|j| {
-            !j.turn.city && j.turn.side == side && (1. ..=600.).contains(&j.distance)
-        })
-    {
-        return Some(distance);
-    }
-
-    // Frwinfo and the control point can disappear in the final metres.
-    // A selected, same-side display point and live lane evidence are still
-    // required on the mainline. This branch never returns a speed candidate.
-    let lanes = lanes?;
-    let route = car.get_vehicle_navi_display_route();
-    let epoch = route.get_display_start_mono_time();
-    let first = route.get_display_turn_mono_time();
-    let last = route.get_display_turn_last_mono_time();
-    let preview = f64::from(route.get_display_turn_distance());
-    if !car.get_vehicle_navi_curve_route_active()
-        || car.get_vehicle_navi_curve_route_state() != 1
-        || route.get_status() != 2
-        || route.get_start_mono_time() == 0
-        || route.get_display_status() != 2
-        || epoch < route.get_start_mono_time()
-        || first < epoch
-        || last < first
-        || now.checked_sub(last)? > RAMP_AGE_NS
-        || route.get_display_city_turn()
-        || route.get_display_turn_side() != side
-        || !(1. ..=2_000.).contains(&preview)
-        || (preview - distance).abs() > 3.
-    {
-        return None;
-    }
-    // At <1 m card retires the control point and caps the preview at 1 m.
-    // Only the independently measured, unpassed HUD point can show entry.
-    if distance >= 1.
-        && (!route.get_turn_connectable()
-            || route.get_city_turn()
-            || route.get_turn_side() != side
-            || route.get_turn_mono_time() < epoch
-            || now.checked_sub(route.get_turn_mono_time())? > RAMP_AGE_NS
-            || f64::from(route.get_turn_distance()) != distance)
-    {
-        return None;
-    }
-    let confirmed = side == 2 && !car.get_left_blinker() && lanes.get_exit_signal_epoch() == epoch;
-    let ambiguous = lanes.get_map_lane_count() > 1
-        && lanes.get_leftmost_confirmed()
-        && lanes.get_rightmost_confirmed();
-    let signalling = !ambiguous
-        && car.get_left_blinker() != car.get_right_blinker()
-        && if side == 1 {
-            car.get_left_blinker() && lanes.get_leftmost_confirmed()
-        } else {
-            car.get_right_blinker() && lanes.get_rightmost_confirmed()
-        };
-    (confirmed || signalling).then_some(distance)
 }
 
 pub fn car(reader: car_state::Reader<'_>) -> Result<CarState, Error> {
@@ -638,7 +559,7 @@ fn display_fork(state: &State, car: car_state::Reader<'_>, now: f64) -> Option<f
     let matched = Candidate::read(car, now_ns)
         .filter(|candidate| !candidate.turn.city)
         .and_then(|candidate| map_junction(state, now, candidate).ok());
-    fork_distance(car, now_ns, lanes, matched)
+    fork_distance(car, now_ns, lanes, matched.map(|j| (j.turn, j.distance)))
 }
 
 pub fn read(state: &State, gps_service: &str, now: f64) -> Result<Inputs, Error> {
@@ -703,7 +624,9 @@ pub fn read(state: &State, gps_service: &str, now: f64) -> Result<Inputs, Error>
         gps_received: gps_topic.receive_time,
         gps_speed: f64::from(gps.get_speed()),
         car_valid: car_topic.alive && car_topic.valid,
-        vehicle_valid: vehicle.get_valid(),
+        // A repeated coordinate keeps the map visible, but restarting the
+        // projection there moves the car backwards by one second of travel.
+        vehicle_valid: vehicle.get_valid() && !vehicle.get_repeated_while_moving(),
         vehicle_latitude: vehicle.get_latitude(),
         vehicle_longitude: vehicle.get_longitude(),
         vehicle_stamp: vehicle.get_sample_mono_time() as f64 / 1e9,

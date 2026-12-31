@@ -7,7 +7,7 @@ use openpilot_mapsd::{
     preview::{self, STOCK_WEB_PATH},
     renderer::{LocationMarker, MapRenderer, Position, SIZE},
     stock_display::{MergeNotice, Motion, Preview, StockDisplay, TurnCandidate},
-    stock_route::DisplayRequest,
+    stock_route::{DisplayRequest, GuidanceMatch, MatchFailure},
     tiles::HybridTiles,
 };
 use std::{
@@ -268,7 +268,15 @@ struct Request {
     // heading must be withdrawn, only the client's road layer can stay.
     // Repeated changes cannot extend the original deadline.
     pending_until: Option<f64>,
+    // Origin of a stopped, display-only handoff from a verified model path.
+    held_from: Option<(Position, f64)>,
     png: Vec<u8>,
+}
+
+fn near_stop(anchor: Position, pose: Position) -> bool {
+    let east = (pose.longitude - anchor.longitude) * anchor.latitude.to_radians().cos();
+    let angle = (pose.bearing - anchor.bearing + 180.).rem_euclid(360.) - 180.;
+    111_195. * east.hypot(pose.latitude - anchor.latitude) <= 8. && angle.abs() <= 30.
 }
 
 impl Request {
@@ -280,6 +288,44 @@ impl Request {
         self.location = None;
         self.pending_until = None;
         self.png.clear();
+        self.held_from = None;
+    }
+
+    fn can_hold_verified(&self, target: Target, now: f64) -> bool {
+        let (
+            Some(model),
+            Target::Hold {
+                epoch,
+                motion,
+                turn,
+                continuity_lost: false,
+                ..
+            },
+        ) = (&self.verified, target)
+        else {
+            return false;
+        };
+        let Some(frame) = self.visible_frame(now) else {
+            return false;
+        };
+        // A selected turn can differ from the model owner even in the same
+        // epoch. Never attach another turn to these pixels or prolong a merge.
+        model.turn.epoch == epoch
+            && epoch != 0
+            && frame.epoch == epoch
+            && frame.status == "ready"
+            && !frame.points.is_empty()
+            && frame.turn.is_none_or(|n| n.phase.is_none())
+            && self.pending_until.is_none()
+            && turn.is_some_and(|t| {
+                t.candidate.stamp == model.turn.stamp
+                    && t.notice.side == model.turn.side
+                    && t.notice.city == model.turn.city
+                    && frame
+                        .turn
+                        .is_some_and(|old| (old.distance - t.notice.distance).abs() <= 25.)
+            })
+            && near_stop(model.pose, motion.pose)
     }
 
     fn retain_snapshot(
@@ -330,12 +376,34 @@ impl Request {
         } else if let Some(expiry) = self.pending_until {
             expiry
         } else if let Some(frame) = self.visible_frame(now) {
+            // Withdrawing a distant Ahead hint cannot invalidate the
+            // straight approach. Drop the label now, keep its original
+            // frame deadline and reject the in-flight annotated result.
+            if !owner_changed
+                && !jumped
+                && matches!(self.target, Target::Active { .. })
+                && matches!(target, Target::Active { turn: None, .. })
+                && self
+                    .target
+                    .turn()
+                    .is_some_and(|t| !t.connectable && !t.notice.city)
+                && frame.epoch == target.epoch()
+                && frame.status == "ready"
+                && frame.turn.and_then(TurnNotice::maneuver)
+                    == Some(openpilot_mapsd::display::Maneuver::Ahead)
+            {
+                self.frame.as_mut().unwrap().turn = None;
+                self.generation += 1;
+                self.published = None;
+                return true;
+            }
             // Keep the entire snapshot for a connectability refinement.
             // A changed turn may reuse only an unannotated road image.
             let same = self.target.turn().zip(target.turn()).is_some_and(|(a, b)| {
                 a.candidate.stamp == b.candidate.stamp
                     && a.notice.side == b.notice.side
                     && a.notice.city == b.notice.city
+                    && (a.notice.city || !a.connectable || b.connectable)
             });
             if !owner_changed
                 && !jumped
@@ -415,18 +483,32 @@ impl Request {
         {
             self.lifetime += 1;
         }
-        if changed_owner
-            || expired_phase
-            || self.target.key() != target.key()
-            || self.target.awaiting_route() != target.awaiting_route()
-            || self.target.continuity_lost() != target.continuity_lost()
-            || jumped
+        let handoff = verified.is_none() && self.can_hold_verified(target, now);
+        let left_stop = self.held_from.is_some_and(|(origin, at)| {
+            target.continuity_lost()
+                || !target.pose().is_some_and(|pose| near_stop(origin, pose))
+                || !(0. ..=openpilot_navd::stock_turn::STOP_COURSE_AGE).contains(&(now - at))
+        });
+        if !matches!(target, Target::Hold { .. }) {
+            self.held_from = None;
+        }
+        if handoff {
+            self.held_from = self.target.pose().map(|pose| (pose, now));
+        }
+        if !handoff
+            && (changed_owner
+                || left_stop
+                || expired_phase
+                || self.target.key() != target.key()
+                || self.target.awaiting_route() != target.awaiting_route()
+                || self.target.continuity_lost() != target.continuity_lost()
+                || jumped)
         {
             if !self.retain_snapshot(target, changed_owner, jumped, now) {
                 self.invalidate();
             }
-        } else if matches!(self.target, Target::Hold { .. })
-            != matches!(target, Target::Hold { .. })
+        } else if handoff
+            || matches!(self.target, Target::Hold { .. }) != matches!(target, Target::Hold { .. })
         {
             // Keep the last frame at a stop, but reject work from before it.
             self.generation += 1;
@@ -434,9 +516,14 @@ impl Request {
                 self.png.clear();
             }
             if matches!(target, Target::Hold { .. }) {
+                self.published = None;
                 if let Some((still, _, _)) = preview::follow_layers(&self.png) {
                     self.png.truncate(still.len());
-                    self.published = None;
+                }
+            } else if let Some(frame) = &mut self.frame {
+                // One worker interval to replace a long-held static frame.
+                if frame.status == "ready" && frame.turn.is_none_or(|t| t.phase.is_none()) {
+                    frame.valid_until = frame.valid_until.max(now + 0.5);
                 }
             }
         }
@@ -586,6 +673,16 @@ impl Request {
                 frame.valid_until = now + FRAME_LIFETIME;
             }
             frame.turn = self.held_notice(now);
+            // With no road or maneuver to retain the worker draws just the
+            // locator. It won't attempt another graph match until we move.
+            if frame.status == "route_match"
+                && frame.points.is_empty()
+                && frame.turn.is_none()
+                && self.target.turn().is_none()
+                && !self.target.continuity_lost()
+            {
+                frame.status = "location".into();
+            }
         }
         frame
     }
@@ -731,6 +828,28 @@ impl WebStock {
     }
 }
 
+// A missed, unsigned fork can leave a kilometre-long request unverified
+// even where the final approach to a light is unambiguous. Ask only for
+// the near straight road. The graph must cover it and still stop at forks.
+fn short_straight(
+    query: DisplayRequest,
+    matched: &GuidanceMatch,
+    speed: f64,
+) -> Option<DisplayRequest> {
+    const NEAR_ROAD: f64 = 30.;
+    (query.stop_at_junction
+        && query.turn.is_none()
+        && query.horizon > NEAR_ROAD
+        && (super::MIN_SPEED..=7.).contains(&speed)
+        && matched.path.is_none()
+        && matched.failure == Some(MatchFailure::Continuity))
+    .then_some(DisplayRequest {
+        horizon: NEAR_ROAD,
+        connectable: false,
+        ..query
+    })
+}
+
 fn run(shared: &Weak<Mutex<Request>>, stop: &AtomicBool) {
     let mut diagnostics = diagnostics::TurnLog::default();
     let mut logger = openpilot_logging::producer::Factory::for_runtime()
@@ -848,7 +967,13 @@ fn run(shared: &Weak<Mutex<Request>>, stop: &AtomicBool) {
                 let tiles = tiles.as_mut().ok_or_else(|| {
                     openpilot_mapsd::Error::Remote("stock display cache unavailable".into())
                 })?;
-                renderer.stock_guidance_match(tiles, pose, query)
+                let matched = renderer.stock_guidance_match(tiles, pose, query)?;
+                if !continuity_lost && !selection_expired && turn.is_none() {
+                    if let Some(short) = short_straight(query, &matched, motion.speed) {
+                        return renderer.stock_guidance_match(tiles, pose, short);
+                    }
+                }
+                Ok(matched)
             };
             let (status, points) = if let Some(model) = &verified {
                 ("ready", model.points.to_vec())
@@ -882,7 +1007,7 @@ fn run(shared: &Weak<Mutex<Request>>, stop: &AtomicBool) {
             let turn = turn
                 .filter(|turn| status != "route_position" && next_display.show_turn(turn.candidate))
                 .map(|turn| TurnNotice {
-                    confirmed: next_display.connected(),
+                    confirmed: (turn.notice.city || turn.connectable) && next_display.connected(),
                     ..turn.notice
                 });
             let turn = if let Some(model) = &verified {
@@ -1335,6 +1460,99 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_straight_retry_cannot_choose_a_branch_or_bypass_a_veto() {
+        let mut query = DisplayRequest {
+            horizon: 1000.,
+            turn: None,
+            connectable: false,
+            stop_at_junction: true,
+        };
+        let mut matched = GuidanceMatch::default();
+        matched.failure = Some(MatchFailure::Continuity);
+        let short = short_straight(query, &matched, 3.5).unwrap();
+        assert!(short.stop_at_junction && !short.connectable && short.turn.is_none());
+        assert_eq!(short.horizon, 30.);
+        assert!(short_straight(short, &matched, 4.).is_none());
+        for speed in [0., 2.99, 7.1] {
+            assert!(short_straight(query, &matched, speed).is_none());
+        }
+        query.turn = Exit::display(1, 80., true);
+        assert!(short_straight(query, &matched, 4.).is_none());
+        query.turn = None;
+        for failure in [
+            MatchFailure::CompetingJunction,
+            MatchFailure::RoadPosition,
+            MatchFailure::TileCoverage,
+        ] {
+            matched.failure = Some(failure);
+            assert!(short_straight(query, &matched, 4.).is_none());
+        }
+    }
+
+    #[test]
+    fn verified_to_hold_keeps_the_same_pixels_and_notice_but_tracks_the_live_badge() {
+        let (area, model) = left_turn(false);
+        let active = model.target(area);
+        let held = Target::Hold {
+            epoch: 1,
+            motion: Motion {
+                pose: model.pose,
+                speed: 0.,
+            },
+            turn: Some(Guidance {
+                candidate: TurnCandidate {
+                    exit: Exit::display(1, 170., true).unwrap(),
+                    stamp: 2,
+                },
+                notice: model.notice.unwrap(),
+                last_seen: 2,
+                connectable: true,
+            }),
+            view: 300.,
+            continuity_lost: false,
+        };
+        for veto in 0..5 {
+            let mut r = Request::default();
+            r.set_input(active, Some(model.clone()), true, true, true, 1.);
+            r.replace_frame(r.frame_for(1.), vec![1, 2, 3]);
+            let generation = r.generation;
+            for (now, badge) in [(1.1, true), (2., false), (67., true)] {
+                r.set_input(held, None, badge, true, true, now);
+                assert_eq!(r.reason(now), "ready");
+                assert_eq!(r.png, [1, 2, 3]);
+                assert_eq!(r.frame_for(now).points, model.points.as_ref());
+                assert_eq!(r.guidance(now).direction.as_deref(), Some("left"));
+                assert_eq!(r.guidance(now).noo, badge);
+                assert!(!r.accepts(generation, 1., now));
+            }
+            let mut next = held;
+            if let Target::Hold {
+                epoch,
+                motion,
+                turn,
+                continuity_lost,
+                ..
+            } = &mut next
+            {
+                match veto {
+                    0 => *epoch = 5,
+                    1 => motion.pose.latitude += 0.001,
+                    2 => *continuity_lost = true,
+                    3 => turn.as_mut().unwrap().candidate.stamp = 3,
+                    _ => {
+                        next = Target::Status {
+                            epoch: 1,
+                            reason: "route_recalculating",
+                        }
+                    }
+                }
+            }
+            r.set_target(next, true, true, 67.1);
+            assert!(r.png.is_empty() && r.frame.is_none());
+        }
+    }
+
+    #[test]
     fn a_verified_turn_survives_a_hidden_or_expired_noo_badge() {
         let (area, model) = left_turn(false);
         let target = model.target(area);
@@ -1387,6 +1605,59 @@ mod tests {
         assert_eq!(info.direction.as_deref(), Some("left"));
         assert_eq!(info.distance_m, Some(170.));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn withdrawing_a_distant_hint_keeps_only_the_unexpired_straight_approach() {
+        for confirmed in [false, true] {
+            let mut r = Request::default();
+            let distance = if confirmed { 200. } else { 1_010. };
+            let hint = Guidance {
+                candidate: TurnCandidate {
+                    exit: Exit::display(2, distance, false).unwrap(),
+                    stamp: 5,
+                },
+                notice: TurnNotice {
+                    side: 2,
+                    distance,
+                    city: false,
+                    confirmed,
+                    phase: None,
+                },
+                last_seen: 6,
+                connectable: confirmed,
+            };
+            let active = |turn| Target::Active {
+                epoch: 1,
+                motion: Motion {
+                    pose: Position {
+                        longitude: 127.,
+                        latitude: 37.,
+                        bearing: 15.,
+                    },
+                    speed: 25.,
+                },
+                view: 600.,
+                horizon: 2_000.,
+                merge: None,
+                continuity_lost: false,
+                selection_expired: false,
+                turn,
+            };
+            r.set_target(active(Some(hint)), true, true, 1.);
+            let mut frame = r.frame_for(1.);
+            frame.status = "ready".into();
+            frame.points = vec![[127., 37.], [127., 37.001]];
+            let until = frame.valid_until;
+            r.replace_frame(frame, vec![1]);
+            let old = r.generation;
+            r.set_target(active(None), true, true, 1.1);
+            assert!(!r.accepts(old, 1., 1.1));
+            assert!(r.guidance(1.1).maneuver.is_none());
+            assert_eq!(r.png.is_empty(), confirmed);
+            assert_eq!(r.frame_for(1.1).points.is_empty(), confirmed);
+            assert!(r.visible_frame(until).is_none());
+        }
     }
 
     #[test]
@@ -1480,6 +1751,33 @@ mod tests {
             3.,
         );
         assert!(r.png.is_empty());
+    }
+
+    #[test]
+    fn an_empty_stopped_locator_is_not_an_in_progress_route_lookup() {
+        let mut r = Request::default();
+        let (_, model) = left_turn(false);
+        let target = model.target(Target::Off);
+        r.set_target(target, true, true, 1.);
+        let frame = r.frame_for(1.);
+        assert_eq!(frame.status, "route_match");
+        r.replace_frame(frame, vec![1]);
+        let hold = Target::Hold {
+            epoch: model.turn.epoch,
+            motion: Motion {
+                pose: model.pose,
+                speed: 0.,
+            },
+            turn: None,
+            view: 300.,
+            continuity_lost: false,
+        };
+        r.set_target(hold, true, true, 1.1);
+        assert_eq!(r.guidance(1.1).status, "location");
+        assert!(r.frame_for(1.1).points.is_empty());
+        assert!(!r.guidance(1.1).noo);
+        r.set_target(target, true, true, 1.2);
+        assert_eq!(r.guidance(1.2).status, "route_match");
     }
 
     #[test]

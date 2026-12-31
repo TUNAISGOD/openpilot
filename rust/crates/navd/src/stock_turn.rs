@@ -40,10 +40,91 @@ pub fn lane_evidence(event: event::Reader<'_>, now_ns: u64) -> Option<noo_aux::R
         .then_some(lanes)
 }
 
+// Use the physical point for the whole countdown. A map match is evidence
+// of the exit, but switching odometers when the driver takes over causes jumps.
+pub fn fork_distance(
+    car: car_state::Reader<'_>,
+    now: u64,
+    lanes: Option<noo_aux::Reader<'_>>,
+    matched: Option<(Turn, f64)>,
+) -> Option<f64> {
+    let side = car.get_vehicle_navi_junction_side();
+    let distance = f64::from(car.get_vehicle_navi_fork_distance());
+    if !car.get_can_valid()
+        || car.get_can_timeout()
+        || car.get_gear_shifter() != Ok(GearShifter::Drive)
+        || !car.get_vehicle_navi_curve_road_allowed()
+        || car.get_vehicle_navi_junction_type() != 1
+        || !matches!(side, 1 | 2)
+        || !(0. ..=600.).contains(&distance)
+    {
+        return None;
+    }
+    if car.get_vehicle_navi_fork_on_ramp()
+        || matched.is_some_and(|(turn, metres)| {
+            !turn.city && turn.side == side && (1. ..=600.).contains(&metres)
+        })
+    {
+        return Some(distance);
+    }
+
+    // Frwinfo and the control point can disappear in the final metres.
+    // A selected, same-side display point and live lane evidence are still
+    // required on the mainline. This branch never returns a speed candidate.
+    let lanes = lanes?;
+    let route = car.get_vehicle_navi_display_route();
+    let epoch = route.get_display_start_mono_time();
+    let first = route.get_display_turn_mono_time();
+    let last = route.get_display_turn_last_mono_time();
+    let preview = f64::from(route.get_display_turn_distance());
+    if !car.get_vehicle_navi_curve_route_active()
+        || car.get_vehicle_navi_curve_route_state() != 1
+        || route.get_status() != 2
+        || route.get_start_mono_time() == 0
+        || route.get_display_status() != 2
+        || epoch < route.get_start_mono_time()
+        || first < epoch
+        || last < first
+        || now.checked_sub(last)? > RAMP_AGE_NS
+        || route.get_display_city_turn()
+        || route.get_display_turn_side() != side
+        || !(1. ..=2_000.).contains(&preview)
+        || (preview - distance).abs() > 3.
+    {
+        return None;
+    }
+    // At <1 m card retires the control point and caps the preview at 1 m.
+    // Only the independently measured, unpassed HUD point can show entry.
+    if distance >= 1.
+        && (!route.get_turn_connectable()
+            || route.get_city_turn()
+            || route.get_turn_side() != side
+            || route.get_turn_mono_time() < epoch
+            || now.checked_sub(route.get_turn_mono_time())? > RAMP_AGE_NS
+            || f64::from(route.get_turn_distance()) != distance)
+    {
+        return None;
+    }
+    let confirmed = side == 2 && !car.get_left_blinker() && lanes.get_exit_signal_epoch() == epoch;
+    let ambiguous = lanes.get_map_lane_count() > 1
+        && lanes.get_leftmost_confirmed()
+        && lanes.get_rightmost_confirmed();
+    let signalling = !ambiguous
+        && car.get_left_blinker() != car.get_right_blinker()
+        && if side == 1 {
+            car.get_left_blinker() && lanes.get_leftmost_confirmed()
+        } else {
+            car.get_right_blinker() && lanes.get_rightmost_confirmed()
+        };
+    (confirmed || signalling).then_some(distance)
+}
+
 /// A stopped car can lose its GPS course while retaining fresh coordinates.
 /// Keep only the bearing, never the old position or a different path's course.
 #[derive(Default)]
-pub struct CityCourse(Option<(u64, f64, f64)>);
+pub struct CityCourse(Option<(u64, NavigationPosition)>);
+
+pub const STOP_COURSE_AGE: f64 = 180.;
 
 impl CityCourse {
     pub fn update(
@@ -52,21 +133,28 @@ impl CityCourse {
         now: f64,
         fix: Option<NavigationPosition>,
     ) -> Option<NavigationPosition> {
-        let previous = self
-            .0
-            .take()
-            .filter(|(path, stamp, _)| *path == epoch && (0. ..=60.).contains(&(now - stamp)));
+        let previous = self.0.take();
         if epoch == 0 {
             return None;
         }
-        self.0 = previous;
-        let mut fix = fix.filter(|p| (0. ..=2.).contains(&(now - p.fix_time)))?;
+        let mut fix =
+            fix.filter(|p| p.fix_time > 0. && (0. ..=2.).contains(&(now - p.fix_time)))?;
         if (MIN_SPEED..=90.).contains(&fix.speed) && (0. ..=360.).contains(&fix.bearing) {
-            self.0 = Some((epoch, fix.fix_time, fix.bearing));
+            self.0 = Some((epoch, fix));
         } else if (0. ..MIN_SPEED).contains(&fix.speed) {
-            fix.bearing = previous?.2;
+            let (path, last) = previous?;
+            let east = (fix.longitude - last.longitude) * last.latitude.to_radians().cos();
+            let distance = 111_195. * east.hypot(fix.latitude - last.latitude);
+            if path != epoch
+                || fix.fix_time < last.fix_time
+                || !(0. ..=STOP_COURSE_AGE).contains(&(now - last.fix_time))
+                || !(0. ..=25.).contains(&distance)
+            {
+                return None;
+            }
+            fix.bearing = last.bearing;
+            self.0 = previous;
         } else {
-            self.0 = None;
             return None;
         }
         Some(fix)
@@ -527,17 +615,34 @@ mod tests {
         course.update(1, 1., Some(fix)).unwrap();
         fix.bearing = f64::NAN;
         fix.speed = 0.;
-        assert!(course.update(1, 4., Some(fix)).is_none());
+        for t in [2., 61., 67., 181.] {
+            fix.fix_time = t;
+            fix.longitude = 127.00001;
+            let held = course.update(1, t, Some(fix)).unwrap();
+            assert_eq!((held.bearing, held.longitude), (75., 127.00001));
+        }
+        assert!(course.update(1, 181.01, Some(fix)).is_none());
         fix.fix_time = 61.;
-        fix.longitude = 127.001;
-        let held = course.update(1, 61., Some(fix)).unwrap();
-        assert_eq!((held.bearing, held.longitude), (75., 127.001));
-        assert!(course.update(1, 61.01, Some(fix)).is_none());
         fix.speed = 5.;
         fix.bearing = 42.;
         course.update(2, 61.5, Some(fix)).unwrap();
         fix.speed = 1.;
         assert!(course.update(3, 62., Some(fix)).is_none());
+        for stale in [false, true] {
+            fix.speed = 5.;
+            fix.fix_time = 62.;
+            fix.longitude = 127.;
+            course.update(3, 62., Some(fix)).unwrap();
+            fix.speed = 0.;
+            if !stale {
+                fix.longitude += 0.001;
+                fix.fix_time = 65.;
+            }
+            assert!(course.update(3, 65., Some(fix)).is_none());
+            fix.longitude = 127.;
+            fix.fix_time = 66.;
+            assert!(course.update(3, 66., Some(fix)).is_none());
+        }
     }
 
     #[test]

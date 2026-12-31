@@ -800,7 +800,16 @@ impl StockDisplay {
             self.missed_guidance = true;
             self.continuity_restored = false;
         }
-        self.last_offered = offered;
+        // A distant Ahead hint bounds the straight approach. It cannot
+        // offer a branch yet. Keep the guard for nearby or previously
+        // offered guidance, including a loss of connectability.
+        self.last_offered = offered.filter(|_| {
+            request.connectable
+                || self.last_offered == offered
+                || turn.is_some_and(|t| {
+                    t.exit.is_city() || t.exit.side == 0 || t.exit.distance <= 1_000.
+                })
+        });
         if self.rejected_turn.is_some() && self.rejected_turn == offered {
             request.connectable = false;
         }
@@ -1666,6 +1675,50 @@ mod tests {
                 .unwrap(),
             Preview::Path(_)
         ));
+    }
+
+    #[test]
+    fn withdrawing_only_a_distant_hint_does_not_arm_the_missed_turn_guard() {
+        for (city, connectable, distance) in [
+            (false, false, 1_100.),
+            (false, true, 200.),
+            (true, false, 200.),
+            (false, false, 990.),
+        ] {
+            let mut display = StockDisplay::default();
+            let turn = TurnCandidate {
+                exit: Exit::display(2, distance, city).unwrap(),
+                stamp: 1,
+            };
+            for (now, candidate) in [(1., Some(turn)), (2., None)] {
+                let request = DisplayRequest {
+                    horizon: 1_000.,
+                    turn: candidate.map(|t| t.exit),
+                    connectable: connectable && candidate.is_some(),
+                    stop_at_junction: false,
+                };
+                let mut queried = false;
+                display
+                    .update_guidance(
+                        1,
+                        now,
+                        motion(0., 0., 0.),
+                        candidate,
+                        1,
+                        request,
+                        |_, query| {
+                            queried = true;
+                            assert_eq!(
+                                query.stop_at_junction,
+                                candidate.is_none() && distance <= 1_000.
+                            );
+                            Ok(None)
+                        },
+                    )
+                    .unwrap();
+                assert!(queried);
+            }
+        }
     }
 
     #[test]

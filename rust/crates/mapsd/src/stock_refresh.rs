@@ -279,7 +279,13 @@ impl Tracking {
         }
         self.motion = motion;
         self.junction = same
-            .filter(|_| !self.vehicle_only && !self.path.passed() && distance >= MIN_DISTANCE)
+            .filter(|_| {
+                !self.vehicle_only
+                    && !self.path.passed()
+                    && !car.get_standstill()
+                    && motion.speed >= MIN_SPEED
+                    && distance >= MIN_DISTANCE
+            })
             .map(|candidate| Junction {
                 candidate,
                 distance,
@@ -1174,6 +1180,61 @@ mod tests {
         assert!(refresh.lookup_due(next, 1.3));
         refresh.lost_match(turn);
         assert!(!refresh.lookup_due(next, 1.4));
+    }
+
+    #[test]
+    fn a_confirmed_city_or_exit_keeps_geometry_but_no_speed_through_a_light() {
+        for city in [true, false] {
+            let (mut msg, _) = tracked_city();
+            let mut car = msg.get_root::<car_state::Builder>().unwrap();
+            car.set_vehicle_navi_curve_route_active(true);
+            car.set_vehicle_navi_curve_route_state(1);
+            car.set_vehicle_navi_curve_road_allowed(true);
+            let mut path = approach(car.reborrow_as_reader(), city, 61., 61.);
+            let mut candidate = path.junction.unwrap().candidate;
+            car.set_standstill(true);
+            car.set_v_ego(-0.00028);
+            for t in 2..=67 {
+                let motion = Motion {
+                    speed: 0.,
+                    ..city_motion(61.)
+                };
+                assert!(path.follow(
+                    car.reborrow_as_reader(),
+                    Some(candidate),
+                    Some(motion),
+                    None,
+                    t as f64
+                ));
+                assert!(path.renderable() && path.junction.is_none());
+            }
+            car.set_standstill(false);
+            for (t, speed) in [(68., 0.5), (69., 1.9), (70., 3.5)] {
+                car.set_v_ego(speed as f32);
+                candidate.distance -= speed;
+                let motion = Motion {
+                    speed,
+                    ..city_motion(candidate.distance)
+                };
+                assert!(path.follow(
+                    car.reborrow_as_reader(),
+                    Some(candidate),
+                    Some(motion),
+                    None,
+                    t
+                ));
+                assert!(path.renderable());
+                assert_eq!(path.junction.is_some(), speed >= MIN_SPEED);
+            }
+            car.set_left_blinker(true);
+            assert!(!path.follow(
+                car.into_reader(),
+                Some(candidate),
+                Some(city_motion(55.)),
+                None,
+                70.1
+            ));
+        }
     }
 
     #[test]

@@ -100,6 +100,7 @@ impl VehicleDisplay {
         now: f64,
         fused: Option<&NavigationPosition>,
         from_vehicle: bool,
+        lanes: Option<super::noo_aux::Reader<'_>>,
     ) -> Target {
         let nav = car.get_vehicle_navi_display_route();
         let status = nav.get_display_status();
@@ -124,7 +125,7 @@ impl VehicleDisplay {
         {
             self.course = SlowCourse::default();
             self.city_course = super::CityCourse::default();
-            return display_target_from_car(car, false, now, None, &mut self.scale);
+            return display_target_from_car(car, false, now, None, &mut self.scale, lanes);
         }
         let mut vehicle = vehicle_fix(car, now);
         let raw_course = vehicle.is_some_and(|fix| fix.bearing.is_finite());
@@ -151,7 +152,7 @@ impl VehicleDisplay {
         let active = !parked && status == 2 && epoch != 0;
         let expired = !parked && status == 1 && epoch != 0 && nav.get_display_continuity_lost();
         if !active && !expired && fused.is_none() && vehicle.is_none() {
-            return display_target_from_car(car, fresh, now, None, &mut self.scale);
+            return display_target_from_car(car, fresh, now, None, &mut self.scale, lanes);
         }
         // Card already bounds the age of the checked vehicle course, including
         // at a stop. A generic fused GPS course needs evidence of motion.
@@ -173,7 +174,12 @@ impl VehicleDisplay {
             now,
             headed.or(vehicle.as_ref()).or(fused).copied(),
         );
-        let headed = headed.or_else(|| held.as_ref().filter(|_| nav.get_display_city_turn()));
+        let headed = headed.or_else(|| {
+            held.as_ref().filter(|_| {
+                nav.get_display_city_turn()
+                    || (active && car.get_standstill() && !nav.get_display_continuity_lost())
+            })
+        });
         let fix = headed.or(vehicle.as_ref()).or(fused);
         let Some(fix) = fix else {
             if let Some((old, stamp, pose, view)) = previous.filter(|(old, stamp, ..)| {
@@ -198,9 +204,37 @@ impl VehicleDisplay {
             .map(|f| f.bearing.rem_euclid(360.));
         if let Some(bearing) = bearing.filter(|_| active) {
             let fix = NavigationPosition { bearing, ..*fix };
-            let target = display_target_from_car(car, fresh, now, Some(&fix), &mut self.scale);
-            if let Target::Active { motion, view, .. } = target {
+            let target =
+                display_target_from_car(car, fresh, now, Some(&fix), &mut self.scale, lanes);
+            if let Target::Active {
+                motion,
+                view,
+                turn,
+                continuity_lost,
+                ..
+            } = target
+            {
                 if from_vehicle || heading_from_fused.is_none() {
+                    // The projected vehicle position can already be one second
+                    // beyond a repeated fix. Keep the previous display pose for
+                    // this report without refreshing its time or matching again.
+                    if car
+                        .get_vehicle_gps()
+                        .is_ok_and(|g| g.get_repeated_while_moving())
+                    {
+                        if let Some((_, _, pose, _)) = previous.filter(|(old, stamp, ..)| {
+                            *old == epoch && (0. ..BACKGROUND_AGE).contains(&(now - stamp))
+                        }) {
+                            self.last = previous;
+                            return Target::Hold {
+                                epoch,
+                                motion: Motion { pose, speed: 0. },
+                                turn,
+                                view,
+                                continuity_lost,
+                            };
+                        }
+                    }
                     self.last = Some((epoch, fix.fix_time, motion.pose, view));
                 }
             }
@@ -276,6 +310,245 @@ mod tests {
     }
 
     #[test]
+    fn one_repeated_report_freezes_only_the_same_live_display_pose() {
+        let mut message = sample();
+        let mut car = message.get_root::<car_state::Builder>().unwrap();
+        let mut display = VehicleDisplay::default();
+        let mut projected = vehicle_fix(car.reborrow_as_reader(), 10.9).unwrap();
+        projected.longitude += 0.0002;
+        let first = display.target(
+            car.reborrow_as_reader(),
+            true,
+            10.9,
+            Some(&projected),
+            true,
+            None,
+        );
+        let Target::Active { motion, .. } = first else {
+            panic!()
+        };
+        let mut gps = car.reborrow().get_vehicle_gps().unwrap();
+        gps.set_sample_mono_time(11_000_000_000);
+        gps.set_repeated_while_moving(true);
+        for now in [11.1, 11.9, 12.001, 12.019] {
+            assert!(matches!(
+                display.target(car.reborrow_as_reader(), true, now, None, false, None),
+                Target::Hold { motion: held, .. } if held.pose == motion.pose && held.speed == 0.
+            ));
+            assert_eq!(display.last.unwrap().1, 10.);
+        }
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_display_start_mono_time(2);
+        assert!(matches!(
+            display.target(car.reborrow_as_reader(), true, 12.02, None, false, None),
+            Target::Active { epoch: 2, motion, .. } if motion.pose.longitude == 127.
+        ));
+        let mut gps = car.reborrow().get_vehicle_gps().unwrap();
+        gps.set_sample_mono_time(12_000_000_000);
+        gps.set_repeated_while_moving(false);
+        gps.set_longitude(127.0004);
+        assert!(matches!(
+            display.target(car.into_reader(), true, 12.1, None, false, None),
+            Target::Active { motion, .. } if motion.pose.longitude == 127.0004
+        ));
+    }
+
+    #[test]
+    fn repeated_pose_expires_from_the_original_observation() {
+        let mut message = sample();
+        let mut car = message.get_root::<car_state::Builder>().unwrap();
+        let mut display = VehicleDisplay::default();
+        display.target(car.reborrow_as_reader(), true, 10.9, None, false, None);
+        let mut gps = car.reborrow().get_vehicle_gps().unwrap();
+        gps.set_sample_mono_time(11_000_000_000);
+        gps.set_repeated_while_moving(true);
+        assert!(matches!(
+            display.target(car.reborrow_as_reader(), true, 12.499, None, false, None),
+            Target::Hold { .. }
+        ));
+        assert_eq!(display.last.unwrap().1, 10.);
+        assert!(!matches!(
+            display.target(car.into_reader(), true, 12.5, None, false, None),
+            Target::Hold { .. }
+        ));
+    }
+
+    #[test]
+    fn stopped_blinker_only_opposes_a_retained_direction() {
+        for side in [1, 2] {
+            let mut message = sample();
+            let mut car = message.get_root::<car_state::Builder>().unwrap();
+            car.set_standstill(true);
+            car.set_v_ego(0.);
+            car.set_left_blinker(side == 2);
+            car.set_right_blinker(side == 1);
+            let mut route = car.reborrow().get_vehicle_navi_display_route();
+            route.set_display_turn_mono_time(2);
+            route.set_display_turn_last_mono_time(3);
+            route.set_display_turn_side(side);
+            route.set_display_turn_distance(240.);
+            route.set_turn_connectable(true);
+            for city in [false, true] {
+                car.reborrow()
+                    .get_vehicle_navi_display_route()
+                    .set_display_city_turn(city);
+                let target = VehicleDisplay::default().target(
+                    car.reborrow_as_reader(),
+                    true,
+                    10.1,
+                    None,
+                    false,
+                    None,
+                );
+                assert!(matches!(target, Target::Hold { turn, continuity_lost, .. }
+                    if turn.is_some() == city && continuity_lost == city));
+            }
+        }
+    }
+
+    #[test]
+    fn mainline_stubs_need_the_selected_fork_and_independent_exit_evidence() {
+        use openpilot_cereal::custom_capnp::noo_aux;
+        for side in [1, 2] {
+            let mut message = sample();
+            let mut car = message.get_root::<car_state::Builder>().unwrap();
+            car.set_vehicle_navi_curve_road_allowed(true);
+            car.set_vehicle_navi_curve_route_active(true);
+            car.set_vehicle_navi_curve_route_state(1);
+            let mut route = car.reborrow().get_vehicle_navi_display_route();
+            route.set_status(2);
+            route.set_start_mono_time(1);
+            route.set_display_start_mono_time(2);
+            route.set_display_turn_mono_time(3);
+            route.set_display_turn_last_mono_time(4);
+            route.set_display_turn_side(side);
+            route.set_display_turn_distance(800.);
+            route.set_turn_connectable(true);
+            let mut aux = capnp::message::Builder::new_default();
+            let mut lane = aux.init_root::<noo_aux::Builder>();
+            lane.set_map_lane_count(3);
+            lane.set_lane_valid(true);
+            lane.set_exit_signal_epoch(2);
+            let shown = |car: car_state::Reader<'_>, lanes: Option<noo_aux::Reader<'_>>| {
+                match VehicleDisplay::default().target(car, true, 10.1, None, false, lanes) {
+                    Target::Active { turn, .. } | Target::Hold { turn, .. } => turn.is_some(),
+                    _ => panic!("expected live vehicle guidance"),
+                }
+            };
+            // A retired 1 m tail must not bring a rejected stub back.
+            let mut route = car.reborrow().get_vehicle_navi_display_route();
+            route.set_turn_connectable(false);
+            route.set_display_turn_distance(1.);
+            assert!(!shown(car.reborrow_as_reader(), None));
+            let mut route = car.reborrow().get_vehicle_navi_display_route();
+            route.set_turn_connectable(true);
+            route.set_display_turn_distance(800.);
+            // s54: no junction yet, followed by a directionless taper.
+            assert!(!shown(
+                car.reborrow_as_reader(),
+                Some(lane.reborrow_as_reader())
+            ));
+            car.set_vehicle_navi_junction_type(1);
+            car.set_vehicle_navi_junction_distance(519.);
+            assert!(!shown(
+                car.reborrow_as_reader(),
+                Some(lane.reborrow_as_reader())
+            ));
+            car.set_vehicle_navi_junction_side(side);
+            car.set_vehicle_navi_fork_distance(240.);
+            let mut route = car.reborrow().get_vehicle_navi_display_route();
+            route.set_display_turn_distance(240.);
+            route.set_turn_mono_time(3);
+            route.set_turn_side(side);
+            route.set_turn_distance(240.);
+            // s103: even two directional decoders describe the same road,
+            // not an instruction to leave the mainline.
+            assert!(!shown(car.reborrow_as_reader(), None));
+            assert_eq!(
+                shown(car.reborrow_as_reader(), Some(lane.reborrow_as_reader())),
+                side == 2
+            );
+            lane.set_exit_signal_epoch(1);
+            assert!(!shown(
+                car.reborrow_as_reader(),
+                Some(lane.reborrow_as_reader())
+            ));
+            car.set_left_blinker(side == 1);
+            car.set_right_blinker(side == 2);
+            lane.set_leftmost_confirmed(side == 1);
+            lane.set_rightmost_confirmed(side == 2);
+            assert!(shown(
+                car.reborrow_as_reader(),
+                Some(lane.reborrow_as_reader())
+            ));
+            car.set_standstill(true);
+            car.set_v_ego(0.);
+            car.set_left_blinker(true);
+            car.set_right_blinker(true);
+            assert!(!shown(
+                car.reborrow_as_reader(),
+                Some(lane.reborrow_as_reader())
+            ));
+            car.set_left_blinker(false);
+            car.set_right_blinker(false);
+            car.set_vehicle_navi_fork_on_ramp(true);
+            assert!(shown(car.reborrow_as_reader(), None));
+            car.set_vehicle_navi_fork_distance(244.);
+            assert!(!shown(car.reborrow_as_reader(), None));
+            car.reborrow()
+                .get_vehicle_navi_display_route()
+                .set_display_city_turn(true);
+            assert!(shown(car.into_reader(), None));
+        }
+    }
+
+    #[test]
+    fn a_selected_straight_road_holds_course_only_on_fresh_drive_stops() {
+        for veto in 0..5 {
+            let mut m = sample();
+            let mut car = m.get_root::<car_state::Builder>().unwrap();
+            let mut display = VehicleDisplay::default();
+            assert!(matches!(
+                display.target(car.reborrow_as_reader(), true, 10., None, false, None),
+                Target::Active { .. }
+            ));
+            car.set_standstill(true);
+            car.set_v_ego(-0.00028);
+            car.reborrow()
+                .get_vehicle_gps()
+                .unwrap()
+                .set_heading_valid(false);
+            for t in 11..=76 {
+                car.reborrow()
+                    .get_vehicle_gps()
+                    .unwrap()
+                    .set_sample_mono_time(t * 1_000_000_000);
+                assert!(
+                    matches!(display.target(car.reborrow_as_reader(), true, t as f64, None, false, None), Target::Hold { motion, .. } if motion.pose.bearing == 90.)
+                );
+            }
+            match veto {
+                0 => car.set_gear_shifter(Park),
+                1 => car.set_gear_shifter(car_state::GearShifter::Reverse),
+                2 => car
+                    .reborrow()
+                    .get_vehicle_navi_display_route()
+                    .set_display_status(3),
+                3 => car
+                    .reborrow()
+                    .get_vehicle_navi_display_route()
+                    .set_display_start_mono_time(2),
+                _ => car.reborrow().get_vehicle_gps().unwrap().set_valid(false),
+            }
+            assert!(!matches!(
+                display.target(car.into_reader(), true, 76.1, None, false, None),
+                Target::Hold { .. } | Target::Active { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn route_wait_is_only_for_active_oem_guidance_without_a_selection() {
         let mut m = sample();
         let mut car = m.get_root::<car_state::Builder>().unwrap();
@@ -285,7 +558,7 @@ mod tests {
             nav.set_status(status);
             nav.set_display_status(1);
             nav.set_display_start_mono_time(0);
-            let target = display.target(car.reborrow_as_reader(), true, 10.1, None, false);
+            let target = display.target(car.reborrow_as_reader(), true, 10.1, None, false, None);
             assert!(
                 matches!(target, Target::Area { awaiting_route, marker: LocationMarker::Arrow, .. } if awaiting_route == waiting)
             );
@@ -309,7 +582,7 @@ mod tests {
                 .get_vehicle_navi_display_route()
                 .set_display_status(status);
             assert!(
-                matches!(display.target(car.reborrow_as_reader(), true, 10.1, None, false),
+                matches!(display.target(car.reborrow_as_reader(), true, 10.1, None, false, None),
                 Target::Area { marker: LocationMarker::Dot, pose, .. }
                 if pose.bearing == 0. && pose.latitude == 37. && pose.longitude == 127.)
             );
@@ -321,7 +594,7 @@ mod tests {
             .get_vehicle_navi_display_route()
             .set_display_status(2);
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.2, None, false),
+            display.target(car.reborrow_as_reader(), true, 10.2, None, false, None),
             Target::Area {
                 marker: LocationMarker::Dot,
                 ..
@@ -329,7 +602,7 @@ mod tests {
         ));
         car.set_gear_shifter(car_state::GearShifter::Reverse);
         assert!(matches!(
-            display.target(car.into_reader(), true, 10.3, None, false),
+            display.target(car.into_reader(), true, 10.3, None, false, None),
             Target::Off
         ));
     }
@@ -343,7 +616,7 @@ mod tests {
         car.set_v_ego(0.13);
         let mut display = VehicleDisplay::default();
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, None, false),
+            display.target(car.reborrow_as_reader(), true, 10.1, None, false, None),
             Target::Area {
                 marker: LocationMarker::Dot,
                 ..
@@ -351,18 +624,18 @@ mod tests {
         ));
         car.set_standstill(false);
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.2, None, false),
+            display.target(car.reborrow_as_reader(), true, 10.2, None, false, None),
             Target::Off
         ));
         car.set_standstill(true);
         car.set_v_ego(0.5);
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.3, None, false),
+            display.target(car.reborrow_as_reader(), true, 10.3, None, false, None),
             Target::Off
         ));
         car.set_v_ego(0.);
         assert!(matches!(
-            display.target(car.into_reader(), true, 12., None, false),
+            display.target(car.into_reader(), true, 12., None, false, None),
             Target::Off
         ));
     }
@@ -384,7 +657,7 @@ mod tests {
                     .unwrap()
                     .set_heading_deg(course);
                 assert!(matches!(
-                    display.target(car.reborrow_as_reader(), true, 10.1, None, false),
+                    display.target(car.reborrow_as_reader(), true, 10.1, None, false, None),
                     Target::Area { marker: LocationMarker::Arrow, pose, .. }
                     if pose.bearing == expected
                 ));
@@ -395,7 +668,7 @@ mod tests {
             .unwrap()
             .set_heading_valid(false);
         assert!(matches!(
-            display.target(car.into_reader(), true, 10.2, None, false),
+            display.target(car.into_reader(), true, 10.2, None, false, None),
             Target::Area { marker: LocationMarker::Dot, pose, .. } if pose.bearing == 0.
         ));
     }
@@ -448,14 +721,21 @@ mod tests {
         };
         let mut display = VehicleDisplay::default();
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), false),
+            display.target(
+                car.reborrow_as_reader(),
+                true,
+                10.1,
+                Some(&fix),
+                false,
+                None
+            ),
             Target::Hold { .. }
         ));
         car.reborrow()
             .get_vehicle_navi_display_route()
             .set_display_status(1);
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), false),
+            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), false, None),
             Target::Area { marker: LocationMarker::Dot, pose, .. } if pose.bearing == 0.
         ));
         car.reborrow()
@@ -464,14 +744,14 @@ mod tests {
         car.set_v_ego(12.);
         let fix = NavigationPosition { speed: 12., ..fix };
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), true),
+            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), true, None),
             Target::Area {
                 marker: LocationMarker::Dot,
                 ..
             }
         ));
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), false),
+            display.target(car.reborrow_as_reader(), true, 10.1, Some(&fix), false, None),
             Target::Active { motion, .. } if motion.pose.bearing == 90.
         ));
         car.reborrow().get_vehicle_gps().unwrap().set_valid(false);
@@ -479,7 +759,7 @@ mod tests {
             .get_vehicle_navi_display_route()
             .set_display_status(4);
         assert!(matches!(
-            display.target(car.into_reader(), true, 10.2, Some(&fix), false),
+            display.target(car.into_reader(), true, 10.2, Some(&fix), false, None),
             Target::Area { marker: LocationMarker::Arrow, pose, .. } if pose.bearing == 90.
         ));
     }
@@ -502,7 +782,7 @@ mod tests {
                 fix_time,
             };
             assert!(matches!(
-                display.target(car.reborrow_as_reader(), true, 10.2, Some(&fused), true),
+                display.target(car.reborrow_as_reader(), true, 10.2, Some(&fused), true, None),
                 Target::Area { marker: LocationMarker::Arrow, pose, .. }
                     if pose.longitude == expected
             ));
@@ -528,7 +808,7 @@ mod tests {
             (Some(&fused), true, 93.),
             (Some(&fused), false, 93.),
         ] {
-            let target = display.target(car, true, 10.2, input, vehicle_source);
+            let target = display.target(car, true, 10.2, input, vehicle_source, None);
             assert!(matches!(target, Target::Active { motion, .. }
                 if motion.pose.bearing == expected
                 && motion.pose.latitude == input.map_or(37., |f| f.latitude)));
@@ -554,7 +834,14 @@ mod tests {
             speed: 20.,
         };
         let mut display = VehicleDisplay::default();
-        let target = display.target(car.reborrow_as_reader(), true, 10.1, Some(&fused), false);
+        let target = display.target(
+            car.reborrow_as_reader(),
+            true,
+            10.1,
+            Some(&fused),
+            false,
+            None,
+        );
         assert!(matches!(
             target,
             Target::Active {
@@ -569,11 +856,11 @@ mod tests {
         nav.set_display_start_mono_time(0);
         nav.set_display_continuity_lost(false);
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.2, Some(&fused), false),
+            display.target(car.reborrow_as_reader(), true, 10.2, Some(&fused), false, None),
             Target::Area { marker: LocationMarker::Arrow, pose, .. } if pose.bearing == 93.
         ));
         assert!(matches!(
-            display.target(car.into_reader(), true, 12., Some(&fused), false),
+            display.target(car.into_reader(), true, 12., Some(&fused), false, None),
             Target::Status {
                 reason: "route",
                 ..
@@ -588,13 +875,20 @@ mod tests {
         let mut display = VehicleDisplay::default();
         let cached = vehicle_fix(car.reborrow_as_reader(), 10.1).unwrap();
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 10.1, None, false),
+            display.target(car.reborrow_as_reader(), true, 10.1, None, false, None),
             Target::Active { .. }
         ));
         car.reborrow().get_vehicle_gps().unwrap().set_valid(false);
         for now in [11., 11.9, 12.499] {
             assert!(matches!(
-                display.target(car.reborrow_as_reader(), true, now, Some(&cached), true),
+                display.target(
+                    car.reborrow_as_reader(),
+                    true,
+                    now,
+                    Some(&cached),
+                    true,
+                    None
+                ),
                 Target::Area {
                     marker: LocationMarker::Last,
                     ..
@@ -602,7 +896,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            display.target(car.reborrow_as_reader(), true, 12.5, None, false),
+            display.target(car.reborrow_as_reader(), true, 12.5, None, false, None),
             Target::Status {
                 reason: "position",
                 ..
@@ -612,7 +906,7 @@ mod tests {
         gps.set_valid(true);
         gps.set_sample_mono_time(13_000_000_000);
         assert!(matches!(
-            display.target(car.into_reader(), true, 13.1, None, false),
+            display.target(car.into_reader(), true, 13.1, None, false, None),
             Target::Active { .. }
         ));
     }
@@ -628,7 +922,7 @@ mod tests {
             let mut m = sample();
             let mut car = m.get_root::<car_state::Builder>().unwrap();
             let mut display = VehicleDisplay::default();
-            display.target(car.reborrow_as_reader(), true, 10.1, None, false);
+            display.target(car.reborrow_as_reader(), true, 10.1, None, false, None);
             car.set_can_valid(can_valid);
             let mut nav = car.reborrow().get_vehicle_navi_display_route();
             nav.set_display_start_mono_time(epoch);
@@ -637,7 +931,7 @@ mod tests {
                 car.reborrow().get_vehicle_gps().unwrap().set_valid(false);
             }
             assert!(matches!(
-                display.target(car.into_reader(), fresh, 11., None, false),
+                display.target(car.into_reader(), fresh, 11., None, false, None),
                 Target::Status { .. }
             ));
         }

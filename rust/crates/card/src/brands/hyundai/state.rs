@@ -290,7 +290,7 @@ impl State {
                 .get(&0x374)
                 .map_or(&[][..], Vec::as_slice);
             let speed = f64::from(ret.reborrow_as_reader().get_v_ego());
-            let reverse = ret.reborrow_as_reader().get_gear_shifter()? == GearShifter::Reverse;
+            let non_drive = ret.reborrow_as_reader().get_gear_shifter()? != GearShifter::Drive;
             self.vehicle_gps
                 .update(
                     self.inputs.pt.last_update,
@@ -298,7 +298,7 @@ impl State {
                     self.inputs.pt.bus_timeout(),
                     raw,
                     speed,
-                    reverse,
+                    non_drive,
                 )
                 .write(ret.reborrow().init_vehicle_gps());
         }

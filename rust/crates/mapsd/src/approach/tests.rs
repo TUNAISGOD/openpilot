@@ -118,7 +118,7 @@ fn map_errors_withdraw_a_confirmed_approach() {
 
 #[test]
 fn age_intent_primary_guidance_and_vehicle_validity_are_mandatory() {
-    for case in 0..20 {
+    for case in 0..21 {
         let mut msg = car_at(65, 100.);
         let mut car = msg.get_root::<car_state::Builder>().unwrap();
         assert!(read(car.reborrow_as_reader(), 65.).is_some());
@@ -172,6 +172,11 @@ fn age_intent_primary_guidance_and_vehicle_validity_are_mandatory() {
                 .reborrow()
                 .get_vehicle_navi_approach()
                 .set_distance(f32::NAN),
+            19 => car
+                .reborrow()
+                .get_vehicle_gps()
+                .unwrap()
+                .set_repeated_while_moving(true),
             _ => car.set_standstill(true),
         }
         assert_eq!(
@@ -247,4 +252,68 @@ fn a_tile_retry_preserves_turn_identity_but_never_authorizes_a_map() {
     assert!(for_lookup(Some(observed(68)), retry.ready(68.1))
         .1
         .is_some());
+}
+
+#[test]
+fn only_a_confirmed_approach_can_pause_and_resume_on_the_same_fresh_fixes() {
+    for veto in 0..7 {
+        let mut matcher = Matcher::default();
+        for t in [65., 65.45, 65.9, 66.35] {
+            let sample = Some(observed(t as u64));
+            matcher
+                .update(sample, t, |_, _| Ok(Some(geometry(0.))))
+                .unwrap();
+        }
+        for tick in 0..=660 {
+            let now = 66.35 + tick as f64 * 0.1;
+            let stamp = now as u64;
+            let mut msg = car_at(stamp, 90.);
+            let mut car = msg.get_root::<car_state::Builder>().unwrap();
+            car.set_standstill(true);
+            car.set_v_ego(-0.00028);
+            if tick == 660 {
+                match veto {
+                    0 => car.set_gear_shifter(GearShifter::Park),
+                    1 => car.set_gear_shifter(GearShifter::Reverse),
+                    2 => car
+                        .reborrow()
+                        .get_vehicle_navi_display_route()
+                        .set_status(3),
+                    3 => car
+                        .reborrow()
+                        .get_vehicle_navi_display_route()
+                        .set_start_mono_time(SECOND + 1),
+                    4 => car
+                        .reborrow()
+                        .get_vehicle_gps()
+                        .unwrap()
+                        .set_longitude(128.001),
+                    5 => car.set_right_blinker(true),
+                    _ => (),
+                }
+            }
+            let car = car.into_reader();
+            assert!(Matcher::default()
+                .observation_motion(car, now, None)
+                .is_none());
+            let hint = matcher
+                .observation_motion(car, now, None)
+                .and_then(|motion| Observation::read(car, now, motion, stamp as f64));
+            matcher.update(hint, now, |_, _| unreachable!()).unwrap();
+            assert_eq!(
+                matcher.verified(hint, now).is_some(),
+                tick != 660 || veto == 6
+            );
+        }
+        if veto == 6 {
+            let msg = car_at(132, 90.);
+            let car = msg.get_root_as_reader().unwrap();
+            let motion = matcher.observation_motion(car, 132.5, None).unwrap();
+            let sample = Observation::read(car, 132.5, motion, 132.);
+            matcher
+                .update(sample, 132.5, |_, _| Ok(Some(geometry(0.))))
+                .unwrap();
+            assert!(matcher.verified(sample, 132.5).is_some());
+        }
+    }
 }

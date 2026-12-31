@@ -3,7 +3,11 @@
 //! cluster HUD's nav-model view, a Carrot Web page) and a route, a position
 //! and a fresh instruction exist; black otherwise. The image also goes to a
 //! small PNG preview with the reason for what it shows.
-use openpilot_cereal::{car_capnp::car_state, custom_capnp::carrot_man, log_capnp::event};
+use openpilot_cereal::{
+    car_capnp::car_state,
+    custom_capnp::{carrot_man, noo_aux},
+    log_capnp::event,
+};
 use openpilot_logging::{
     log_site,
     producer::{Factory, Logger},
@@ -30,7 +34,7 @@ use openpilot_messaging::{
 };
 use openpilot_navd::{
     position::{CarPark, CarrotFix, GpsFix, NavigationPosition, ParkedPosition, Sample},
-    stock_turn::{lane_evidence, Candidate, CityCourse, Turn, MIN_SPEED},
+    stock_turn::{fork_distance, lane_evidence, Candidate, CityCourse, Turn, MIN_SPEED},
 };
 use std::{
     path::{Path, PathBuf},
@@ -350,14 +354,20 @@ fn stock_car(sub: &SubMaster, now: f64) -> Option<car_state::Reader<'_>> {
 fn stock_candidate(sub: &SubMaster, now: f64, car: car_state::Reader<'_>) -> Option<Candidate> {
     let now_ns = (now * 1e9) as u64;
     let candidate = Candidate::read(car, now_ns)?;
-    let lanes = sub
-        .state
+    let lanes = stock_lanes(&sub.state, now_ns);
+    candidate.allows_map(car, lanes).then_some(candidate)
+}
+
+fn stock_lanes(
+    state: &openpilot_messaging::state::State,
+    now_ns: u64,
+) -> Option<noo_aux::Reader<'_>> {
+    state
         .topic("nooAux")
         .ok()
         .filter(|t| t.seen)
         .and_then(|t| t.event().ok())
-        .and_then(|e| lane_evidence(e, now_ns));
-    candidate.allows_map(car, lanes).then_some(candidate)
+        .and_then(|e| lane_evidence(e, now_ns))
 }
 
 fn exit_for(candidate: Candidate) -> Option<Exit> {
@@ -418,7 +428,8 @@ fn stock_display_target(
             reason: "position",
         };
     };
-    display.target(car, valid, now, fix, vehicle_source)
+    let lanes = stock_lanes(&sub.state, (now * 1e9) as u64);
+    display.target(car, valid, now, fix, vehicle_source, lanes)
 }
 
 fn display_target_from_car(
@@ -427,6 +438,7 @@ fn display_target_from_car(
     now: f64,
     fix: Option<&NavigationPosition>,
     scale: &mut display::ViewScale,
+    lanes: Option<noo_aux::Reader<'_>>,
 ) -> Target {
     if matches!(
         car.get_gear_shifter(),
@@ -454,6 +466,20 @@ fn display_target_from_car(
     let city = nav.get_display_city_turn();
     let turn = Exit::display(side, distance, city)
         .filter(|_| stamp >= epoch && last_seen >= stamp && last_seen <= (now * 1e9) as u64)
+        // A selected 4BF stub and matching road geometry are also common
+        // on the mainline. Require the HUD's independent intent/ramp evidence
+        // before offering a directional exit to the renderer or a stopped hold.
+        // Keep non-connectable hints as bounds for a straight path, but
+        // never re-offer card's clamped 1 m tail after it retires the fork.
+        .filter(|_| {
+            city || side == 0
+                || (!nav.get_turn_connectable()
+                    && distance > openpilot_navd::stock_turn::MIN_DISTANCE)
+                || (nav.get_turn_connectable()
+                    && car.get_vehicle_navi_junction_side() == side
+                    && fork_distance(car, (now * 1e9) as u64, lanes, None)
+                        .is_some_and(|point| (point - distance).abs() <= 3.))
+        })
         .map(|exit| Guidance {
             candidate: TurnCandidate { exit, stamp },
             notice: display::TurnNotice {
@@ -483,12 +509,16 @@ fn display_target_from_car(
         speed: fix.speed,
     };
     if car.get_standstill() || speed < MIN_SPEED || fix.speed < MIN_SPEED {
+        let opposite = turn.is_some_and(|t| {
+            (t.notice.side == 1 && car.get_right_blinker())
+                || (t.notice.side == 2 && car.get_left_blinker())
+        });
         return Target::Hold {
             epoch,
             motion,
             turn,
             view,
-            continuity_lost,
+            continuity_lost: continuity_lost || opposite,
         };
     }
     let merge_stamp = nav.get_display_merge_mono_time();
@@ -789,20 +819,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .then(|| stock_car(&sub, now))
             .flatten();
         let candidate = stock_input.and_then(|car| stock_candidate(&sub, now, car));
+        let vehicle = stock_input.and_then(|car| {
+            if car.get_vehicle_gps().ok()?.get_repeated_while_moving() {
+                return None;
+            }
+            vehicle_display::vehicle_fix(car, now)
+        });
         let city_fix = city_course.update(
             stock_input.map_or(0, |car| {
-                car.get_vehicle_navi_display_route()
-                    .get_display_start_mono_time()
+                let route = car.get_vehicle_navi_display_route();
+                if route.get_status() == 2 && route.get_display_status() == 2 {
+                    route.get_display_start_mono_time()
+                } else {
+                    0
+                }
             }),
             now,
-            fix.filter(|_| !position.held)
-                .or_else(|| stock_input.and_then(|car| vehicle_display::vehicle_fix(car, now))),
+            fix.filter(|_| !position.held && (!vehicle_source || vehicle.is_some()))
+                .or(vehicle),
         );
         let control_motion = motion.or_else(|| {
-            let city = candidate.is_some_and(|c| c.turn.city)
-                || control_path.as_ref().is_some_and(|p| p.path.turn.city);
+            // Keep advancing the accepted polyline through a queue. A held
+            // bearing cannot establish a new exit or bypass its lane evidence.
+            let tracking = control_path.as_ref().is_some_and(|p| p.renderable());
             city_fix
-                .filter(|f| city && f.speed < MIN_SPEED)
+                .filter(|f| tracking && f.speed < MIN_SPEED)
                 .map(|f| Motion {
                     pose: Position {
                         longitude: f.longitude,
@@ -812,7 +853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     speed: f.speed,
                 })
         });
-        let current = control_motion.zip(candidate);
+        // The fused moving fix can precede carState by one tick when braking.
+        // Only it may start a match. The speed command checks both speeds.
+        let current = motion
+            .zip(candidate)
+            .filter(|_| stock_input.is_some_and(|car| !car.get_standstill()));
         let observation = if current.is_none()
             && wanted
             && stock_allowed
@@ -828,7 +873,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return None;
                 }
-                approach::Observation::read(car, now, motion?, fix.fix_time)
+                let pose = approach.observation_motion(car, now, motion)?;
+                approach::Observation::read(car, now, pose, fix.fix_time)
             })
         } else {
             None
@@ -841,15 +887,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(tracked) = control_path.as_mut() {
             let turn = tracked.path.turn;
             let was_locked = tracked.locked();
-            if !stock_input.is_some_and(|car| {
-                tracked.follow(
-                    car,
-                    candidate,
-                    control_motion,
-                    vehicle_display::vehicle_fix(car, now),
-                    now,
-                )
-            }) {
+            if !stock_input
+                .is_some_and(|car| tracked.follow(car, candidate, control_motion, vehicle, now))
+            {
                 if was_locked
                     || candidate.is_some_and(|c| c.turn == turn) && control_motion.is_some()
                 {
@@ -935,7 +975,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let control = tracked.junction.filter(|_| {
                 tracked.motion.speed >= MIN_SPEED
                     && stock_input.is_some_and(|car| {
-                        !car.get_standstill() && !car.get_gas_pressed() && !car.get_brake_pressed()
+                        !car.get_standstill()
+                            && f64::from(car.get_v_ego()) >= MIN_SPEED
+                            && !car.get_gas_pressed()
+                            && !car.get_brake_pressed()
                     })
             });
             if refresh.junction_due(tracked.path.turn, control.is_some(), now) {
@@ -946,7 +989,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .filter(|tracked| (wanted || panel_style.is_some()) && tracked.renderable());
         let offered = stock.map(|p| p.path.turn).or(approach_turn);
-        if let Some((_, candidate)) = current {
+        if let Some((_, candidate)) = control_motion.zip(candidate) {
             if control_path.is_some() {
                 observation_reason =
                     Some(if stock.is_none() && (wanted || panel_style.is_some()) {
@@ -1560,7 +1603,7 @@ mod tests {
         };
         let mut scale = display::ViewScale::default();
         assert!(
-            matches!(display_target_from_car(car.reborrow_as_reader(), true, 2., Some(&fix), &mut scale),
+            matches!(display_target_from_car(car.reborrow_as_reader(), true, 2., Some(&fix), &mut scale, None),
                 Target::Active { continuity_lost: true, turn: Some(turn), .. }
                     if turn.notice.distance == 1_800. && !turn.connectable
             )
@@ -1569,7 +1612,7 @@ mod tests {
             .get_vehicle_navi_display_route()
             .set_display_status(4);
         assert!(matches!(
-            display_target_from_car(car.into_reader(), false, 2., None, &mut scale),
+            display_target_from_car(car.into_reader(), false, 2., None, &mut scale, None),
             Target::Status {
                 reason: "position",
                 ..

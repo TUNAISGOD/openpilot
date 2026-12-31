@@ -16,6 +16,7 @@ pub(super) struct Observation {
     motion: Motion,
     gps: [f64; 2],
     gps_time: u64,
+    selection: u64,
 }
 
 fn metres(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -58,7 +59,8 @@ impl Observation {
             || !car.get_can_valid()
             || car.get_can_timeout()
             || car.get_gear_shifter() != Ok(car_state::GearShifter::Drive)
-            || car.get_standstill()
+            || (car.get_standstill() && motion.speed >= MIN_SPEED)
+            || matches!(route.get_display_status(), 3 | 4)
             || car.get_vehicle_navi_map_turn_side() != 0
             || car.get_vehicle_navi_junction_type() != 0
             || route.get_status() != 2
@@ -111,6 +113,7 @@ impl Observation {
         // timestamp on an old fix. The live pose may advance between fixes.
         if !gps.get_available()
             || !gps.get_valid()
+            || gps.get_repeated_while_moving()
             || !gps.get_heading_valid()
             || !(0. ..1.5).contains(&age)
             || gps_time == 0
@@ -118,8 +121,9 @@ impl Observation {
             || (skew > 1e-6 && age > 0.15)
             || !(0. ..=360.).contains(&heading)
             || !(0. ..=20.).contains(&heading_error)
-            || !(MIN_SPEED..=55.).contains(&speed)
-            || !(MIN_SPEED..=55.).contains(&motion.speed)
+            || !(-0.05..=55.).contains(&speed)
+            || !(0. ..=55.).contains(&motion.speed)
+            || (speed < MIN_SPEED) != (motion.speed < MIN_SPEED)
             || (motion.speed - speed).abs() > 4.
             || !(0. ..=180.).contains(&point[0])
             || !(0. ..=85.).contains(&point[1])
@@ -134,6 +138,7 @@ impl Observation {
             motion,
             gps: point,
             gps_time,
+            selection: route.get_display_start_mono_time(),
         })
     }
 }
@@ -144,11 +149,13 @@ struct Match {
     junction: [f64; 2],
     path: ControlPath,
     verified: bool,
+    stop: Option<(f64, [f64; 2])>,
 }
 
 impl Match {
     fn agrees(&self, next: Observation) -> bool {
         self.path.turn == next.candidate.turn
+            && self.sample.selection == next.selection
             && next.gps_time >= self.sample.gps_time
             && next.candidate.distance <= self.sample.candidate.distance + 1.
             && self
@@ -180,6 +187,31 @@ pub(super) struct Matcher {
 }
 
 impl Matcher {
+    // Only a live, previously confirmed map may enter the low-speed branch.
+    // read() still checks the OEM hint, heading, vehicle fix and driver intent.
+    pub(super) fn observation_motion(
+        &self,
+        car: car_state::Reader<'_>,
+        now: f64,
+        moving: Option<Motion>,
+    ) -> Option<Motion> {
+        if f64::from(car.get_v_ego()) >= MIN_SPEED && moving.is_some() {
+            return moving;
+        }
+        // At either speed crossing the fused sample can lag carState by one
+        // tick. Use the measured point only for an already verified approach.
+        let matched = self.matched.as_ref()?;
+        let fix = super::vehicle_display::vehicle_fix(car, now)?;
+        (matched.verified && (fix.speed < MIN_SPEED || matched.stop.is_some())).then_some(Motion {
+            pose: Position {
+                longitude: fix.longitude,
+                latitude: fix.latitude,
+                bearing: fix.bearing,
+            },
+            speed: fix.speed,
+        })
+    }
+
     pub(super) fn waiting_reason(&self) -> &'static str {
         self.last_failure.unwrap_or("approach_pending")
     }
@@ -199,6 +231,25 @@ impl Matcher {
             .matched
             .take()
             .filter(|m| (0. ..0.55).contains(&(now - m.at)) && m.agrees(sample));
+        if sample.motion.speed < MIN_SPEED {
+            // Stationary samples cannot independently confirm a road. Recheck
+            // the same polyline and bound both the step and the entire hold.
+            if let Some(mut matched) = previous.filter(|m| m.verified) {
+                let (since, anchor) = *matched.stop.get_or_insert((now, matched.sample.gps));
+                let dt = (sample.gps_time - matched.sample.gps_time) as f64 / 1e9;
+                let step = metres(sample.gps, matched.sample.gps);
+                if now - since <= openpilot_navd::stock_turn::STOP_COURSE_AGE
+                    && metres(sample.gps, anchor) <= 25.
+                    && ((dt == 0. && step == 0.)
+                        || ((0.25..=1.5).contains(&dt) && step <= dt * MIN_SPEED + 3.))
+                {
+                    matched.sample = sample;
+                    matched.at = now;
+                    self.matched = Some(matched);
+                }
+            }
+            return Ok(());
+        }
         if self.last_lookup == Some(sample.turn()) && now < self.next {
             self.matched = previous;
             return Ok(());
@@ -226,6 +277,7 @@ impl Matcher {
             junction,
             path,
             verified,
+            stop: None,
         };
         if matched.agrees(sample) {
             self.last_failure = None;

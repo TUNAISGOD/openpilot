@@ -115,7 +115,7 @@ fn invalid_live_pose_and_republished_old_measurements_are_rejected() {
 #[test]
 fn only_a_current_matching_vehicle_course_can_anchor() {
     let mut camera = Camera::default();
-    for i in 0..6 {
+    for i in 0..7 {
         let state = inputs(
             10.,
             0.,
@@ -127,6 +127,7 @@ fn only_a_current_matching_vehicle_course_can_anchor() {
                     2 => gps.set_valid(false),
                     3 => gps.set_sample_mono_time(8_000_000_000),
                     4 => gps.set_heading_deg(0.),
+                    5 => gps.set_repeated_while_moving(true),
                     _ => gps.set_heading_deg(f32::NAN),
                 }
             },
@@ -135,6 +136,37 @@ fn only_a_current_matching_vehicle_course_can_anchor() {
         let car = messages::car_state(&state).unwrap();
         assert_eq!(camera.course(car, 90., 10.), None, "input {i}");
     }
+}
+
+#[test]
+fn a_repeated_vehicle_fix_keeps_yaw_without_straight_course_correction() {
+    let mut camera = Camera::default();
+    for i in 0..=100 {
+        let t = 10. + i as f64 / 20.;
+        let repeated = i > 80;
+        let state = inputs(
+            t,
+            if repeated { 1. } else { 0. },
+            |car| {
+                let mut gps = car.get_vehicle_gps().unwrap();
+                gps.set_repeated_while_moving(repeated);
+                if repeated {
+                    gps.set_sample_mono_time(14_050_000_000);
+                }
+            },
+            |_| {},
+        );
+        let shown = camera.pose(&frame(t, 90.), &state, t).unwrap().bearing;
+        if i == 100 {
+            assert!((shown - 90.975).abs() < 0.001);
+            assert_eq!(camera.fix_time, 14_000_000_000);
+        }
+    }
+    let live = inputs(15.05, 0., |_| {}, |_| {});
+    assert_eq!(
+        camera.course(messages::car_state(&live).unwrap(), 90., 15.05),
+        Some(90.)
+    );
 }
 
 #[test]
