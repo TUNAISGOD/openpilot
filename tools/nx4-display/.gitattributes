@@ -1,3 +1,4 @@
 *.zip binary -filter
 *.md text eol=lf
 *.sha256 text eol=lf
+*.zip.sig binary -filter
