@@ -45,6 +45,8 @@ pub struct Jetlink {
     pub addresses: Vec<String>,
     pub temperature: Option<f64>,
     pub active: bool,
+    /// The model the host has loaded for driving, by its display name.
+    pub model: Option<String>,
     /// Whether the host's own health report is current.
     pub fresh: bool,
 }
@@ -165,13 +167,13 @@ fn fresh(value: &Value, link: bool, now: f64) -> Value {
         _ => 3.0,
     };
     match value["updated"].as_f64() {
-        Some(updated) if (0.0..limit).contains(&(now - updated)) => value.clone(),
+        Some(updated) if updated >= 0.0 && (0.0..limit).contains(&(now - updated)) => value.clone(),
         _ => Value::Null,
     }
 }
 
-fn stage(link: &Value, model: &Value) -> Option<&'static str> {
-    if model["active"] == true {
+fn stage(link: &Value, model: &Value, active: bool) -> Option<&'static str> {
+    if active {
         return None;
     }
     let phase = &link["preparation"]["stage"];
@@ -187,6 +189,55 @@ fn stage(link: &Value, model: &Value) -> Option<&'static str> {
     }
 }
 
+/// Models that both reports call only `App model <hash>`.
+const UNNAMED: &[(&str, &str)] = &[
+    (
+        "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a",
+        "N16 Nav",
+    ),
+    (
+        "82c9330e32bee3909aff9bd34461c51c2b2b4f5434ec06721b2b3b6332a4392e",
+        "N16 KR v8",
+    ),
+];
+
+fn model_name(report: &Value) -> Option<String> {
+    if let Some((_, name)) = UNNAMED.iter().find(|(sha, _)| report["sha256"] == *sha) {
+        return Some((*name).into());
+    }
+    text(&report["model"]).filter(|name| {
+        name != "App selection"
+            && !name.contains(char::is_control)
+            && !name.contains([
+                '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+                '\u{2068}', '\u{2069}',
+            ])
+    })
+}
+
+/// A ready link can sit idle while the internal model drives. Only a parked
+/// host without a current drivingd report may use the link's name alone.
+fn loaded(link: &Value, model: &Value, active: bool) -> Option<String> {
+    if link["state"] != "ready" {
+        return None;
+    }
+    if !model.is_object() {
+        return model_name(link);
+    }
+    if !active {
+        return None;
+    }
+    // drivingd calls all profiles of one graph "Grid8". The link names the profile.
+    if link["sha256"].as_str().is_some_and(|sha| !sha.is_empty())
+        && link["sha256"] == model["sha256"]
+        && link["grid8_profile"] == model["grid8_profile"]
+        && let Some(name) = model_name(link)
+    {
+        return Some(name);
+    }
+    model_name(model)
+}
+
 fn address(value: &Value) -> Option<String> {
     let address: IpAddr = value["address"].as_str()?.parse().ok()?;
     let local = match address {
@@ -199,25 +250,38 @@ fn address(value: &Value) -> Option<String> {
 fn diagnose(saved: &Value, model: &Value, now: f64) -> Option<Jetlink> {
     let link = fresh(saved, true, now);
     let model = fresh(model, false, now);
-    let active = model["active"] == true;
+    // Keep the remembered peer for diagnostics. Only the current Jetson
+    // session can be driving, even if an old heartbeat is still fresh.
+    let host = host(saved);
+    let reported = model["active"] == true;
+    let active = reported
+        && (host != Host::Jetson
+            || (model["ready"] != false
+                && link["state"] == "ready"
+                && link["generation"] == model["generation"]));
     let involved = matches!(
         saved["state"].as_str(),
         Some("connecting" | "loading" | "retrying" | "blocked")
     );
     // A remembered peer still counts, so a dead daemon stays visible.
-    if saved["peer"].as_object().is_none_or(|peer| peer.is_empty()) && !involved && !active {
+    if saved["peer"].as_object().is_none_or(|peer| peer.is_empty()) && !involved && !reported {
         return None;
     }
     let mut result = Jetlink {
-        host: host(saved),
+        host,
         state: known(&link["state"], STATES).unwrap_or("disconnected"),
         severity: Severity::Unknown,
-        stage: stage(&link, &model),
+        stage: stage(&link, &model, active),
         detail: None,
         update: None,
         addresses: vec![],
         temperature: None,
         active,
+        model: if host == Host::Jetson {
+            loaded(&link, &model, active)
+        } else {
+            None
+        },
         fresh: false,
     };
     if result.state == "updating" && result.host == Host::Jetson {
@@ -239,7 +303,6 @@ fn diagnose(saved: &Value, model: &Value, now: f64) -> Option<Jetlink> {
                 .as_f64()
                 .filter(|n| (0.0..=1.0).contains(n)),
         });
-        result.active = false;
         result.fresh = true;
         return Some(result);
     }
@@ -332,6 +395,117 @@ mod tests {
         assert_eq!(value.severity, Severity::Warning);
         assert_eq!(value.detail.as_deref(), Some("throttled"));
         assert!(value.active && value.temperature.is_none());
+    }
+
+    #[test]
+    fn the_loaded_model_is_named_only_while_it_can_drive() {
+        let name = |link: &Value, model: &Value| {
+            diagnose(link, model, 100.0).and_then(|value| value.model)
+        };
+        let mut link = jetson("ready");
+        assert_eq!(name(&link, &Value::Null), None);
+        link["model"] = json!("App selection");
+        assert_eq!(name(&link, &Value::Null), None);
+        link["model"] = json!("Springbock NOO v8 r2 (PX V4.2.14)");
+        let chosen = Some("Springbock NOO v8 r2 (PX V4.2.14)".to_owned());
+        assert_eq!(name(&link, &Value::Null), chosen);
+
+        // drivingd's current report decides. An old one is ignored.
+        let mut model = json!({"active": true, "ready": true, "updated": 99.5,
+            "model": "Springbock NOO v8 r2 (PX V4.2.14)"});
+        assert_eq!(name(&link, &model), chosen);
+        // Ready to join, but the internal model still drives.
+        model["active"] = json!(false);
+        assert_eq!(name(&link, &model), None);
+        model["updated"] = json!(90.0);
+        assert_eq!(name(&link, &model), chosen);
+
+        // Profiles that share a graph. drivingd names the graph, the link the profile.
+        let mut model = json!({"active": true, "ready": true, "updated": 99.5, "sha256": "a",
+            "model": "Grid8", "grid8_profile": "parallax421"});
+        let mut shared = jetson("ready");
+        shared["model"] = json!("Parallax V4.2.14");
+        shared["sha256"] = json!("a");
+        shared["grid8_profile"] = json!("parallax421");
+        let named = |text: &str| Some(text.to_owned());
+        assert_eq!(name(&shared, &model), named("Parallax V4.2.14"));
+        model["grid8_profile"] = json!("springbock_noo_v8");
+        assert_eq!(name(&shared, &model), named("Grid8"));
+
+        for (sha, label) in UNNAMED {
+            let mut link = jetson("ready");
+            link["sha256"] = json!(sha);
+            link["model"] = json!(format!("App model {}", &sha[..12]));
+            assert_eq!(name(&link, &Value::Null), named(label));
+            let mut model = link.clone();
+            model["active"] = json!(true);
+            model["updated"] = json!(99.5);
+            assert_eq!(name(&link, &model), named(label));
+        }
+
+        for state in ["loading", "connecting", "updating", "retrying", "stopped"] {
+            link["state"] = json!(state);
+            assert_eq!(name(&link, &Value::Null), None, "{state}");
+        }
+        link["state"] = json!("ready");
+        link["updated"] = json!(90.0);
+        assert_eq!(name(&link, &Value::Null), None);
+    }
+
+    #[test]
+    fn a_recent_heartbeat_cannot_revive_a_lost_or_replaced_session() {
+        let mut link = jetson("ready");
+        link["generation"] = json!("new");
+        let mut model = json!({"updated":99.9, "active":true, "ready":true, "model":"N16 Nav", "generation":"old"});
+        let check = |l: &Value, m: &Value| diagnose(l, m, 100.0).unwrap();
+        let inactive = |l: &Value, m: &Value| {
+            let value = check(l, m);
+            assert!(!value.active && value.model.is_none());
+        };
+        inactive(&link, &model);
+        model["generation"] = json!("new");
+        assert_eq!(check(&link, &model).model.as_deref(), Some("N16 Nav"));
+        model["ready"] = json!(false);
+        inactive(&link, &model);
+        model["ready"] = json!(true);
+        for state in [
+            "connecting",
+            "loading",
+            "retrying",
+            "blocked",
+            "waiting",
+            "stopped",
+            "updating",
+        ] {
+            link["state"] = json!(state);
+            inactive(&link, &model);
+        }
+        link["state"] = json!("ready");
+        for updated in [json!(97.0), json!(101.0), Value::Null] {
+            link["updated"] = updated;
+            inactive(&link, &model);
+        }
+        link["updated"] = json!(-0.1);
+        assert_eq!(
+            diagnose(&link, &Value::Null, 0.1).unwrap().state,
+            "disconnected"
+        );
+    }
+
+    #[test]
+    fn incomplete_or_unsafe_model_labels_do_not_override_a_current_report() {
+        let mut link = jetson("ready");
+        link["sha256"] = json!("a");
+        let mut model = json!({"active":true,"updated":99.5,"sha256":"a","model":"Springbok 1.0"});
+        let name = |l: &Value, m: &Value| diagnose(l, m, 100.0).unwrap().model;
+        for label in ["", "App selection", "wrong\nmodel", "wrong\u{202e}model"] {
+            link["model"] = json!(label);
+            assert_eq!(name(&link, &model).as_deref(), Some("Springbok 1.0"));
+            assert_eq!(name(&link, &Value::Null), None);
+        }
+        link["model"] = json!("N16 Nav");
+        model["active"] = Value::Null;
+        assert_eq!(name(&link, &model), None);
     }
 
     #[test]

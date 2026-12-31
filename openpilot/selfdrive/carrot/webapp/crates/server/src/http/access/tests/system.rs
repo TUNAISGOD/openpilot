@@ -145,6 +145,71 @@ async fn snapshot_uses_boot_selection_and_only_expected_support_fields() {
     fs::remove_file(f.0.join("d/UsbGpuActive")).unwrap();
     assert_eq!(read(&app).await["software"]["model"], "Active");
 
+    // A Jetson names the model it loaded. The eGPU selection and CD210 are not it.
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic).tv_sec;
+    let link = |state: &str, updated: i64| {
+        json!({"state": state, "updated": updated, "transport": "usb",
+            "model": "Springbock NOO v8 r2 (PX V4.2.14)",
+            "peer": {"protocol": 2, "carrot_host": "jetson", "backend": "trt", "device": "Orin-sm87"}})
+        .to_string()
+    };
+    f.write("d/UsbGpuActive", "0");
+    f.write("dev/shm/carrot-jetlink.json", &link("ready", now));
+    assert_eq!(
+        read(&app).await["software"]["model"],
+        "Springbock NOO v8 r2 (PX V4.2.14)"
+    );
+    f.write("d/UsbGpuActive", "1");
+    assert_eq!(read(&app).await["software"]["model"], "Active");
+    f.write("d/UsbGpuActive", "0");
+    f.write("dev/shm/carrot-jetlink.json", &link("loading", now));
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    f.write("dev/shm/carrot-jetlink.json", &link("ready", now - 60));
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    // Parked with only the Jetson: no GPU flags and no GPU on the bus.
+    fs::remove_file(f.0.join("d/UsbGpuActive")).unwrap();
+    let (gpu, unplugged) = (f.0.join("sys/bus/usb/devices/2-1"), f.0.join("unplugged"));
+    fs::rename(&gpu, &unplugged).unwrap();
+    f.write("dev/shm/carrot-jetlink.json", &link("ready", now));
+    assert_eq!(
+        read(&app).await["software"]["model"],
+        "Springbock NOO v8 r2 (PX V4.2.14)"
+    );
+    // The link stays ready while drivingd still drives with the internal model.
+    f.write(
+        "dev/shm/carrot-jetlink-model.json",
+        &json!({"active": false, "ready": true, "updated": now,
+            "model": "Springbock NOO v8 r2 (PX V4.2.14)"})
+        .to_string(),
+    );
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    // Rejoining with only a ready link must not claim the model is driving.
+    f.write("d/IsOnroad", "1");
+    fs::remove_file(f.0.join("dev/shm/carrot-jetlink-model.json")).unwrap();
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    let driving = |updated| {
+        json!({"active":true,"ready":true,"updated":updated,"model":"N16 Nav"}).to_string()
+    };
+    f.write("dev/shm/carrot-jetlink-model.json", &driving(now - 60));
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    f.write("dev/shm/carrot-jetlink-model.json", &driving(now));
+    f.write("d/UsbGpuLoading", "1");
+    assert_eq!(read(&app).await["software"]["model"], "N16 Nav");
+    f.write("d/UsbGpuLoading", "0");
+    f.write("d/UsbGpuActive", "1");
+    assert_eq!(read(&app).await["software"]["model"], "Active");
+    f.write("d/UsbGpuActive", "0");
+    f.write("dev/shm/carrot-jetlink.json", &link("retrying", now));
+    assert_eq!(read(&app).await["software"]["model"], "CD210");
+    f.write("dev/shm/carrot-jetlink.json", &link("ready", now));
+    assert_eq!(read(&app).await["software"]["model"], "N16 Nav");
+    for flag in ["UsbGpuActive", "UsbGpuLoading", "IsOnroad"] {
+        fs::remove_file(f.0.join("d").join(flag)).unwrap();
+    }
+    fs::rename(&unplugged, &gpu).unwrap();
+    fs::remove_file(f.0.join("dev/shm/carrot-jetlink-model.json")).unwrap();
+    fs::remove_file(f.0.join("dev/shm/carrot-jetlink.json")).unwrap();
+
     f.write("proc/stat", "btime 0\n");
     let invalid = read(&app).await;
     assert!(invalid["runtime"]["boot_time"].is_null());

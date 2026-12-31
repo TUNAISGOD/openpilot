@@ -2,7 +2,7 @@
 //! initialize storage or accept a filename from an HTTP request.
 use crate::{
     Directory, ReadError,
-    models::{ModelFiles, internal_name},
+    models::{ModelFiles, internal_name, jetlink::Host},
 };
 use serde::Deserialize;
 use std::{
@@ -123,17 +123,39 @@ impl SystemFiles {
         })
     }
 
-    /// Whether the external model drives, or will. `gpu` is modeld's own flag for
-    /// this drive. Without one, the attached hardware decides.
-    pub fn external_model(&self, gpu: Option<bool>) -> bool {
-        if gpu == Some(true) {
-            return true;
+    /// Read both reports once. A Jetson has its own selection, independent of
+    /// the boot choice for the eGPU. An active source outranks a loading GPU.
+    pub fn driving_model(
+        &self,
+        gpu: Option<bool>,
+        loading: bool,
+        onroad: bool,
+    ) -> Result<Option<String>, ReadError> {
+        if gpu == Some(true) && !loading {
+            return self.boot_model(true);
         }
         let models = ModelFiles::new(&self.root, &self.models, &self.catalog);
-        models.jetlink().is_some_and(|host| host.active)
+        let link = models.jetlink();
+        if let Some(host) = &link
+            && host.host == Host::Jetson
+        {
+            if host.active {
+                return Ok(host.model.clone());
+            }
+            if loading {
+                return self.boot_model(true);
+            }
+            if !onroad && host.model.is_some() {
+                return Ok(host.model.clone());
+            }
+            return self.boot_model(false);
+        }
+        let external = loading
+            || link.is_some_and(|host| host.active)
             || gpu.is_none()
                 && (Self::gpu_present(&self.root)
-                    || models.library().is_ok_and(|library| library.jetson_fresh))
+                    || models.library().is_ok_and(|library| library.jetson_fresh));
+        self.boot_model(external)
     }
 
     /// boot-selection.json is frozen at launch. Pending preferences can differ.
