@@ -187,7 +187,7 @@ pub trait Vehicle {
     fn take_warnings(&mut self) -> Vec<String> {
         Vec::new()
     }
-    fn set_speedcam_context(&mut self, _engaged: bool, _cruise_kph: f64) {}
+    fn set_speedcam_context(&mut self, _engaged: bool, _cruise_kph: f64, _long_active: bool) {}
     fn set_carrot_decel(&mut self, _policy: CarrotDecel) {}
     fn speedcam_gas_tok_consumed(&self) -> bool {
         false

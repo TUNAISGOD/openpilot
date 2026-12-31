@@ -105,6 +105,85 @@ fn stationary_return_cannot_borrow_a_moving_leads_vehicle_evidence() {
     }
 }
 
+/// The first reports of a tunnel ceiling return were up to 2.5 m/s too fast.
+#[test]
+fn passed_structure_with_a_fast_first_report_does_not_replace_the_lead() {
+    for with_lead in [true, false] {
+        let mut display = LocalDisplay::default();
+        display.reject_passed_structure = true;
+        let car = CarState {
+            speed: 26.,
+            can_valid: true,
+            ..Default::default()
+        };
+        for tick in 0..=33_usize {
+            let mut tracks = Vec::new();
+            if let Some(age) = tick.checked_sub(10).filter(|age| *age <= 14) {
+                // It also seemed to drift 2.7 m/s towards ego.
+                let speed = [1.56, 2.48, 1.14, 0.49, 0.17]
+                    .get(age)
+                    .copied()
+                    .unwrap_or(0.);
+                tracks.push((50, 21. - 1.435 * age as f64, 0., speed));
+            }
+            if with_lead {
+                tracks.push((33, 57.5, 0., 26.));
+            }
+            let lead = with_lead.then_some((61., 0., Some(24.5), 0.99));
+            let slots = draw(&mut display, tick as u64, car, &tracks, lead, 0);
+            if with_lead && tick >= 5 {
+                let shown = distance(slots[0]).unwrap();
+                assert!((45. ..=47.).contains(&shown), "tick {tick}: {shown}");
+            } else if !with_lead {
+                assert_eq!(distance(slots[0]), None, "tick {tick}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_creeping_car_farther_away_is_drawn_as_before() {
+    let car = CarState {
+        speed: 26.,
+        can_valid: true,
+        ..Default::default()
+    };
+    let shown = [false, true].map(|reject| {
+        let mut display = LocalDisplay::default();
+        display.reject_passed_structure = reject;
+        [0, 1, 2, 3, 4, 5, 6, 7_u64].map(|tick| {
+            let tracks = [(35, 60. - 1.1 * tick as f64, 0., 4.)];
+            distance(draw(&mut display, tick, car, &tracks, None, 0)[0])
+        })
+    });
+    assert_eq!(shown[0], shown[1]);
+    assert!(shown[1][7].is_some());
+}
+
+#[test]
+fn a_car_seen_driving_stays_in_front_when_it_slows_without_a_model_lead() {
+    let mut display = LocalDisplay::default();
+    display.reject_passed_structure = true;
+    let car = CarState {
+        speed: 10.,
+        can_valid: true,
+        ..Default::default()
+    };
+    let mut x = 40.;
+    for tick in 0..=90_u64 {
+        let speed = (10. - 0.2 * tick.saturating_sub(10) as f64).max(1.9);
+        x += 0.05 * (speed - car.speed);
+        let slots = draw(&mut display, tick, car, &[(35, x, 0., speed)], None, 0);
+        if tick >= 10 && x > 5. {
+            let shown = distance(slots[0]);
+            assert!(
+                shown.is_some_and(|shown| (shown - x * 0.8).abs() < 1.5),
+                "tick {tick} x {x}: {shown:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn stopped_lead_remains_visible_at_close_range() {
     let mut display = LocalDisplay::default();

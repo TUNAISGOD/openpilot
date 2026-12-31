@@ -89,7 +89,12 @@ impl CarrotServ {
     pub fn vehicle_curve_available(car: &CarState) -> bool {
         let route_active = car.vehicle_navi_curve_route_active;
         let route_state = car.vehicle_navi_curve_route_state;
-        car.vehicle_navi_curve_road_allowed
+        let connector = car.vehicle_navi_connector_curve
+            && route_active
+            && route_state == 1
+            && car.vehicle_navi_curve_distance > 0.
+            && car.vehicle_navi_curve_distance <= 400.;
+        (car.vehicle_navi_curve_road_allowed || connector)
             && (route_active || matches!(route_state, 0 | 1))
             && car.vehicle_navi_curve_speed > 0.
             && car.vehicle_navi_curve_curvature.abs() >= 1e-7
@@ -101,7 +106,9 @@ impl CarrotServ {
         if !self.settings.vehicle_curve_control {
             return false;
         }
-        if car.vehicle_navi_curve_is_ramp && !self.settings.vehicle_ramp_curve_control {
+        if (car.vehicle_navi_curve_is_ramp || car.vehicle_navi_connector_curve)
+            && !self.settings.vehicle_ramp_curve_control
+        {
             return false;
         }
         car.vehicle_navi_curve_route_active
@@ -111,7 +118,9 @@ impl CarrotServ {
         if self.speed.external_active || !Self::vehicle_curve_available(car) {
             return 0.;
         }
-        if car.vehicle_navi_curve_is_ramp && !self.settings.vehicle_ramp_curve_control {
+        if (car.vehicle_navi_curve_is_ramp || car.vehicle_navi_connector_curve)
+            && !self.settings.vehicle_ramp_curve_control
+        {
             return 0.;
         }
         let target_speed = self
@@ -392,5 +401,63 @@ mod vehicle_curve_tests {
         route.external_route_active = true;
         s.projected = Some(route);
         assert_eq!(s.vehicle_junction_display(Some(&car)), (0, 0, 0));
+    }
+
+    #[test]
+    fn selected_curve_on_a_connector_uses_normal_preview_and_yields_to_vision() {
+        let mut s = serv(true, true, true);
+        s.settings.vehicle_route_drive = true;
+        s.settings.deceleration = 1.7;
+        s.settings.turn_speed_mode = 2;
+        let mut car = curve_car(true, 1, false);
+        car.v_ego = 18.;
+        car.vehicle_navi_curve_speed = 50.993;
+        car.vehicle_navi_curve_target_speed = 50.993;
+        car.vehicle_navi_curve_curvature = -1. / 105.6;
+        car.vehicle_navi_curve_distance = 100.;
+        car.vehicle_navi_frw_info = 0;
+        car.vehicle_navi_curve_road_allowed = false;
+        car.vehicle_navi_connector_curve = true;
+        assert_eq!(serv(true, true, false).vehicle_curve_speed(&car), 250.);
+        assert_eq!(serv(false, true, true).vehicle_curve_speed(&car), 250.);
+        for (active, route) in [(true, 2), (true, 3), (false, 0), (false, 1)] {
+            car.vehicle_navi_curve_route_active = active;
+            car.vehicle_navi_curve_route_state = route;
+            assert_eq!(s.vehicle_curve_speed(&car), 250.);
+        }
+        car.vehicle_navi_curve_route_active = true;
+        car.vehicle_navi_curve_route_state = 1;
+        let mut tick = |car, vision_speed, now| {
+            s.tick(crate::serv::TickInput {
+                now,
+                car: Some(car),
+                selfdrive_alive: true,
+                distance_traveled: 0.,
+                vision_speed,
+                route_speed: 250.,
+                gps: Default::default(),
+                nav_instruction: None,
+                lane_change_wait: 0,
+                path_bend: None,
+            })
+        };
+        let early = tick(car.clone(), 120., 1.);
+        assert_eq!(early.source, "hda_curve");
+        assert!((71. ..72.).contains(&early.desired_speed));
+        car.vehicle_navi_curve_distance = 40.;
+        let near = tick(car.clone(), 60., 2.);
+        assert_eq!(near.source, "hda_curve");
+        assert_eq!(near.desired_speed, 50.993);
+        let vision = tick(car.clone(), 44., 3.);
+        assert_eq!(
+            (vision.source.as_str(), vision.desired_speed),
+            ("vturn", 44.)
+        );
+        car.vehicle_navi_connector_curve = false;
+        let released = tick(car, 115., 4.);
+        assert_eq!(
+            (released.source.as_str(), released.desired_speed),
+            ("vturn", 115.)
+        );
     }
 }

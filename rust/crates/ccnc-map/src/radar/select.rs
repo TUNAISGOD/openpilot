@@ -165,6 +165,25 @@ pub(crate) fn rememberable(k: &Consts, frame: Frame, now: f64, o: &MapObject, x:
         && !approach_only(o)
 }
 
+/// A tunnel ceiling, sign or bridge that ego is about to pass. A new radar track can start 2-6 m/s too fast for
+/// up to four reports. Limit the filter to slow, near returns without a vision match or substantial travel.
+fn passed_structure(o: &MapObject, x: f64, ego_speed: f64) -> bool {
+    /// Beyond it slow returns were mostly cars creeping in a queue.
+    const MAX_X: f64 = 40.;
+    const MIN_EGO_SPEED: f64 = 8.;
+    /// Speed and latency errors make a fixed object seem to creep by a share of ego speed.
+    const RESTING_SHARE: f64 = 0.2;
+    const RESTING_TRAVEL: f64 = 3.;
+
+    let (forward, lateral) = o.last_motion;
+    x <= MAX_X
+        && ego_speed >= MIN_EGO_SPEED
+        && !o.vision_seen
+        && hypot(forward, lateral) < RESTING_SHARE * ego_speed
+        && o.origin
+            .is_some_and(|(x, y)| hypot(o.x - x, o.y - y) < RESTING_TRAVEL)
+}
+
 /// `_wall_outside(x, y)`.
 fn wall_outside(walls: &[Vec<Xy>], x: f64, y: f64) -> bool {
     walls.iter().any(|points| {
@@ -288,6 +307,9 @@ impl Selector<'_> {
                 centre_distance = y.abs();
             }
             let Some(slot) = slot else { continue };
+            if slot == 0 && k.reject_passed_structure && passed_structure(o, x, self.st.speed) {
+                continue; // The vehicle beyond it stays in FF.
+            }
             // The direction of its last real measurement, never the zeroed velocity of an unseen object.
             if slot != 0 && (o.last_motion.0 < -1. / 3.6 || approach_only(o)) {
                 continue; // Opposing traffic stays in the map, outside same-direction side slots.
@@ -801,4 +823,26 @@ fn mode0_vision_stopped_approach_includes_each_upper_limit() {
 
         assert_eq!(st.object(1).unwrap().vision_seen, matched, "{limit}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn structure_filter_preserves_seen_moving_and_uncertain_tracks() {
+    let mut o = MapObject::measured(1, 35, 40., 0., 0., 0., 1.);
+    o.last_motion = (0., 0.);
+    o.origin = Some((o.x, o.y));
+    assert!(passed_structure(&o, 40., 8.));
+    assert!(!passed_structure(&o, 40.01, 8.));
+    assert!(!passed_structure(&o, 40., 7.99));
+    o.vision_seen = true;
+    assert!(!passed_structure(&o, 40., 8.));
+    o.vision_seen = false;
+    o.last_motion = (0., 2.);
+    assert!(!passed_structure(&o, 40., 10.));
+    o.last_motion = (1.99, 0.);
+    assert!(passed_structure(&o, 40., 10.));
+    o.origin = Some((o.x - 3., o.y));
+    assert!(!passed_structure(&o, 40., 10.));
+    o.origin = None;
+    assert!(!passed_structure(&o, 40., 10.));
 }

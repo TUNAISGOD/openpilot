@@ -307,6 +307,10 @@ pub fn messages(
                 soft_hold: state.soft_hold != 0,
                 scc_hold: state.scc_hold,
             };
+            let mut scc_lead = lead::scc_fields(&model.leads, (&model.x, &model.y), Some(lateral))?;
+            if config.candidate == super::ccnc_display::TUCSON_NX4 {
+                scc_lead[1] = 0.; // The camera always sends ACC_ObjLatPos 0.
+            }
             let i = AccInput {
                 bus: config.bus.ecan,
                 enabled: cc.get_enabled(),
@@ -321,7 +325,7 @@ pub fn messages(
                 jerk_l: c.jerk.jerk_l,
                 carrot_cruise: c.jerk.carrot_cruise,
                 carrot_accel: c.jerk.carrot_accel,
-                lead: lead::scc_fields(&model.leads, (&model.x, &model.y), Some(lateral))?,
+                lead: scc_lead,
                 signal_stop_object: cc.get_hud_control()?.get_signal_stop_object(),
                 has_lead: model.leads.iter().any(|lead| lead.status),
             };

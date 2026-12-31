@@ -3,8 +3,8 @@
 //! ramp or junction queues. Require a later selection and live corroboration.
 use super::{
     curve::{
-        decode_curve, decode_junction_zone, decode_stub, reference_speed, CurveConfig,
-        DecodedCurve, BLINKER_LATCH_NS,
+        decode_curve, decode_junction_zone, decode_stub, reference_speed, CurveConfig, CurvePoint,
+        CurveState, DecodedCurve, ExitRoad, BLINKER_LATCH_NS,
     },
     profile::Segment,
     Values,
@@ -329,6 +329,218 @@ impl Tracker {
         });
         continuation.then_some((point.target - self.distance, curve.curvature, point.stamp))
     }
+}
+
+/// NX4 can switch from a freeway to an ordinary road class before
+/// the curve starts. This is a one-shot permission for a single point.
+/// The ordinary recheck runs first and still rejects every class 3 frame.
+#[derive(Default)]
+pub(crate) struct RampLink {
+    tick: u64,
+    approach: Option<(u64, CurvePoint)>,
+    active: Option<Crossing>,
+}
+
+struct Crossing {
+    entry: u64,
+    limit: u8,
+    point: CurvePoint,
+    selection: Selection,
+}
+
+enum Selection {
+    Original,
+    Recalculating(u64),
+    AwaitingProfile,
+    Confirmed,
+}
+
+impl RampLink {
+    pub(crate) fn update(
+        &mut self,
+        packets: &[Packet],
+        bus: u8,
+        now: u64,
+        state: &CurveState,
+        engaged: bool,
+        mut car: car_state::Builder<'_>,
+    ) {
+        let ego = car.reborrow_as_reader();
+        if !engaged
+            || state.exit_road.is_none()
+            || !ego.get_can_valid()
+            || ego.get_can_timeout()
+            || ego.get_gear_shifter() != Ok(GearShifter::Drive)
+            || !ego.get_v_ego().is_finite()
+            || !ego.get_v_ego_cluster().is_finite()
+            || ego.get_v_ego() < 3.
+            || ego.get_standstill()
+            || ego.get_gas_pressed()
+            || ego.get_brake_pressed()
+            || ego.get_steering_pressed()
+            || ego.get_left_blinker()
+            || ego.get_cruise_cancel_state()
+            || !ego
+                .get_button_events()
+                .is_ok_and(|events| events.is_empty())
+            || ego.get_steer_fault_temporary()
+            || ego.get_steer_fault_permanent()
+            || !fresh(now, self.tick, SECOND / 4)
+            || !unambiguous(packets, bus, now)
+        {
+            *self = Self {
+                tick: now,
+                ..Self::default()
+            };
+            return;
+        }
+        self.tick = now;
+        let Some((point, remaining)) = self.select(
+            now,
+            state,
+            // A reacquired cap must not start below either speed indication.
+            f64::from(ego.get_v_ego().max(ego.get_v_ego_cluster())),
+            ego.get_right_blinker(),
+        ) else {
+            return;
+        };
+        // Keep the class 1/2 gate unchanged for fork guidance, NOO and city turns.
+        car.set_vehicle_navi_connector_curve(true);
+        car.set_vehicle_navi_curve_distance(remaining as f32);
+        car.set_vehicle_navi_curve_speed(point.speed as f32);
+        car.set_vehicle_navi_curve_target_speed(state.config.target_speed(point.speed) as f32);
+        car.set_vehicle_navi_curve_curvature(point.curvature as f32);
+    }
+
+    fn select(
+        &mut self,
+        now: u64,
+        state: &CurveState,
+        speed: f64,
+        signalling: bool,
+    ) -> Option<(CurvePoint, f64)> {
+        let approach = self.approach.take();
+        let (limit, distance) = match state.exit_road {
+            Some(ExitRoad::Approach(point)) => {
+                self.active = None;
+                // A driver override also invalidates any prior indicator
+                // evidence. Do not restart from the generic latch alone.
+                self.approach = approach
+                    .filter(|(_, old)| {
+                        old.target == point.target && old.curvature == point.curvature
+                    })
+                    .or_else(|| signalling.then_some((now, point)));
+                return None;
+            }
+            Some(ExitRoad::Connector { limit, distance }) => (limit, distance),
+            None => {
+                self.active = None;
+                return None;
+            }
+        };
+        // A momentary freeway classification on an ordinary road cannot
+        // arm this. A rejected transition cannot retry on the connector.
+        let mut crossing = if let Some((since, point)) = approach {
+            if now.checked_sub(since)? < SECOND {
+                return None;
+            }
+            Crossing {
+                entry: now,
+                limit,
+                point,
+                selection: Selection::Original,
+            }
+        } else {
+            self.active.take()?
+        };
+        if !fresh(now, crossing.entry, 20 * SECOND)
+            || limit != crossing.limit
+            || crossing.point.target <= distance
+            || crossing.point.target - distance > 400.
+        {
+            return None;
+        }
+        // The normal 4B9 state machine clears every queue on a recalc.
+        // Keep only a fingerprint for one short reset at link entry.
+        if state.route_state == 2 {
+            let start = match crossing.selection {
+                Selection::Original if fresh(now, crossing.entry, 2 * SECOND) => now,
+                Selection::Recalculating(at) if fresh(now, at, SECOND) => at,
+                _ => return None,
+            };
+            crossing.selection = Selection::Recalculating(start);
+            self.active = Some(crossing);
+            return None;
+        }
+        if !state.route_active || state.route_state != 1 || state.path_index != Some(MAIN) {
+            return None;
+        }
+        if let Selection::Recalculating(at) = crossing.selection {
+            if !fresh(now, at, SECOND) {
+                return None;
+            }
+            crossing.selection = Selection::AwaitingProfile;
+        }
+        let old = crossing.point;
+        if matches!(crossing.selection, Selection::AwaitingProfile) {
+            // A reused path index is insufficient. Require the same signed
+            // curvature and similar span. Never extend the old deadline.
+            let mut nearby = state
+                .curves
+                .iter()
+                .filter(|p| (p.target - old.target).abs() <= 30. && p.span >= 100.);
+            let Some(new) = nearby.next() else {
+                self.active = Some(crossing);
+                return None;
+            };
+            let cfg = state.config;
+            if nearby.next().is_some()
+                || new.target > old.target
+                || new.target <= distance
+                || new.curvature != old.curvature
+                || (new.span - old.span).abs() > 20.
+                || cfg.preview_speed(new.target - distance, cfg.target_speed(new.speed))
+                    < speed * 3.6
+            {
+                return None;
+            }
+            crossing.point = *new;
+            crossing.selection = Selection::Confirmed;
+        } else if !state.curves.iter().any(|p| {
+            (p.target - old.target).abs() <= 2.
+                && p.curvature == old.curvature
+                && p.span == old.span
+        }) {
+            return None;
+        }
+        let point = crossing.point;
+        self.active = Some(crossing);
+        Some((point, point.target - distance))
+    }
+}
+
+// The regular parser exposes the last sample per address. Do not miss
+// an intervening class or route reset hidden in the same card update.
+fn unambiguous(packets: &[Packet], bus: u8, now: u64) -> bool {
+    let mut road = false;
+    let mut segment = false;
+    for packet in packets {
+        for frame in &packet.frames {
+            if frame.bus != bus {
+                continue;
+            }
+            let seen = match frame.address {
+                0x4A3 => &mut road,
+                0x4B9 => &mut segment,
+                _ => continue,
+            };
+            if *seen || frame.data.len() != 8 || !fresh(now, packet.mono_time, SECOND / 2) {
+                return false;
+            }
+            *seen = true;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

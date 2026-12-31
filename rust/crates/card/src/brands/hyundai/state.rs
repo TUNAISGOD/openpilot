@@ -46,6 +46,8 @@ pub struct State {
     pub monitor: Monitor,
     pub navigation: Navigation,
     curve_recheck: super::navigation::curve_recheck::Tracker,
+    ramp_link: super::navigation::curve_recheck::RampLink,
+    pub ramp_long_active: bool,
     selected_turn: super::navigation::selected_turn::SelectedTurn,
     display_route: DisplayRouteTracker,
     display_turns: DisplayTurns,
@@ -166,6 +168,8 @@ impl State {
             navigation_config,
             navigation,
             curve_recheck: Default::default(),
+            ramp_link: Default::default(),
+            ramp_long_active: false,
             vehicle_gps: super::vehicle_gps::VehicleGps::default(),
             selected_turn: Default::default(),
             display_route: DisplayRouteTracker::default(),
@@ -250,6 +254,17 @@ impl State {
                 &self.inputs.pt.dbc,
                 now,
                 self.navigation.curve.config,
+                ret.reborrow(),
+            );
+            self.ramp_link.update(
+                packets,
+                self.inputs.pt.bus,
+                now,
+                &self.navigation.curve,
+                self.speedcam_engaged
+                    && self.ramp_long_active
+                    && self.cruise_buttons.back() == Some(&0)
+                    && self.main_buttons.back() == Some(&0),
                 ret.reborrow(),
             );
             self.selected_turn

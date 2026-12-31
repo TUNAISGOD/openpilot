@@ -273,3 +273,295 @@ fn selection_gap_and_unanchored_bursts_cannot_seed_a_new_trip() {
     t.consume(0x4B9, &segment(8, 1), 159 * SECOND);
     assert!(t.points.is_empty());
 }
+
+fn highway_exit() -> (RampLink, CurveState) {
+    let mut state = CurveState::default();
+    state.apply_segment(
+        &Segment {
+            route: 1,
+            path: MAIN,
+            road: 1,
+        },
+        SECOND,
+    );
+    let mut data = curve(315., 487.);
+    data.insert("PROSHORT_DISTANCE".into(), 225.);
+    state.consume_proshort(&data, SECOND + 1, 0, 0., false);
+    state.exit_road = Some(ExitRoad::Approach(state.curves[0]));
+    let mut link = RampLink::default();
+    assert!(link.select(SECOND, &state, 22., true).is_none());
+    assert!(link
+        .select(SECOND + SECOND / 2, &state, 22., false)
+        .is_none());
+    (link, state)
+}
+
+fn enter() -> (RampLink, CurveState) {
+    let (mut link, mut state) = highway_exit();
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 0.,
+    });
+    let (point, remaining) = link.select(2 * SECOND, &state, 22., false).unwrap();
+    assert_eq!(remaining, 315.);
+    assert!((point.speed - 50.993).abs() < 0.001);
+    link.tick = 2 * SECOND;
+    (link, state)
+}
+
+#[test]
+fn connector_needs_a_continuous_approach_and_expires_at_the_first_point() {
+    let (_, mut state) = enter();
+    let mut cold = RampLink::default();
+    assert!(cold.select(2 * SECOND, &state, 22., true).is_none());
+    let (mut short, _) = highway_exit();
+    assert!(short.select(2 * SECOND - 1, &state, 22., false).is_none());
+    assert!(short.select(3 * SECOND, &state, 22., true).is_none());
+    let (mut gap, _) = highway_exit();
+    state.exit_road = None;
+    assert!(gap.select(2 * SECOND, &state, 22., false).is_none());
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 10.,
+    });
+    assert!(gap.select(3 * SECOND, &state, 22., false).is_none());
+    let (mut link, _) = enter();
+    assert_eq!(link.select(3 * SECOND, &state, 22., false).unwrap().1, 305.);
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 315.,
+    });
+    assert!(link.select(16 * SECOND, &state, 14., false).is_none());
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 314.,
+    });
+    assert!(link.select(16 * SECOND + 1, &state, 14., false).is_none());
+    let (mut timeout, _) = enter();
+    assert!(timeout
+        .select(22 * SECOND + 1, &state, 14., false)
+        .is_none());
+    let (mut limit, _) = enter();
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 60,
+        distance: 15.,
+    });
+    assert!(limit.select(3 * SECOND, &state, 20., false).is_none());
+}
+
+fn route_tick(link: &mut RampLink, state: &mut CurveState, at: u64, route: u8, path: u8) {
+    state.apply_segment(
+        &Segment {
+            route,
+            path,
+            road: 1,
+        },
+        at,
+    );
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 20.,
+    });
+    assert!(link.select(at, state, 22., false).is_none());
+}
+
+fn recalc() -> (RampLink, CurveState) {
+    let (mut link, mut state) = enter();
+    route_tick(&mut link, &mut state, 3 * SECOND, 2, 0);
+    assert!(state.curves.is_empty() && !state.route_active);
+    route_tick(&mut link, &mut state, 3 * SECOND + SECOND / 2, 1, MAIN);
+    assert!(state.curves.is_empty() && state.route_active);
+    (link, state)
+}
+
+#[test]
+fn short_recalculation_needs_fresh_matching_geometry_and_cannot_extend_the_deadline() {
+    let (mut link, mut state) = recalc();
+    let mut data = curve(100., 487.);
+    data.insert("PROSHORT_DISTANCE".into(), 220.);
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 191.,
+    });
+    state.consume_proshort(&data, 2 * SECOND, state.route_reset_timestamp, 191., false);
+    assert!(link.select(10 * SECOND, &state, 17., false).is_none());
+    state.consume_proshort(&data, 11 * SECOND, state.route_reset_timestamp, 191., false);
+    let (p, d) = link.select(11 * SECOND, &state, 17., false).unwrap();
+    assert_eq!((p.span, d), (440., 100.));
+    assert!(link.select(22 * SECOND + 1, &state, 17., false).is_none());
+}
+
+#[test]
+fn wrong_path_slow_recalculation_or_new_geometry_cannot_reuse_an_exit() {
+    for (route, path, delay) in [(3, MAIN, 1), (0, MAIN, 1), (1, 9, 1), (1, MAIN, SECOND + 1)] {
+        let (mut link, mut state) = enter();
+        route_tick(&mut link, &mut state, 3 * SECOND, 2, 0);
+        route_tick(&mut link, &mut state, 3 * SECOND + delay, route, path);
+        assert!(link.active.is_none());
+    }
+    let (mut link, mut state) = recalc();
+    route_tick(&mut link, &mut state, 4 * SECOND, 2, 0);
+    assert!(link.active.is_none());
+    for (offset, code, span, speed) in [
+        (100., 535., 440., 17.),
+        (100., 488., 440., 17.),
+        (100., 487., 300., 17.),
+        (130., 487., 440., 17.),
+        (100., 487., 440., 30.),
+    ] {
+        let (mut link, mut state) = recalc();
+        let mut data = curve(offset, code);
+        data.insert("PROSHORT_DISTANCE".into(), span / 2.);
+        state.consume_proshort(&data, 10 * SECOND, state.route_reset_timestamp, 191., false);
+        state.exit_road = Some(ExitRoad::Connector {
+            limit: 50,
+            distance: 191.,
+        });
+        assert!(link.select(10 * SECOND, &state, speed, false).is_none());
+        assert!(link.active.is_none());
+    }
+}
+
+#[test]
+fn driver_override_invalid_data_or_disengagement_retires_the_connector() {
+    for fault in 0..=15 {
+        let (mut link, state) = enter();
+        let mut msg = capnp::message::Builder::new_default();
+        let mut car = msg.init_root::<car_state::Builder>();
+        car.set_can_valid(true);
+        car.set_v_ego(22.);
+        car.set_gear_shifter(GearShifter::Drive);
+        match fault {
+            0 => car.set_gas_pressed(true),
+            1 => car.set_brake_pressed(true),
+            2 => car.set_steering_pressed(true),
+            3 => car
+                .reborrow()
+                .init_button_events(1)
+                .get(0)
+                .set_type(car_state::button_event::Type::DecelCruise),
+            4 => car.set_cruise_cancel_state(true),
+            5 => car.set_standstill(true),
+            6 => car.set_v_ego(2.99),
+            7 => car.set_v_ego(f32::NAN),
+            8 => car.set_gear_shifter(GearShifter::Park),
+            9 => car.set_can_valid(false),
+            10 => car.set_can_timeout(true),
+            11 => car.set_left_blinker(true),
+            12 => car.set_steer_fault_temporary(true),
+            13 => car.set_steer_fault_permanent(true),
+            _ => (),
+        }
+        let now = 2 * SECOND + if fault == 15 { SECOND } else { 10_000_000 };
+        link.update(&[], 0, now, &state, fault != 14, car.reborrow());
+        assert!(!car.reborrow_as_reader().get_vehicle_navi_connector_curve());
+        assert!(
+            link.select(now + 1, &state, 22., true).is_none(),
+            "fault {fault}"
+        );
+    }
+}
+
+#[test]
+fn connector_publication_cannot_feed_the_independent_main_road_recheck() {
+    let (mut link, state) = enter();
+    let mut msg = capnp::message::Builder::new_default();
+    let mut car = msg.init_root::<car_state::Builder>();
+    car.set_can_valid(true);
+    car.set_v_ego(22.);
+    car.set_gear_shifter(GearShifter::Drive);
+    link.update(&[], 0, 2 * SECOND + 1, &state, true, car.reborrow());
+    let out = car.reborrow_as_reader();
+    assert!(!out.get_vehicle_navi_curve_road_allowed());
+    assert!(out.get_vehicle_navi_connector_curve());
+    assert_eq!(out.get_vehicle_navi_curve_distance(), 315.);
+    assert_eq!(out.get_vehicle_navi_frw_info(), 0);
+    assert_eq!(out.get_vehicle_navi_junction_type(), 0);
+    assert!(!out.get_vehicle_navi_curve_is_ramp());
+    assert_eq!(out.get_vehicle_navi_ramp_target_speed(), 0.);
+    let mut recheck = Tracker::default();
+    assert!(!recheck.consume(0x4A3, &values(&[("LinkClass", 3.)]), 3 * SECOND));
+}
+
+#[test]
+fn connector_rejects_shifted_approaches_and_ambiguous_reselection() {
+    let (mut link, mut state) = highway_exit();
+    let mut moved = state.curves[0];
+    moved.target += 0.3;
+    state.exit_road = Some(ExitRoad::Approach(moved));
+    assert!(link.select(2 * SECOND, &state, 22., false).is_none());
+    assert!(link.approach.is_none());
+
+    let (mut link, mut state) = recalc();
+    for offset in [100., 120.] {
+        let mut data = curve(offset, 487.);
+        data.insert("PROSHORT_DISTANCE".into(), 220.);
+        state.consume_proshort(
+            &data,
+            9 * SECOND + offset as u64,
+            state.route_reset_timestamp,
+            191.,
+            false,
+        );
+    }
+    state.exit_road = Some(ExitRoad::Connector {
+        limit: 50,
+        distance: 191.,
+    });
+    assert_eq!(state.curves.len(), 2);
+    assert!(link.select(10 * SECOND, &state, 15., false).is_none());
+    assert!(link.active.is_none());
+}
+
+#[test]
+fn reacquisition_checks_both_speeds_and_does_not_retry() {
+    for (ego, cluster, accept) in [
+        (15., 16., true),
+        (15., 24., false),
+        (24., 15., false),
+        (15., f32::NAN, false),
+    ] {
+        let (mut link, mut state) = recalc();
+        let mut data = curve(100., 487.);
+        data.insert("PROSHORT_DISTANCE".into(), 220.);
+        let now = 10 * SECOND;
+        state.consume_proshort(&data, now, state.route_reset_timestamp, 191., false);
+        state.exit_road = Some(ExitRoad::Connector {
+            limit: 50,
+            distance: 191.,
+        });
+        link.tick = now - SECOND / 4;
+        let mut msg = capnp::message::Builder::new_default();
+        let mut car = msg.init_root::<car_state::Builder>();
+        car.set_can_valid(true);
+        car.set_gear_shifter(GearShifter::Drive);
+        car.set_v_ego(ego);
+        car.set_v_ego_cluster(cluster);
+        link.update(&[], 0, now, &state, true, car.reborrow());
+        assert_eq!(
+            car.reborrow_as_reader().get_vehicle_navi_connector_curve(),
+            accept
+        );
+        assert!(!car
+            .reborrow_as_reader()
+            .get_vehicle_navi_curve_road_allowed());
+        assert_eq!(link.select(now + 1, &state, 15., true).is_some(), accept);
+    }
+}
+
+#[test]
+fn coalesced_road_or_segment_updates_are_ambiguous() {
+    for address in [0x4A3, 0x4B9] {
+        let packet = Packet {
+            mono_time: SECOND,
+            frames: (0..2)
+                .map(|_| openpilot_can::Frame {
+                    address,
+                    bus: 0,
+                    data: vec![0; 8],
+                })
+                .collect(),
+        };
+        assert!(!unambiguous(&[packet], 0, SECOND));
+    }
+}

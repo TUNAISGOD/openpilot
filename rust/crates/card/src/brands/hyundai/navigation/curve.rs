@@ -186,6 +186,7 @@ pub struct CurveOutput {
 
 #[derive(Debug)]
 pub struct CurveState {
+    pub(super) exit_road: Option<ExitRoad>,
     pub display_junction_stamp: u64,
     pub exit_distance: Option<f32>,
     pub config: CurveConfig,
@@ -214,6 +215,7 @@ pub struct CurveState {
 impl Default for CurveState {
     fn default() -> Self {
         Self {
+            exit_road: None,
             display_junction_stamp: 0,
             exit_distance: None,
             config: CurveConfig::default(),
@@ -355,6 +357,7 @@ pub fn decode_stub(values: &Values) -> Option<DecodedJunction> {
 
 impl CurveState {
     pub fn clear(&mut self) {
+        self.exit_road = None;
         self.curves.clear();
         self.ramp_curves.clear();
         self.junctions.clear();
@@ -847,6 +850,69 @@ impl CurveState {
     }
 }
 
+/// Only the original point can cross a road boundary. No junction, branch
+/// profile (path 9), route lifetime or freeway flag is carried to the new road.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExitRoad {
+    Approach(CurvePoint),
+    Connector { limit: u8, distance: f64 },
+}
+
+impl CurveState {
+    pub(super) fn exit_road(
+        &self,
+        hda: &Values,
+        now: u64,
+        output: &CurveOutput,
+        distance: f64,
+    ) -> Option<ExitRoad> {
+        if !self.config.ramp_control || !distance.is_finite() || hda.get("SpeedUnit") != Some(&1.) {
+            return None;
+        }
+        let limit = u8::try_from(value_i64(hda, "SPEED_LIMIT", 0)).ok()?;
+        if value_i64(hda, "LinkClass", 0) == 3
+            && hda.get("Frwinfo") == Some(&0.)
+            && (30..=60).contains(&limit)
+        {
+            return Some(ExitRoad::Connector { limit, distance });
+        }
+
+        // A directionless stub alone is inconclusive. Require a recent
+        // right indicator on this route, an actual exit and a long, tight
+        // curve already selected for path 8 on a high-speed freeway.
+        if !output.road_allowed
+            || !matches!(value_i64(hda, "LinkClass", 0), 1 | 2)
+            || !(80..=130).contains(&limit)
+            || !matches!(output.frw_info, 1..=4)
+            || output.junction_type != 1
+            || !matches!(output.junction_side, 0 | 2)
+            || output.junction_distance > 100.
+            || !self.route_active
+            || self.path_index != Some(8)
+            || !self.blinker_latch.is_some_and(|(side, at)| {
+                side == 2
+                    && now
+                        .checked_sub(at)
+                        .is_some_and(|age| age <= BLINKER_LATCH_NS)
+            })
+            || output.is_ramp
+            || !(1. ..=400.).contains(&output.distance)
+            || !(30. ..=80.).contains(&output.speed)
+        {
+            return None;
+        }
+        self.curves
+            .iter()
+            .find(|point| {
+                point.span >= 100.
+                    && point.curvature == output.curvature
+                    && point.target - distance == output.distance
+            })
+            .copied()
+            .map(ExitRoad::Approach)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1358,98 @@ mod tests {
                 (traveled <= 250.).then_some(((250. - traveled) as f32, true))
             );
         }
+    }
+
+    #[test]
+    fn exit_evidence_is_limited_to_the_selected_signalled_freeway_curve() {
+        let mut state = CurveState::default();
+        state.apply_segment(&MAIN, 1);
+        let mut profile = map(&[
+            ("PROSHORT_PROFILE_TYPE", 1.),
+            ("PROSHORT_OFFSET", 315.),
+            ("PROSHORT_PATH_INDEX", 8.),
+            ("PROSHORT_DISTANCE", 225.),
+            ("PROSHORT_VALUE_0", 487.),
+        ]);
+        state.consume_proshort(&profile, 2, 0, 0., false);
+        state.consume_stub(
+            &map(&[
+                ("STUB_OFFSET", 5.),
+                ("STUB_PATH_INDEX", 8.),
+                ("STUB_BRANCH_TYPE", 73.),
+                ("STUB_TURN_ANGLE", 0.),
+            ]),
+            3,
+            0,
+            0.,
+        );
+        let hda = |class, frw, limit| {
+            map(&[
+                ("LinkClass", class),
+                ("Frwinfo", frw),
+                ("SpeedUnit", 1.),
+                ("SPEED_LIMIT", limit),
+            ])
+        };
+        let road = hda(1., 3., 100.);
+        let out = state.update_outputs(0., Some(&road), 4, 4, [false; 2]);
+        assert_eq!((out.junction_type, out.junction_side), (1, 0));
+        assert!(state.exit_road(&road, 4, &out, 0.).is_none());
+        for class in [1., 2.] {
+            let highway = hda(class, 3., 100.);
+            let out = state.update_outputs(0., Some(&highway), 5, 5, [false, true]);
+            assert!(
+                matches!(state.exit_road(&highway, 5, &out, 0.), Some(ExitRoad::Approach(c)) if c.span == 450.)
+            );
+            assert!(!out.is_ramp);
+            assert!(state
+                .exit_road(&highway, BLINKER_LATCH_NS + 6, &out, 0.)
+                .is_none());
+            for invalid in [
+                CurveOutput {
+                    junction_type: 0,
+                    ..out
+                },
+                CurveOutput {
+                    junction_side: 1,
+                    ..out
+                },
+                CurveOutput {
+                    junction_distance: 101.,
+                    ..out
+                },
+                CurveOutput {
+                    is_ramp: true,
+                    ..out
+                },
+                CurveOutput { frw_info: 0, ..out },
+            ] {
+                assert!(state.exit_road(&highway, 5, &invalid, 0.).is_none());
+            }
+        }
+        for invalid in [
+            hda(1., 0., 100.),
+            hda(1., 3., 60.),
+            hda(3., 0., 100.),
+            hda(3., 3., 50.),
+            hda(4., 4., 50.),
+        ] {
+            let out = state.update_outputs(0., Some(&invalid), 6, 6, [false, true]);
+            assert!(state.exit_road(&invalid, 6, &out, 0.).is_none());
+        }
+        let link = hda(3., 0., 50.);
+        let out = state.update_outputs(0., Some(&link), 7, 7, [false; 2]);
+        assert!(!out.road_allowed);
+        assert!(matches!(
+            state.exit_road(&link, 7, &out, 0.),
+            Some(ExitRoad::Connector { limit: 50, .. })
+        ));
+        state.config.ramp_control = false;
+        assert!(state.exit_road(&link, 7, &out, 0.).is_none());
+        state.config.ramp_control = true;
+        profile.insert("PROSHORT_DISTANCE".into(), 30.);
+        state.consume_proshort(&profile, 8, 0, 0., false);
+        let out = state.update_outputs(0., Some(&road), 8, 8, [false, true]);
+        assert!(state.exit_road(&road, 8, &out, 0.).is_none());
     }
 }

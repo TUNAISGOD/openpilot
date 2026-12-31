@@ -61,6 +61,7 @@ pub struct Consts {
     pub wall_continue: f64,
     // Selection.
     pub control_frame_age: bool,
+    pub reject_passed_structure: bool,
     pub lead_beyond: f64,
     pub lead_margin: f64,
     pub lead_curve: f64,
@@ -160,6 +161,7 @@ impl Consts {
             wall_bend: 30.0,
             wall_continue: 7.0,
             control_frame_age: false,
+            reject_passed_structure: false,
             lead_beyond: 5.0,
             lead_margin: 1.2,
             lead_curve: 2.0,

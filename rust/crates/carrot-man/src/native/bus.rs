@@ -82,6 +82,7 @@ pub fn car(reader: car_state::Reader<'_>) -> Result<CarState, Error> {
         vehicle_navi_curve_is_ramp: reader.get_vehicle_navi_curve_is_ramp(),
         vehicle_navi_ramp_target_speed: f64::from(reader.get_vehicle_navi_ramp_target_speed()),
         vehicle_navi_curve_road_allowed: reader.get_vehicle_navi_curve_road_allowed(),
+        vehicle_navi_connector_curve: reader.get_vehicle_navi_connector_curve(),
         vehicle_navi_junction_type: reader.get_vehicle_navi_junction_type(),
         vehicle_navi_junction_side: reader.get_vehicle_navi_junction_side(),
         vehicle_navi_junction_distance: f64::from(reader.get_vehicle_navi_junction_distance()),

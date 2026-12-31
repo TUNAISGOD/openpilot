@@ -99,6 +99,15 @@ pub fn front_lead(data: &mut Values, input: LeadDisplayInput<'_>) -> Result<(), 
     Ok(())
 }
 
+/// Draw the car ahead in the middle of the lane, as the camera does, unless it is well off centre. The radar's
+/// angle error alone can reach 1.2 m at 50 m, for example beside a tunnel wall.
+pub(super) fn steady_front_lateral(data: &mut Values) {
+    const DEADBAND: f64 = 1.;
+    if let Some(lateral) = data.get_mut("FF_LATERAL") {
+        *lateral = (lateral.abs() - DEADBAND).max(0.).copysign(*lateral);
+    }
+}
+
 pub fn hide_service_warning(data: &mut Values) {
     let mut hidden = false;
     for name in ["FAULT_LCA", "FAULT_HDA"] {

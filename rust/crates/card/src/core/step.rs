@@ -18,9 +18,13 @@ impl Card {
             .map(|bytes| can_wire::decode(bytes))
             .collect::<Result<Vec<_>, _>>()?;
         let decoded = io.monotonic_ns();
+        let controls = io.subscribers();
+        let control = input::control(controls)?;
+        let topic = controls.topic("carControl")?;
         vehicle.set_speedcam_context(
-            input::control(io.subscribers())?.get_enabled(),
+            control.get_enabled(),
             tail.cruise_speed_kph(),
+            topic.valid && topic.alive && control.get_long_active(),
         );
         let mut message = vehicle.update(&packets, decoded)?;
         vehicle.emit_diagnostics(io)?;

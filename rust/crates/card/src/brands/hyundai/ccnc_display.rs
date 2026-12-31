@@ -19,7 +19,7 @@ const ENGAGE_POPUP: f64 = 19.;
 const DISENGAGE_POPUP: f64 = 21.;
 const ENGAGE_POPUP_FRAMES: u32 = 200;
 const GAP_POPUP_FRAMES: u32 = 200;
-const TUCSON_NX4: &str = "HYUNDAI_TUCSON_4TH_GEN";
+pub(super) const TUCSON_NX4: &str = "HYUNDAI_TUCSON_4TH_GEN";
 /// Stock pairs CHECK_SURROUNDINGS with SOUNDS_4 2 (double chime) for ~1 s.
 const CHIME_TEXT: (&str, f64) = ("ALERTS_3", 18.);
 const CHIME_FRAMES: u32 = 100;
@@ -116,6 +116,8 @@ pub struct CcncInput {
     pub non_dbc_car: bool,
     pub lane_wip_car: bool,
     pub gap_popup_without_hdp: bool,
+    /// Draw the car ahead as steadily as the camera, which always sends FF_LATERAL 0.
+    pub steady_front: bool,
 }
 
 impl CcncInput {
@@ -124,6 +126,7 @@ impl CcncInput {
             non_dbc_car: non_dbc_car(candidate),
             lane_wip_car: lane_wip_car(candidate),
             gap_popup_without_hdp: candidate == TUCSON_NX4,
+            steady_front: candidate == TUCSON_NX4,
             ..Self::default()
         }
     }

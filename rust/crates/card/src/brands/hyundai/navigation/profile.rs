@@ -118,7 +118,7 @@ impl Input<'_> {
             .unwrap_or(0)
     }
 
-    fn route_heartbeat(&self) -> Option<u64> {
+    pub(super) fn route_heartbeat(&self) -> Option<u64> {
         if self.pt_timeout
             || !self.fresh(self.hda_timestamp)
             || !self.fresh(self.position_timestamp)

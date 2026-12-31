@@ -286,10 +286,9 @@ pub fn messages(
                 marking.paint == openpilot_carrot_state::lane_marking::Paint::Yellow
             });
             let local_ready = if let Some(input) = i.ccnc_map {
-                state
-                    .local_map
-                    .get_or_insert_with(Default::default)
-                    .draw(&mut data, input)
+                let map = state.local_map.get_or_insert_with(Default::default);
+                map.local.reject_passed_structure = i.hud.ccnc.steady_front;
+                map.draw(&mut data, input)
             } else {
                 state.local_map = None;
                 false
@@ -300,6 +299,9 @@ pub fn messages(
                 state
                     .side_radar
                     .apply(&mut data, i.front_radar_side, i.side_leads, i.speed)?;
+            }
+            if i.hud.ccnc.steady_front {
+                cluster_fields::steady_front_lateral(&mut data);
             }
             super::cluster_extras::ccnc162(&mut data, i.extras)?;
             // A yellow left boundary can mean an opposing lane: hide left

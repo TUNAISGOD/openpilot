@@ -12,9 +12,10 @@ impl Vehicle for Interface {
             vehicle.controller.jerk.carrot_decel = policy;
         }
     }
-    fn set_speedcam_context(&mut self, engaged: bool, cruise_kph: f64) {
+    fn set_speedcam_context(&mut self, engaged: bool, cruise_kph: f64, long_active: bool) {
         if let Self::Hyundai(vehicle) = self {
             vehicle.state.speedcam_engaged = engaged;
+            vehicle.state.ramp_long_active = long_active;
             vehicle.state.speedcam_v_cruise = cruise_kph;
         }
     }

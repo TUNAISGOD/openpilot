@@ -49,6 +49,8 @@ struct Case {
     main: bool,
     /// Two cars ahead, one on the left from radar.
     leads: bool,
+    /// Radar y of the first of them (left positive).
+    lead_y: f64,
     v_ego: f32,
     bars: u8,
 }
@@ -77,6 +79,7 @@ const DRIVING: Case = Case {
     enabled: false,
     main: false,
     leads: true,
+    lead_y: 0.,
     v_ego: 20.,
     bars: 3,
 };
@@ -216,6 +219,7 @@ fn run_with_plan(case: Case, desired: fn(u32) -> f32) -> (Values, Values, Vec<Fr
     };
     if case.leads {
         model.leads = vec![lead(30.), lead(45.)];
+        model.leads[0].y_rel = case.lead_y;
         model.sides[0] = Some(SideLead {
             d_rel: 20.,
             d_path: 3.2,
@@ -329,6 +333,41 @@ fn cars_and_the_target_gap_stay_in_every_gear_but_park() {
             assert_eq!((hud["TARGET"], hud["TARGET_DISTANCE"]), (target, 36.));
             assert_eq!((cars["FF_DETECT"], cars["LF_DETECT"]), (0., 0.));
             assert_ne!(cars["RF_DETECT"], 0.);
+        }
+    }
+}
+
+/// The NX4 camera sends lateral 0 for the car ahead in both messages.
+#[test]
+fn a_radar_angle_error_does_not_move_the_car_ahead_sideways() {
+    let writer = CanWriter::new(&dbc().join("hyundai_canfd_generated.dbc")).unwrap();
+    use super::ccnc_display::CcncInput;
+    assert!(CcncInput::for_car("HYUNDAI_TUCSON_4TH_GEN").steady_front);
+    assert!(!CcncInput::for_car("HYUNDAI_IONIQ_5").steady_front);
+    for enabled in [false, true] {
+        let mut first = None;
+        for (lead_y, shown) in [(0., 0.), (-1.2, 0.2), (0.9, 0.), (-1.7, 0.7), (1.7, -0.7)] {
+            let (_, cars, others) = run(Case {
+                enabled,
+                main: enabled,
+                lead_y,
+                ..DRIVING
+            });
+            // FF_LATERAL is a signed 7-bit field that the DBC lists as unsigned.
+            let lateral = cars["FF_LATERAL"];
+            let lateral = if lateral >= 6.4 {
+                lateral - 12.8
+            } else {
+                lateral
+            };
+            assert!((lateral - shown).abs() < 0.051, "{lead_y}: {lateral}");
+            assert_eq!(cars["FF_DISTANCE"], 30.);
+            let scc = others.iter().rfind(|frame| frame.address == 0x1a0).unwrap();
+            let scc = decode(&writer, "SCC_CONTROL", Some(&scc.data));
+            assert!(scc["ACC_ObjLatPos"].abs() < 1e-6, "{lead_y}");
+            assert!((scc["ACC_ObjDist"] - 30.).abs() < 1e-6);
+            // The gap, speed and acceleration fields do not depend on it.
+            assert_eq!(first.get_or_insert_with(|| scc.clone()), &scc, "{lead_y}");
         }
     }
 }

@@ -114,6 +114,16 @@ impl Navigation {
             input.last_update,
             input.blinkers,
         );
+        if self.tucson {
+            self.curve.exit_road = input
+                .route_heartbeat()
+                .filter(|&stamp| input.last_update - stamp <= 500_000_000)
+                .and(input.hda)
+                .and_then(|hda| {
+                    self.curve
+                        .exit_road(hda, input.last_update, &output.curve, self.total_distance)
+                });
+        }
         let controlled_access = self.controlled_access(input);
         if controlled_access {
             self.clear_school();

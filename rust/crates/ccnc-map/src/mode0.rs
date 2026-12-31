@@ -47,6 +47,8 @@ pub struct Input<'a> {
 }
 
 pub struct LocalDisplay {
+    /// Keep tunnel ceilings and signs out of the front slot.
+    pub reject_passed_structure: bool,
     map: MapState,
     model_applied: Option<u64>,
     radar_stamp: Option<u64>,
@@ -66,6 +68,7 @@ pub struct LocalDisplay {
 impl Default for LocalDisplay {
     fn default() -> Self {
         Self {
+            reject_passed_structure: false,
             map: MapState::new(),
             model_applied: None,
             radar_stamp: None,
@@ -262,7 +265,10 @@ impl LocalDisplay {
         let model_changing = model
             .is_some_and(|model| model.lane_change_direction.is_some() || model.lane_change_active);
         self.map.update(
-            &RADAR,
+            &Consts {
+                reject_passed_structure: self.reject_passed_structure,
+                ..RADAR
+            },
             UpdateIn {
                 radar: observation.map(|(stamp, pose)| Observation {
                     points: &measured,

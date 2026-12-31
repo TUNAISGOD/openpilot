@@ -89,7 +89,7 @@ fn position_motion(yaw: Option<f64>, lead: Option<&Lead>) -> mode0::Motion {
 
 #[derive(Default)]
 pub(super) struct MapLink {
-    local: LocalDisplay,
+    pub(super) local: LocalDisplay,
     model: Option<mode0::Model>,
 }
 

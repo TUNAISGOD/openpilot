@@ -353,6 +353,7 @@ struct CarState {
   # HUD only. The zone countdown can already be zero before the physical fork.
   vehicleNaviForkDistance @163 :Float32 = -1; # metres to a directional point, negative once passed or unavailable
   vehicleNaviForkOnRamp @164 :Bool; # fresh LinkClass 2 at this fork, never a speed-control input
+  vehicleNaviConnectorCurve @165 :Bool; # continue only the selected curve, without changing road class or turn eligibility
 
   struct TeslaTrafficControl {
     available @0 :Bool;
