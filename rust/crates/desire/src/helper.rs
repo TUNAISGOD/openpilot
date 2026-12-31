@@ -8,7 +8,7 @@ use crate::{
         lever_maneuver, DriverPress, LaneCrossing, LaneSettled, LeverChoice, LeverForcedTurn,
         LeverRequestWait, LEVER_LATCHED, LEVER_REQUEST_WAIT_S, STALK_QUEUE_GUARD_S,
     },
-    side::SideState,
+    side::{ExistCounter, SideState},
     turn_intent::{Take, GAP_S},
     types::{
         maximum, minimum, Config, IndicatorConfig, Input, InvalidModel, Maneuver, Navigation,
@@ -98,6 +98,8 @@ pub struct DesireHelper {
     lever_forced_turn: LeverForcedTurn,
     #[serde(skip)]
     crossing: LaneCrossing,
+    #[serde(skip)]
+    slow: SlowLever,
     #[serde(skip)]
     settled: LaneSettled,
     /// modelV2.meta.laneChangeBlinkerHold
@@ -191,6 +193,106 @@ pub struct DesireHelper {
     pub turn_intent_take: Option<Take>,
 }
 
+const HAND_SPEED: f64 = 15. / 3.6;
+const TURN_WHEEL_DEG: f64 = 45.;
+const SEEN_FRAMES: i64 = 30;
+const PUSH_FRAMES: u8 = 6;
+
+/// A lever pressed below MIN_SPEED. Even after the request is spent, the same
+/// lamp clearing a yellow or BSD block must not ask again at speed.
+#[derive(Default)]
+struct SlowLever {
+    lamp: u8,
+    below_speed: bool,
+    asked: Option<LaneCrossing>,
+    preparing: bool,
+    latched: bool,
+    left_dashed: ExistCounter,
+    left_push: u8,
+}
+
+impl SlowLever {
+    fn pending(&self) -> u8 {
+        if self.asked.is_some() {
+            self.lamp
+        } else {
+            0
+        }
+    }
+
+    fn update(
+        &mut self,
+        input: &Input,
+        press: u8,
+        driver: u8,
+        raw_lamps: u8,
+        driver_changed: bool,
+        valid: bool,
+    ) -> bool {
+        let car = &input.car;
+        self.left_dashed.update(dashed(car.left_lane_line));
+        self.left_push = if car.steering_pressed && car.steering_torque > 0. {
+            self.left_push.saturating_add(1)
+        } else {
+            0
+        };
+
+        let held = car.turn_signal_driver_direction;
+        let latched = car.blinker_lever == LEVER_LATCHED;
+        if press != 0 {
+            self.latched = false;
+            // The lamp can arrive on the other side of MIN_SPEED.
+            self.lamp = press;
+            self.below_speed = car.v_ego < MIN_SPEED;
+            self.asked = self.below_speed.then(LaneCrossing::default);
+        } else if raw_lamps == 0 && held == 0 {
+            self.lamp = 0;
+            self.asked = None;
+        }
+        let slow = self.below_speed && driver != 0 && driver == self.lamp;
+        if let Some(asked) = &mut self.asked {
+            let left = self.lamp == 1;
+            let toward = if left { 1. } else { -1. };
+            let before_lamp =
+                raw_lamps == 0 && (press != 0 || (!driver_changed && held == self.lamp));
+            let open = valid
+                && !car.cruise_cancel_state
+                && (slow || before_lamp)
+                && (held == 0 || held == self.lamp)
+                // Releasing a latch ends its request even while the lamp
+                // still flashes. A one-touch normally returns to neutral.
+                && (!self.latched || (latched && held == self.lamp))
+                && car.steering_angle_deg.abs() < TURN_WHEEL_DEG
+                && !(car.steering_pressed && car.steering_torque * toward < 0.)
+                && asked.update(&input.model.lane_lines, left) < 0.;
+            self.latched |= latched;
+            if !open {
+                self.asked = None;
+            }
+        }
+        slow
+    }
+
+    fn lane_meant(&self, side: &SideState, turning: bool) -> bool {
+        // A left turn may start from the second lane. Look for both the lane
+        // and its dashed line for 1.5 s, and a steady push for 0.3 s.
+        match (self.latched, self.lamp) {
+            (false, _) | (_, 2) => side.lane_available,
+            _ => {
+                dashed(side.lane_line_info_raw)
+                    && self.left_dashed.counter >= SEEN_FRAMES
+                    && side.lane_width_count.counter >= SEEN_FRAMES
+                    && self.left_push >= PUSH_FRAMES
+                    && !turning
+            }
+        }
+    }
+}
+
+fn dashed(line: i32) -> bool {
+    matches!(line, 10 | 15 | 30 | 35)
+}
+
 /// `blocked`, `vehicle_ready` and `turn_allowed` of the last update.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gates {
@@ -272,6 +374,7 @@ impl Default for DesireHelper {
             press_unmasked: false,
             lever_forced_turn: LeverForcedTurn::default(),
             crossing: LaneCrossing::default(),
+            slow: SlowLever::default(),
             settled: LaneSettled::default(),
             blinker_hold_direction: 0,
             lever_turn: false,
@@ -1022,6 +1125,7 @@ impl DesireHelper {
             self.turn_disable_count = self.turn_disable_count.saturating_sub(1);
         }
         let raw_lamps = u8::from(car.left_blinker) + 2 * u8::from(car.right_blinker);
+        let assistant_lamp = !self.assistant.signal_id().is_empty();
         let physical_press = self.driver_lever_press(car);
         let press_side =
             self.driver_press
@@ -1117,11 +1221,13 @@ impl DesireHelper {
         } else {
             0
         };
+        let was_slow = self.slow.pending();
+        let silent = previous_state == State::Off && was_slow != 0;
         let refused = self.opposite_lever.refuse(
             trusted_press,
             latch,
-            direction,
-            waiting,
+            if silent { was_slow } else { direction },
+            waiting || silent,
             running && self.crossing.since < 0.,
         );
         if refused {
@@ -1479,6 +1585,75 @@ impl DesireHelper {
             vehicle_ready,
             turn_allowed,
         };
+        let sign = if blinker == 1 { 1. } else { -1. };
+        let torque = car.steering_pressed && car.steering_torque * sign > 0.;
+        // A counter also catches a tap between model frames and a press just
+        // before the lamp. Never arm from a lamp alone or our own signal.
+        let physical = verified
+            && !consumed
+            && raw_lamps != 3
+            && filtered == raw_lamps
+            && requested == 0
+            && self.carrot_lane_change_count == 0
+            && !assistant_lamp;
+        // A press during a change belongs to the next lane only where the
+        // ordinary stalk queue accepts it.
+        let can_ask = !running
+            || self.crossing.since >= 0.
+            || (previous_state == State::Finishing
+                && self.finishing_timer + DT >= STALK_QUEUE_GUARD_S);
+        let press = if !physical || !can_ask {
+            0
+        } else if trusted_press != 0 {
+            trusted_press
+        } else if driver_changed
+            && driver_enabled
+            && driver != self.slow.lamp
+            && car.turn_signal_driver_direction == driver
+        {
+            driver
+        } else {
+            0
+        };
+        let slow = self.slow.update(
+            input,
+            press,
+            if driver_enabled { driver } else { 0 },
+            raw_lamps,
+            driver_changed,
+            physical && !blocked && vehicle_ready,
+        );
+        let dropped = was_slow != 0 && self.slow.pending() == 0 && press == 0;
+        let pushed = slow
+            && self.slow.asked.is_some()
+            && torque
+            && side.is_some_and(|s| {
+                let blue = self.config.ccnc_auto_lc_block
+                    && input.remote_lane_block[usize::from(blinker - 1)]
+                        == crate::types::RemoteLaneBlock::Blue;
+                !blue
+                    && matches!(s.lane_line_info_mod, 0 | 5)
+                    && if below_speed {
+                        self.slow.lane_meant(s, self.turn_desire_state)
+                    } else {
+                        // At speed the push meets the ordinary conditions. The
+                        // Tucson's camera names no line, so a held left lever
+                        // would otherwise wait for its dashed line forever.
+                        !self.turn_desire_state
+                    }
+            });
+        let by_hand = pushed
+            && car.v_ego >= HAND_SPEED
+            && side.is_some_and(|s| pocket_start_allowed(car.v_ego, s, pocket_blindspot));
+        // Keep the delay in Off below MIN_SPEED so a turn-intent candidate
+        // can still take the latch on every frame before the change starts.
+        let mut preparing = std::mem::take(&mut self.slow.preparing) && slow && press == 0;
+        if slow && below_speed && self.lane_change_state == State::PreLaneChange {
+            // Keep the same delay over a speed dip, but let a turn take
+            // priority first. A new lever never inherits the old delay.
+            preparing = was_slow == blinker && press == 0;
+            self.lane_change_state = State::Off;
+        }
         // LeverTurnIntent: the last frame's candidate makes this latch the
         // forced turn only where the gesture would give a turn now.
         self.turn_intent_take = intent.map(|(direction, t)| {
@@ -1643,6 +1818,9 @@ impl DesireHelper {
                 }
             } else {
                 self.turn_direction = 0;
+                if preparing {
+                    self.lane_change_state = State::PreLaneChange;
+                }
                 match self.lane_change_state {
                     State::Off => {
                         if let Some(reason) = orange_lc_reason.filter(|_| enabled) {
@@ -1652,7 +1830,9 @@ impl DesireHelper {
                         if let Some(side) = side.filter(|_| {
                             enabled
                                 && !orange_lc_blocked
+                                && (!slow || pushed)
                                 && (!self.prev_desire_enabled
+                                    || pushed
                                     || pocket_request
                                     || (driver_enabled
                                         && (driver_changed || stalk_press == blinker))
@@ -1668,7 +1848,11 @@ impl DesireHelper {
                                         && left_guided
                                         && self.atc_retry_timer >= ATC_RETRY_S
                                         && self.atc_cancels < ATC_CANCELS_MAX))
-                                && (!below_speed || pocket || remote_low || pocket_request)
+                                && (!below_speed
+                                    || by_hand
+                                    || pocket
+                                    || remote_low
+                                    || pocket_request)
                         }) {
                             self.lane_change_state = State::PreLaneChange;
                             self.lane_change_direction = blinker;
@@ -1684,12 +1868,6 @@ impl DesireHelper {
                             if self.next_lane_change && driver_enabled && stalk_press == blinker {
                                 self.next_lane_change = false;
                             }
-                            let torque = car.steering_pressed
-                                && if blinker == 1 {
-                                    car.steering_torque > 0.0
-                                } else {
-                                    car.steering_torque < 0.0
-                                };
                             let bsd_active = side.bsd_hold_counter > 0 && self.config.bsd >= 0;
                             let clear = (side.lane_available || side.edge_available)
                                 && !side.side_object_detected
@@ -1702,7 +1880,12 @@ impl DesireHelper {
                             }
                             if !enabled
                                 || orange_lc_blocked
-                                || (below_speed && !pocket && !remote_low && !pocket_request)
+                                || dropped
+                                || (below_speed
+                                    && !by_hand
+                                    && !pocket
+                                    && !remote_low
+                                    && !pocket_request)
                             {
                                 if let Some(reason) = orange_lc_reason {
                                     let side_label = if blinker == 1 { "LEFT" } else { "RIGHT" };
@@ -1756,6 +1939,7 @@ impl DesireHelper {
                                     && !orange_lc_blocked
                                     && !lever_undecided
                                     && signal_ready
+                                    && (!slow || (by_hand && self.lane_change_delay == 0.0))
                                     && (!below_speed
                                         || pocket_start_allowed(car.v_ego, side, pocket_blindspot));
                                 // NooLaneLineGuard: the NOO model sees a solid or yellow
@@ -1794,6 +1978,7 @@ impl DesireHelper {
                                 }
                                 if can_start {
                                     self.lane_change_state = State::Starting;
+                                    self.slow.asked = None;
                                     if pocket_request {
                                         self.pocket_done = true;
                                     }
@@ -1888,7 +2073,7 @@ impl DesireHelper {
                         self.lane_change_ll_prob = minimum(self.lane_change_ll_prob + DT, 1.0);
                         if self.lane_change_ll_prob > 0.99 {
                             self.lane_change_direction = 0;
-                            if enabled && !orange_lc_blocked {
+                            if enabled && !orange_lc_blocked && !slow {
                                 self.lane_change_state = State::PreLaneChange;
                                 self.lane_change_direction = blinker;
                                 self.next_lane_change =
@@ -1901,6 +2086,10 @@ impl DesireHelper {
                     }
                 }
             }
+        }
+        if slow && below_speed && self.lane_change_state == State::PreLaneChange {
+            self.slow.preparing = true;
+            self.lane_change_state = State::Off;
         }
         if matches!(self.lane_change_state, State::Off | State::PreLaneChange) {
             self.lane_change_timer = 0.0;
@@ -1977,6 +2166,10 @@ impl DesireHelper {
         }
         if self.lane_change_state == State::Off && self.turn_direction == 0 {
             self.lane_change_direction = 0;
+        }
+        if self.turn_direction != 0 || self.turn_near_wait != 0 {
+            self.slow.asked = None;
+            self.slow.preparing = false;
         }
         self.lever_turn = lever_decided_turn && self.turn_direction != 0;
         self.desire = if self.turn_direction != 0 {
@@ -4875,5 +5068,769 @@ mod ccnc_alc_block_tests {
             }
         }
         assert!(started, "white solid and disabled blue must not block");
+    }
+}
+
+#[cfg(test)]
+mod slow_lever_tests {
+    use super::DesireHelper;
+    use crate::{
+        turn_intent::Take,
+        types::{Config, Input, Lead, RemoteLaneBlock, State, DT},
+    };
+
+    const LEVERS: [(u8, u8); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)];
+
+    struct Drive {
+        helper: DesireHelper,
+        road: Input,
+        side: u8,
+    }
+
+    impl Drive {
+        /// Tucson NX4, three lanes, a dashed line on either side.
+        fn new(side: u8, kph: f64) -> Self {
+            let mut helper = DesireHelper::new(true, None).with_kick(true);
+            helper.config = Config {
+                latched_turn: 30. / 3.6,
+                lever_turn_intent: true,
+                lever_turn_intent_max_speed: 30. / 3.6,
+                need_torque: 0,
+                bsd: 0,
+                atc_without_bsd: false,
+                line_check: 0,
+                delay_tenths: 1.,
+                lever_wait: true,
+                ccnc_auto_lc_block: true,
+                noo_line_guard: 1,
+            };
+            let mut road = Input::default();
+            road.car.turn_signal_driver_valid = true;
+            road.car.left_lane_line = 10;
+            road.car.right_lane_line = 10;
+            road.car.v_ego = kph / 3.6;
+            road.indicator.valid = true;
+            let mut d = Self { helper, road, side };
+            d.push(0, 40);
+            d
+        }
+
+        fn ask(&mut self, position: u8) {
+            let car = &mut self.road.car;
+            car.stalk_counts[usize::from(self.side - 1)] += 1;
+            car.left_blinker = self.side == 1;
+            car.right_blinker = self.side == 2;
+            car.turn_signal_driver_direction = self.side;
+            car.blinker_lever = position;
+        }
+
+        fn release(&mut self) {
+            self.road.car.blinker_lever = 0;
+            self.road.car.turn_signal_driver_direction = 0;
+        }
+
+        fn step(&mut self) -> State {
+            self.road.indicator.now += DT;
+            let config = self.helper.config.clone();
+            self.helper
+                .update(&self.road, || config.clone(), |_| None)
+                .unwrap();
+            self.helper.lane_change_state
+        }
+
+        fn push(&mut self, hand: i32, frames: usize) -> State {
+            let sign = if self.side == 1 { 1. } else { -1. };
+            self.road.car.steering_pressed = hand != 0;
+            self.road.car.steering_torque = f64::from(hand) * sign * 300.;
+            for _ in 0..frames {
+                self.step();
+            }
+            self.helper.lane_change_state
+        }
+
+        fn beside(&mut self, lit: bool) {
+            self.road.car.left_blindspot = lit && self.side == 1;
+            self.road.car.right_blindspot = lit && self.side == 2;
+        }
+    }
+
+    fn slow(side: u8, position: u8) -> Drive {
+        let mut d = Drive::new(side, 25.);
+        d.ask(position);
+        assert_eq!(d.step(), State::Off);
+        if position == 1 {
+            d.release();
+        }
+        d
+    }
+
+    #[test]
+    fn a_lever_under_30_waits_for_the_hand_even_above_30() {
+        for (side, position) in LEVERS {
+            for kph in [15., 25., 30., 31., 60.] {
+                let mut d = slow(side, position);
+                d.road.car.v_ego = kph / 3.6;
+                assert_eq!(d.push(0, 20), State::Off);
+                let held = (side, position) == (1, 2) && kph < 30.;
+                let wait = if kph < 30. {
+                    State::Off
+                } else {
+                    State::PreLaneChange
+                };
+                if held {
+                    assert_eq!(d.push(1, 5), State::Off);
+                    assert_eq!(d.push(0, 1), State::Off);
+                    assert_eq!(d.push(1, 5), State::Off);
+                }
+                assert_eq!(d.push(1, 1), wait);
+                assert_eq!(d.push(1, 1), wait);
+                assert_eq!(d.push(1, 1), State::Starting, "{side} {position} {kph}");
+                assert_eq!(d.helper.desire, side + 2);
+            }
+            let mut d = slow(side, position);
+            d.road.car.v_ego = 14. / 3.6;
+            assert_eq!(d.push(1, 20), State::Off);
+            d.road.car.v_ego = 15. / 3.6;
+            assert_eq!(d.push(1, 3), State::Starting);
+        }
+    }
+
+    #[test]
+    fn the_hand_must_still_be_pushing_when_the_delay_ends() {
+        for kph in [25., 33.] {
+            let mut d = slow(2, 2);
+            d.road.car.v_ego = kph / 3.6;
+            d.push(1, 1);
+            d.road.car.steering_pressed = false;
+            for _ in 0..10 {
+                assert_eq!(
+                    d.step(),
+                    if kph < 30. {
+                        State::Off
+                    } else {
+                        State::PreLaneChange
+                    }
+                );
+            }
+            d.road.car.steering_pressed = true;
+            d.road.car.steering_torque = 0.;
+            assert_ne!(d.step(), State::Starting);
+            assert_eq!(d.push(1, 3), State::Starting);
+        }
+        // A radar release cannot skip the delay at speed.
+        let mut d = slow(2, 2);
+        d.helper.config.delay_tenths = 10.;
+        d.road.car.v_ego = 33. / 3.6;
+        d.road.leads[1] = Lead {
+            status: true,
+            d_rel: 4.,
+            ..Lead::default()
+        };
+        assert_eq!(d.push(1, 1), State::PreLaneChange);
+        d.road.leads[1].status = false;
+        assert_eq!(d.push(1, 6), State::PreLaneChange);
+        assert_eq!(d.push(1, 16), State::Starting);
+    }
+
+    #[test]
+    fn the_left_latch_needs_a_settled_lane_a_dashed_line_and_no_turn_plan() {
+        for lost in ["line", "lane", "turn"] {
+            let mut d = slow(1, 2);
+            match lost {
+                "line" => d.road.car.left_lane_line = 0,
+                "lane" => d.road.model.lane_lines[0].fill(-3.),
+                _ => d.road.model.desire_state[1] = 0.2,
+            }
+            d.push(0, 40);
+            assert_eq!(d.push(1, 20), State::Off, "{lost}");
+            d.road.car.left_lane_line = 15;
+            d.road.model.lane_lines[0].fill(-5.4);
+            d.road.model.desire_state[1] = 0.;
+            if lost != "turn" {
+                assert_eq!(d.push(1, 30), State::Off, "{lost}");
+            }
+            assert_eq!(d.push(1, 30), State::Starting, "{lost}");
+        }
+    }
+
+    #[test]
+    fn at_speed_the_push_meets_the_ordinary_conditions() {
+        // The Tucson reports no line kind at all: 0 on both sides.
+        for (side, position) in LEVERS {
+            let line = if side == 1 { 0 } else { 3 };
+            let far = if side == 1 { -3. } else { 3. };
+            let mut d = slow(side, position);
+            d.road.car.left_lane_line = 0;
+            d.road.car.right_lane_line = 0;
+            d.road.model.lane_lines[line].fill(far);
+            d.push(0, 30);
+            d.road.car.v_ego = 31. / 3.6;
+            // No hand, no change; a model that is turning, no change.
+            assert_eq!(d.push(0, 20), State::Off);
+            d.road.model.desire_state[usize::from(side)] = 0.2;
+            assert_eq!(d.push(1, 10), State::Off);
+            d.road.model.desire_state[usize::from(side)] = 0.;
+            assert_eq!(d.push(1, 3), State::Starting, "{side} {position}");
+            // Neither a lane nor room beside the car.
+            let mut d = slow(side, position);
+            d.road.car.left_lane_line = 0;
+            d.road.car.right_lane_line = 0;
+            d.road.model.lane_lines[line].fill(far);
+            d.road.model.road_edges[usize::from(side - 1)].fill(far);
+            d.push(0, 30);
+            d.road.car.v_ego = 31. / 3.6;
+            assert_ne!(d.push(1, 20), State::Starting, "{side} {position}");
+        }
+    }
+
+    #[test]
+    fn releasing_a_latch_cancels_even_if_its_lamp_stays_on() {
+        for side in [1, 2] {
+            for speed in [25., 33.] {
+                let mut d = slow(side, 2);
+                d.road.car.v_ego = speed / 3.6;
+                d.push(1, if side == 1 && speed < 30. { 7 } else { 2 });
+                d.release();
+                assert_eq!(d.push(1, 1), State::Off);
+                assert_eq!(d.helper.slow.pending(), 0);
+                d.road.car.v_ego = 35. / 3.6;
+                assert_eq!(d.push(1, 30), State::Off);
+                d.ask(2);
+                assert_eq!(d.push(0, 3), State::Starting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dashed_line_alone_is_not_an_adjacent_lane_below_30() {
+        for (side, position) in LEVERS {
+            let mut d = slow(side, position);
+            d.road.model.lane_lines[if side == 1 { 0 } else { 3 }].fill(if side == 1 {
+                -3.
+            } else {
+                3.
+            });
+            d.push(0, 35);
+            assert_eq!(d.push(1, 10), State::Off);
+            d.road.car.v_ego = 32. / 3.6;
+            assert_eq!(d.push(1, 3), State::Starting);
+        }
+    }
+
+    #[test]
+    fn a_speed_dip_keeps_the_delay_and_rechecks_the_hand_and_lane() {
+        for interrupted in [false, true] {
+            let mut d = slow(2, 2);
+            d.helper.config.delay_tenths = 2.;
+            for (i, speed) in [29.9, 30., 29.9, 30.1, 29.9].into_iter().enumerate() {
+                d.road.car.v_ego = speed / 3.6;
+                let hand = i != 2 || !interrupted;
+                assert_ne!(d.push(i32::from(hand), 1), State::Starting);
+            }
+            assert_eq!(d.push(1, 1) == State::Starting, !interrupted);
+            if interrupted {
+                assert_eq!(d.push(1, 3), State::Starting);
+            }
+        }
+        let mut d = slow(1, 2);
+        d.road.car.left_lane_line = 0;
+        d.push(0, 8);
+        d.road.car.v_ego = 30. / 3.6;
+        assert_eq!(d.push(1, 2), State::PreLaneChange);
+        d.road.car.v_ego = 29. / 3.6;
+        assert_eq!(d.push(1, 8), State::Off);
+    }
+
+    #[test]
+    fn a_lever_under_30_can_be_taken_back_in_off_or_while_waiting_at_speed() {
+        for (side, position) in LEVERS {
+            for kph in [25., 33.] {
+                for why in [
+                    "angle",
+                    "other_angle",
+                    "touch",
+                    "cancel",
+                    "tap",
+                    "crossed",
+                    "invalid",
+                    "off",
+                    "trailer",
+                    "can",
+                    "gear",
+                    "sensors",
+                    "dark",
+                    "disabled",
+                    "other",
+                    "hazards",
+                ] {
+                    let mut d = slow(side, position);
+                    d.road.car.v_ego = kph / 3.6;
+                    d.helper.config.noo_line_guard = 2;
+                    d.road.navigation.noo_line_block = [true; 2];
+                    let wait = if kph < 30. {
+                        State::Off
+                    } else {
+                        State::PreLaneChange
+                    };
+                    assert_eq!(d.push(1, 9), wait);
+                    let before = d.road.clone();
+                    match why {
+                        "angle" => {
+                            d.road.car.steering_angle_deg = if side == 1 { 45. } else { -45. }
+                        }
+                        "other_angle" => {
+                            d.road.car.steering_angle_deg = if side == 1 { -45. } else { 45. }
+                        }
+                        "touch" => d.road.car.steering_torque *= -1.,
+                        "cancel" => d.road.car.cruise_cancel_state = true,
+                        "tap" => {
+                            d.side = 3 - side;
+                            d.ask(1);
+                            d.road.car.steering_pressed = false;
+                        }
+                        "crossed" => {
+                            d.road.model.lane_lines[usize::from(side)][0] = 0.3;
+                            d.push(0, 1);
+                            d.road.model.lane_lines[usize::from(side)][0] = 2.1;
+                        }
+                        "disabled" => d.helper.config.need_torque = -1,
+                        "other" => {
+                            d.road.car.blinker_lever = 1;
+                            d.road.car.turn_signal_driver_direction = 3 - side;
+                        }
+                        "hazards" => {
+                            d.road.car.left_blinker = true;
+                            d.road.car.right_blinker = true;
+                        }
+                        "invalid" => d.road.car.turn_signal_driver_valid = false,
+                        "off" => d.road.lateral_active = false,
+                        "trailer" => d.road.car.trailer_connected = true,
+                        "can" => d.road.car.can_valid = false,
+                        "gear" => d.road.car.driving_gear = false,
+                        "sensors" => d.road.car.vehicle_sensors_invalid = true,
+                        _ => {
+                            d.release();
+                            d.road.car.left_blinker = false;
+                            d.road.car.right_blinker = false;
+                        }
+                    }
+                    let msg = format!("{side} {position} {why} {kph}");
+                    assert_eq!(d.step(), State::Off, "{msg}");
+                    assert_eq!(d.helper.slow.pending(), 0, "{msg}");
+                    let counts = d.road.car.stalk_counts;
+                    if matches!(why, "dark" | "tap") {
+                        d.release();
+                    } else {
+                        d.road = before;
+                    }
+                    d.road.car.stalk_counts = counts;
+                    d.helper.config.need_torque = 0;
+                    d.road.navigation.noo_line_block = [false; 2];
+                    d.road.car.v_ego = 60. / 3.6;
+                    d.beside(true);
+                    d.push(0, 1);
+                    d.beside(false);
+                    assert_eq!(d.push(1, 55), State::Off, "{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lever_under_30_asks_once_and_only_a_new_press_can_ask_again() {
+        for (side, position) in LEVERS {
+            for refused in [false, true] {
+                let mut d = slow(side, position);
+                assert_eq!(d.push(1, 8), State::Starting);
+                assert_eq!(d.helper.slow.pending(), 0);
+                d.road.car.v_ego = 33. / 3.6;
+                if refused {
+                    assert_eq!(d.push(-1, 1), State::Off);
+                } else {
+                    d.road.lane_change_prob = 0.;
+                    assert_eq!(d.push(0, 40), State::Off);
+                }
+                assert_eq!(d.push(1, 12), State::Off);
+                d.road.car.v_ego = 25. / 3.6;
+                d.ask(2);
+                assert_eq!(d.push(1, 8), State::Starting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lever_under_30_waits_for_the_car_beside() {
+        for (side, position) in LEVERS {
+            for kph in [25., 33.] {
+                for bsd in [-1, 0, 1] {
+                    let mut d = slow(side, position);
+                    d.helper.config.bsd = bsd;
+                    d.road.car.v_ego = kph / 3.6;
+                    d.beside(true);
+                    for _ in 0..12 {
+                        let state = d.push(1, 1);
+                        assert_ne!(state, State::Starting);
+                        if kph < 30. {
+                            assert_eq!(state, State::Off);
+                        }
+                    }
+                    d.beside(false);
+                    if bsd >= 0 {
+                        assert_ne!(d.push(1, 39), State::Starting);
+                    }
+                    assert_eq!(
+                        d.push(1, 4),
+                        State::Starting,
+                        "{side} {position} {kph} {bsd}"
+                    );
+                }
+                let mut d = slow(side, position);
+                let i = usize::from(side - 1);
+                d.road.car.v_ego = kph / 3.6;
+                d.helper.config.bsd = -1;
+                d.road.leads[i] = Lead {
+                    status: true,
+                    d_rel: 4.,
+                    ..Lead::default()
+                };
+                assert_eq!(
+                    d.push(1, 12),
+                    if kph < 30. {
+                        State::Off
+                    } else {
+                        State::PreLaneChange
+                    }
+                );
+                d.road.leads[i].status = false;
+                assert_ne!(d.push(1, 4), State::Starting);
+                assert_eq!(d.push(1, 4), State::Starting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_push_never_bypasses_the_line_guards() {
+        for side in [1, 2] {
+            for kph in [25., 33.] {
+                for block in ["yellow", "blue", "camera", "solid", "noo"] {
+                    let mut d = slow(side, 1);
+                    let i = usize::from(side - 1);
+                    d.road.car.v_ego = kph / 3.6;
+                    d.push(1, 1);
+                    match block {
+                        "yellow" => d.road.remote_lane_block[i] = RemoteLaneBlock::Yellow,
+                        "blue" => d.road.remote_lane_block[i] = RemoteLaneBlock::Blue,
+                        "camera" => {
+                            (d.road.car.left_lane_line, d.road.car.right_lane_line) = (20, 20)
+                        }
+                        "solid" => {
+                            d.helper.config.line_check = 2;
+                            (d.road.car.left_lane_line, d.road.car.right_lane_line) = (11, 11);
+                        }
+                        _ => {
+                            d.helper.config.noo_line_guard = 2;
+                            d.road.navigation.noo_line_block[i] = true;
+                        }
+                    }
+                    for _ in 0..10 {
+                        assert_ne!(d.push(1, 1), State::Starting, "{side} {kph} {block}");
+                    }
+                    if block == "noo" {
+                        assert!(d.helper.noo_line_blocked);
+                        d.helper.config.noo_line_guard = 1;
+                    }
+                    d.road.remote_lane_block[i] = RemoteLaneBlock::None;
+                    (d.road.car.left_lane_line, d.road.car.right_lane_line) = (10, 10);
+                    assert_ne!(d.push(0, 4), State::Starting);
+                    assert_eq!(d.push(1, 4), State::Starting);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_gets_the_latch_even_during_the_delay() {
+        for side in [1, 2] {
+            let mut d = slow(side, 2);
+            assert_eq!(d.push(1, if side == 1 { 7 } else { 2 }), State::Off);
+            d.helper.turn_intent = Some((side, d.road.indicator.now));
+            assert_eq!(d.push(1, 1), State::Off);
+            assert_eq!(d.helper.turn_intent_take, Some(Take::Applied));
+            assert_eq!(d.helper.desire, side);
+            assert!(d.helper.lever_turn);
+            d.road.car.v_ego = 33. / 3.6;
+            assert_eq!(d.push(1, 15), State::Off);
+            let mut d = Drive::new(side, 25.);
+            d.ask(1);
+            for lamp in [side, 0, side] {
+                d.road.car.blinker_lamp = lamp;
+                assert_eq!(d.push(1, 4), State::Off);
+            }
+            d.road.car.blinker_lever = 2;
+            assert_eq!(d.push(1, 10), State::Off);
+            assert_eq!(d.helper.desire, side);
+        }
+    }
+
+    #[test]
+    fn the_navigation_turn_keeps_priority_over_a_push() {
+        for (dist, desire) in [(38., 0), (10., 2)] {
+            let mut d = Drive::new(2, 25.);
+            d.road.navigation.atc_type = "turn right".into();
+            d.road.navigation.x_turn_info = 2;
+            d.road.navigation.x_dist_to_turn = dist;
+            d.push(0, 5);
+            assert_eq!(d.helper.desire, desire);
+            d.ask(2);
+            assert_eq!(d.push(1, 15), State::Off);
+            assert_eq!(d.helper.desire, desire);
+            assert_eq!(d.helper.slow.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn the_next_automatic_merge_needs_no_hand() {
+        let mut d = slow(2, 2);
+        d.release();
+        d.road.car.right_blinker = false;
+        d.push(0, 2);
+        d.road.car.v_ego = 45. / 3.6;
+        d.helper.bsd_seen[0] = true;
+        d.road.navigation.atc_type = "merge left".into();
+        assert_eq!(d.push(0, 5), State::Starting);
+        assert_eq!(d.helper.desire, 3);
+        assert!(d.helper.atc_lane_change);
+    }
+
+    #[test]
+    fn a_lamp_without_a_verified_press_is_not_a_slow_request() {
+        for why in [
+            "lamp",
+            "invalid",
+            "mask",
+            "cancel",
+            "off",
+            "untrusted",
+            "remote",
+            "command",
+            "tbt",
+        ] {
+            let mut d = Drive::new(2, 25.);
+            d.ask(2);
+            match why {
+                "lamp" => {
+                    d.release();
+                    d.road.car.stalk_counts = [0; 2];
+                }
+                "invalid" => d.road.car.turn_signal_driver_valid = false,
+                "mask" => d.road.indicator.journal = Some((d.road.indicator.now, 2)),
+                "cancel" => d.road.car.cruise_cancel_state = true,
+                "off" => d.road.lateral_active = false,
+                "untrusted" => d.road.indicator.valid = false,
+                "command" => {
+                    d.helper.carrot_lane_change_count = 4;
+                    d.helper.carrot_blinker_state = 2;
+                }
+                "remote" => {
+                    d.helper.indicator_config.kick = true;
+                    d.road.indicator.bluetooth_lane = 2;
+                }
+                _ => {
+                    d.helper.indicator_config.kick = true;
+                    d.helper.indicator_config.auto_blinker_mode2 = true;
+                    d.road.indicator.tbt_lane_request = true;
+                }
+            }
+            assert_eq!(d.push(1, 10), State::Off, "{why}");
+            assert_eq!(d.helper.slow.pending(), 0, "{why}");
+        }
+        let mut d = Drive::new(2, 25.);
+        d.ask(1);
+        d.release(); // tap between model frames
+        assert_eq!(d.push(1, 3), State::Starting);
+        let mut d = Drive::new(2, 25.);
+        d.ask(2);
+        d.road.car.stalk_counts = [0; 2]; // a verified latch on a new lamp
+        assert_eq!(d.push(1, 3), State::Starting);
+    }
+
+    #[test]
+    fn a_press_before_its_lamp_keeps_the_speed_of_the_press() {
+        let mut d = Drive::new(2, 29.);
+        d.ask(2);
+        d.road.car.right_blinker = false;
+        d.push(0, 2);
+        d.road.car.right_blinker = true;
+        d.road.car.v_ego = 31. / 3.6;
+        assert_eq!(d.push(0, 10), State::Off);
+        assert_eq!(d.push(1, 3), State::Starting);
+
+        let mut d = Drive::new(2, 31.);
+        d.ask(2);
+        d.road.car.right_blinker = false;
+        d.push(0, 2);
+        d.road.car.right_blinker = true;
+        d.road.car.v_ego = 29. / 3.6;
+        assert_eq!(d.push(1, 10), State::Off);
+    }
+
+    #[test]
+    fn the_lamp_ending_is_not_the_gap_before_it_lights() {
+        let mut d = slow(2, 2);
+        d.road.car.right_blinker = false;
+        d.push(0, 2);
+        d.road.car.right_blinker = true;
+        assert_eq!(d.push(1, 12), State::Off);
+        let mut d = slow(2, 1);
+        d.push(0, 90);
+        assert_eq!(d.helper.slow.pending(), 0, "lever wait timed out");
+        assert_eq!(d.push(1, 10), State::Off);
+    }
+
+    #[test]
+    fn a_second_slow_press_only_queues_after_the_line() {
+        for when in ["before", "after", "cancel", "finishing"] {
+            let mut d = slow(2, 2);
+            assert_eq!(d.push(1, 3), State::Starting);
+            if when == "finishing" {
+                d.road.lane_change_prob = 0.;
+                assert_eq!(d.push(0, 18), State::Finishing);
+            } else if when != "before" {
+                for y in [0.3, 2.1, 1.8] {
+                    d.road.model.lane_lines[2][0] = y;
+                    d.push(0, 1);
+                }
+            }
+            d.ask(2);
+            d.push(0, 1);
+            d.road.car.cruise_cancel_state = when == "cancel";
+            d.push(0, 1);
+            d.road.car.cruise_cancel_state = false;
+            d.road.lane_change_prob = 0.;
+            assert_eq!(d.push(0, 45), State::Off);
+            d.road.car.v_ego = 33. / 3.6;
+            assert_eq!(d.push(0, 5), State::Off);
+            assert_eq!(
+                d.push(1, 3) == State::Starting,
+                matches!(when, "after" | "finishing"),
+                "{when}"
+            );
+        }
+    }
+
+    #[test]
+    fn slowing_down_while_waiting_gives_the_turn_its_chance_again() {
+        let mut d = slow(2, 2);
+        d.road.car.v_ego = 33. / 3.6;
+        assert_eq!(d.push(1, 1), State::PreLaneChange);
+        d.road.car.v_ego = 25. / 3.6;
+        d.helper.turn_intent = Some((2, d.road.indicator.now));
+        assert_eq!(d.push(1, 1), State::Off);
+        assert_eq!(d.helper.turn_intent_take, Some(Take::Applied));
+        assert_eq!(d.helper.desire, 2);
+
+        // A second press above 30 now asks as an ordinary lever does.
+        let mut d = slow(2, 2);
+        d.road.car.v_ego = 33. / 3.6;
+        assert_eq!(d.push(1, 1), State::PreLaneChange);
+        d.push(0, 3);
+        d.ask(2);
+        assert_eq!(d.push(0, 1), State::Starting);
+    }
+
+    #[test]
+    fn a_new_latch_asks_once_its_lamp_is_alone() {
+        for reversal in [false, true] {
+            let mut d = if reversal {
+                slow(1, 1)
+            } else {
+                Drive::new(2, 25.)
+            };
+            d.side = 2;
+            d.ask(2);
+            d.road.car.left_blinker = !reversal;
+            assert_eq!(d.push(0, 1), State::Off);
+            assert_eq!(d.helper.slow.pending(), 0);
+            d.road.car.left_blinker = false;
+            assert_eq!(d.push(1, 3), State::Starting);
+        }
+    }
+
+    #[test]
+    fn no_other_request_inherits_the_silent_delay() {
+        let mut d = slow(2, 2);
+        assert_eq!(d.push(1, 2), State::Off);
+        d.ask(2);
+        assert_eq!(d.push(1, 2), State::Off);
+        assert_eq!(d.push(1, 1), State::Starting);
+
+        for side in [1, 2] {
+            let mut d = slow(2, 2);
+            assert_eq!(d.push(1, 2), State::Off);
+            d.release();
+            d.road.car.right_blinker = false;
+            if side == 2 {
+                d.push(0, 2);
+            }
+            d.road.car.v_ego = 33. / 3.6;
+            d.road.car.left_blinker = side == 1;
+            d.road.car.right_blinker = side == 2;
+            assert_eq!(d.push(0, 1), State::PreLaneChange);
+            assert_eq!(d.push(0, 2), State::Starting);
+        }
+    }
+
+    #[test]
+    fn an_assistant_lamp_is_not_a_press_as_the_request_ends() {
+        use crate::indicator::assistant::{AssistantLane, State as VoiceState};
+        let mut d = Drive::new(2, 25.);
+        let root = std::env::temp_dir().join(format!("slow-lever-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let now = d.road.indicator.now;
+        let request = serde_json::json!({"time": now, "id": "a".repeat(43), "direction": "right"});
+        std::fs::write(root.join("request.json"), request.to_string()).unwrap();
+        let mut voice = AssistantLane::new(&root, "", true);
+        let mut state = VoiceState {
+            valid: true,
+            lateral_active: true,
+            drive: true,
+            phase: "off",
+            speed: 15.,
+            ..VoiceState::default()
+        };
+        state.right.available = true;
+        assert_eq!(voice.before(now, &state).0.as_deref(), Some("right"));
+        voice.request_signal(now, "right", &d.road.car);
+        assert!(!voice.signal_id().is_empty());
+        d.helper.assistant = voice;
+        d.ask(2);
+        let result = d.push(1, 5);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result, State::Off);
+        assert_eq!(d.helper.slow.pending(), 0);
+    }
+
+    #[test]
+    fn a_lever_put_on_at_speed_still_needs_no_hand_and_is_lost_below_30() {
+        for (side, position) in LEVERS {
+            let mut d = Drive::new(side, 30.);
+            d.ask(position);
+            assert_eq!(d.step(), State::PreLaneChange);
+            if position == 1 {
+                d.release();
+            }
+            assert_eq!(d.push(0, 2), State::Starting);
+            let mut d = Drive::new(side, 40.);
+            d.ask(position);
+            assert_eq!(d.step(), State::PreLaneChange);
+            d.road.car.v_ego = 25. / 3.6;
+            assert_eq!(d.push(1, 10), State::Off);
+            d.road.car.v_ego = 31. / 3.6;
+            assert_eq!(d.push(1, 10), State::Off);
+            let mut d = slow(side, position);
+            d.road.car.v_ego = 31. / 3.6;
+            d.ask(2);
+            assert_eq!(d.push(0, 3), State::Starting);
+        }
     }
 }
