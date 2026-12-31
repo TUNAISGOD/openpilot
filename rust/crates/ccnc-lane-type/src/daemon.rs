@@ -267,6 +267,7 @@ pub struct Daemon {
     pub odometer: f64,
     pub last_stamp: Option<i64>,
     pub info: ModelInfo,
+    white_dash: [crate::reacquire::WhiteDash; 2],
     display_reset: [Option<i64>; 2],
 }
 
@@ -478,6 +479,7 @@ impl Daemon {
             odometer: 0.,
             last_stamp: None,
             info,
+            white_dash: Default::default(),
             display_reset: [None; 2],
         }
     }
@@ -557,6 +559,8 @@ impl Daemon {
         display: openpilot_carrot_state::lane_marking::DisplayOptions,
         auto_lc_block: bool,
     ) -> Step {
+        // Any dropped, stale, mismatched or failed step loses its display history.
+        let mut history = std::mem::take(&mut self.white_dash);
         let Some((frame_id, frame_eof, image, kind, _recv)) = picked else {
             count(&mut self.counters, "frame_mismatch");
             return Step::Mismatch;
@@ -739,6 +743,39 @@ impl Daemon {
                 .unwrap()
                 .insert("alcBlock".into(), alc);
         }
+        // Feedback, raw observations, and alcBlock are already final.
+        let enabled = display.ordinary && !frame.blinker && frame.lcs == 0 && kind == "exact";
+        let mut changed = [false; 2];
+        for (side, key) in ["left", "right"].into_iter().enumerate() {
+            let allow = enabled
+                && crate::reacquire::compatible(car.oem_lines[side])
+                && packet["alcBlock"][key] != "yellow";
+            let view = history[side].display(allow, &raw[side], confirmed[side], stamp, now);
+            if confirmed[side].kind.is_none() && confirmed[side].color.is_none() {
+                if let (Some(line), Some(paint)) = (view.kind, view.color) {
+                    let entry = &mut packet[key];
+                    entry["type"] = json!(line.value);
+                    entry["color"] = json!(paint.value);
+                    entry["typeAgeNs"] = json!(now - line.stamp);
+                    entry["colorAgeNs"] = json!(now - paint.stamp);
+                    changed[side] = true;
+                }
+            }
+        }
+        // Both consumers reject payloads above 8192 bytes. Undo only our four fields.
+        if changed.contains(&true) && !serde_json::to_vec(&packet).is_ok_and(|v| v.len() <= 8192) {
+            for (side, key) in ["left", "right"].into_iter().enumerate() {
+                if changed[side] {
+                    let entry = &mut packet[key];
+                    entry["type"] = json!("unknown");
+                    entry["color"] = json!("unknown");
+                    entry["typeAgeNs"] = Value::Null;
+                    entry["colorAgeNs"] = Value::Null;
+                }
+            }
+        } else {
+            self.white_dash = history;
+        }
         Step::Published { packet, raw, frame }
     }
 
@@ -747,9 +784,14 @@ impl Daemon {
     /// frames, where marking_daemon.py keeps the display.
     pub fn invalidate(&mut self, stamp: i64) {
         self.policy.reset();
+        self.clear_dash_history();
         self.recogniser.reset();
         self.last_stamp = None;
         self.display_reset = [Some(stamp); 2];
+    }
+
+    pub(crate) fn clear_dash_history(&mut self) {
+        self.white_dash = Default::default();
     }
 
     /// marking_daemon.packet (mode 2).

@@ -487,6 +487,7 @@ impl Recogniser {
                 blue: r.blue,
                 p_unknown: r.p_unknown,
                 model_type_confidence: r.type_confidence,
+                raw_white_dash: r.raw_white_dash,
                 lane_change_infer: Self::lanechange_infer(frame),
             });
             out[side] = Some(o);

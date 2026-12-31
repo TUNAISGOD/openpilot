@@ -47,6 +47,7 @@ pub struct CarState {
     pub left_blinker: bool,
     pub right_blinker: bool,
     pub parked: bool,
+    pub oem_lines: [i16; 2],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -145,6 +146,7 @@ pub fn parse(bytes: &[u8]) -> Option<Event> {
                     && gear != Some(car_state::GearShifter::Reverse))
                 .then(|| CarState {
                     v_ego,
+                    oem_lines: [car.get_left_lane_line(), car.get_right_lane_line()],
                     left_blinker: car.get_left_blinker(),
                     right_blinker: car.get_right_blinker(),
                     parked: gear == Some(car_state::GearShifter::Park)

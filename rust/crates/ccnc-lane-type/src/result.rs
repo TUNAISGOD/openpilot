@@ -8,6 +8,7 @@ pub struct Extras {
     pub blue: bool,
     pub p_unknown: f64,
     pub model_type_confidence: f64,
+    pub raw_white_dash: [f64; 2],
     pub lane_change_infer: bool,
 }
 

@@ -4,6 +4,7 @@ mod display;
 mod filter;
 pub mod messages;
 pub mod model;
+mod reacquire;
 mod recogniser;
 mod result;
 mod strip;

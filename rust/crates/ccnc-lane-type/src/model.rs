@@ -72,6 +72,7 @@ pub struct Decision {
     pub double: bool,
     pub blue: bool,
     pub p_unknown: f64,
+    pub raw_white_dash: [f64; 2],
 }
 
 pub struct StripModel {
@@ -243,6 +244,7 @@ pub fn decide4(threshold: f64, type_logits: &[f32], color_logits: &[f32]) -> Dec
         double: t == 2 || t == 3,
         blue: c == 2,
         p_unknown: u,
+        raw_white_dash: [pt[0], pc[0]],
     };
     if t == 4 {
         return base;

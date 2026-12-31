@@ -160,6 +160,13 @@ const INPUTS: [&str; 6] = [
     "radarState",
 ];
 
+fn breaks_dash_history(index: usize, parsed: Option<&messages::Event>) -> bool {
+    INPUTS.get(index) == Some(&"modelV2")
+        && !parsed.is_some_and(|event| {
+            event.valid && matches!(&event.payload, messages::Payload::ModelV2(_))
+        })
+}
+
 const OFFSET_BRACKET_MAX_NS: i64 = 200_000;
 const OFFSET_SAMPLE_ATTEMPTS: usize = 3;
 const OFFSET_JUMP_THRESHOLD_NS: u64 = 50_000_000;
@@ -526,7 +533,13 @@ pub fn run() -> crate::Result<()> {
         }
         let mut model = None;
         for message in input.receive(Duration::from_millis(100))? {
-            if let Some(event) = messages::parse(&message.bytes) {
+            let parsed = messages::parse(&message.bytes);
+            // An invalid or malformed model event is a discontinuity, unlike
+            // an ordinary poll with no new model or an intentional rate limit.
+            if breaks_dash_history(message.index, parsed.as_ref()) {
+                daemon.clear_dash_history();
+            }
+            if let Some(event) = parsed {
                 if let Payload::ModelV2(value) = event.payload {
                     model = Some((event.log_mono_time, value));
                 } else {
@@ -557,6 +570,9 @@ pub fn run() -> crate::Result<()> {
                 last_eof_boot = None;
             }
             aux_ready = live;
+        }
+        if !display.ordinary || !aux_ready {
+            daemon.clear_dash_history();
         }
         if !aux_ready {
             continue;
@@ -596,12 +612,14 @@ pub fn run() -> crate::Result<()> {
         // in daemon.step; poll fresh inputs after the blocking exchange.
         let now = monotonic_ns();
         if warmup.observe(model.as_ref(), now) {
+            daemon.clear_dash_history();
             daemon.recogniser.model.reset_warm();
         }
         if camera.is_connected()
             && warmup.due(daemon.recogniser.model.is_warm(), now, daemon.latest.car)
         {
             let result = daemon.recogniser.model.warmup();
+            daemon.clear_dash_history();
             warmup.record(result, monotonic_ns());
             continue;
         }
@@ -621,6 +639,7 @@ pub fn run() -> crate::Result<()> {
             monotonic_ns,
             || clock_ns(ClockId::Boottime),
         ) else {
+            daemon.clear_dash_history();
             continue;
         };
         if !u64::try_from(now)
@@ -628,9 +647,11 @@ pub fn run() -> crate::Result<()> {
             .and_then(|t| t.checked_sub(published))
             .is_some_and(|age| age <= MAX_HOLD_NS as u64)
         {
+            daemon.clear_dash_history();
             continue;
         }
         let Some((frame, kind)) = frames.select(model.frame_id, model.timestamp_eof) else {
+            daemon.clear_dash_history();
             continue;
         };
         let frame_eof_boot = frame.eof;
@@ -638,19 +659,23 @@ pub fn run() -> crate::Result<()> {
             i64::try_from(frame_eof_boot),
             i64::try_from(model.timestamp_eof),
         ) else {
+            daemon.clear_dash_history();
             continue;
         };
         let stamp = eof - offset.value;
         if !(0..MAX_HOLD_NS).contains(&(now - stamp)) {
+            daemon.clear_dash_history();
             continue;
         }
         if matches!(
             check_camera_eof(&mut last_eof_boot, &mut daemon, frame_eof_boot, stamp),
             FrameEofAction::Duplicate
         ) {
+            daemon.clear_dash_history();
             continue;
         }
         let Ok(model_eof) = (model_eof - offset.value).try_into() else {
+            daemon.clear_dash_history();
             continue;
         };
         model.timestamp_eof = model_eof;
@@ -669,6 +694,7 @@ pub fn run() -> crate::Result<()> {
             })
         };
         if drop_reason(now).is_some() {
+            daemon.clear_dash_history();
             continue;
         }
         if pixels.len() != layout.len {
@@ -710,6 +736,7 @@ pub fn run() -> crate::Result<()> {
             }
         }
         if drop_reason(monotonic_ns()).is_some() {
+            daemon.clear_dash_history();
             continue;
         }
         let Some(image) = Nv12::from_buffer(
@@ -719,6 +746,7 @@ pub fn run() -> crate::Result<()> {
             layout.stride,
             layout.uv_offset,
         ) else {
+            daemon.clear_dash_history();
             continue;
         };
         next_sample = sampled_at + MIN_SAMPLE_INTERVAL_NS;
@@ -757,6 +785,21 @@ mod tests {
     use crate::messages::{CarState, ModelV2};
 
     const START: i64 = 10_000_000_000;
+
+    #[test]
+    fn invalid_model_breaks_only_display_history() {
+        let index = INPUTS.iter().position(|name| *name == "modelV2").unwrap();
+        assert!(super::breaks_dash_history(index, None));
+        assert!(!super::breaks_dash_history(index + 1, None));
+        let mut event = crate::messages::Event {
+            log_mono_time: 100,
+            valid: false,
+            payload: crate::messages::Payload::ModelV2(Default::default()),
+        };
+        assert!(super::breaks_dash_history(index, Some(&event)));
+        event.valid = true;
+        assert!(!super::breaks_dash_history(index, Some(&event)));
+    }
 
     fn parked(now: i64) -> Option<(CarState, i64)> {
         Some((

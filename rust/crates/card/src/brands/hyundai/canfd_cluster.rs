@@ -94,6 +94,14 @@ fn apply_lane_markings(data: &mut Values, input: &ClusterInput<'_>) {
         {
             continue;
         }
+        // OEM data can change between the lane packet and this cluster tick.
+        // Never paint a white dash over a newer solid or coloured line.
+        if marking.paint == Paint::White
+            && marking.dashed
+            && !matches!(hud.lane_lines[side], -1 | 0 | 10 | 15)
+        {
+            continue;
+        }
         let value = match marking.paint {
             Paint::Yellow => 4., // Qualified4's yellow-line presentation uses OEM orange.
             Paint::White if hud.ccnc.non_dbc_car => {
