@@ -15,6 +15,11 @@ pub fn internal_session(name: &str) -> bool {
     )
 }
 
+/// Vehicle-control opt-ins that accept exactly 0 or 1. No rounding, and corrupt storage reads as 0.
+pub(crate) fn strict_opt_in(name: &str) -> bool {
+    matches!(name, "TunaRadarGroup1" | "TunaRadarLeadHandoff")
+}
+
 pub(crate) fn group1_choice(value: &Value) -> bool {
     (matches!(value, Value::Integer(_)) && (value.number_eq(0) || value.number_eq(1)))
         || value.text_eq("0")
@@ -130,7 +135,7 @@ impl Backend {
         };
         if let Some(info) = metadata(name) {
             // Match radard's exact byte check, including on corrupt storage.
-            if name == "TunaRadarGroup1" {
+            if strict_opt_in(name) {
                 return self.typed_value(name, false).unwrap_or(Value::integer(0));
             }
             let bytes = params.get(name).ok().flatten().unwrap_or_default();
@@ -323,14 +328,14 @@ impl Backend {
                 _ => value.string()?,
             },
         };
-        if name == "TunaRadarGroup1" {
+        if strict_opt_in(name) {
             if kind != Some(2) || !group1_choice(value) {
-                return Err(Error::Source("Invalid Group 1 setting".into()));
+                return Err(Error::Source(format!("Invalid {name} setting")));
             }
             // A failed rollback must not be acknowledged as a successful write.
             params.put(name, raw.as_bytes())?;
             if params.get(name)?.as_deref() != Some(raw.as_bytes()) {
-                return Err(Error::Source("Group 1 setting verification failed".into()));
+                return Err(Error::Source(format!("{name} setting verification failed")));
             }
             return Ok(());
         }
@@ -380,29 +385,30 @@ mod group1_tests {
         let root = tempfile::tempdir().unwrap();
         let params = Params::open(root.path(), "params").unwrap();
         let mut backend = Backend::native(params, root.path().to_owned());
-        let name = "TunaRadarGroup1";
-        for v in ["1", "0"] {
-            backend.put(name, &Value::parse(v).unwrap(), None).unwrap();
+        for name in ["TunaRadarGroup1", "TunaRadarLeadHandoff"] {
+            for v in ["1", "0"] {
+                backend.put(name, &Value::parse(v).unwrap(), None).unwrap();
+                assert_eq!(
+                    backend.native_params().unwrap().get(name).unwrap().unwrap(),
+                    v.as_bytes()
+                );
+            }
+            for v in ["2", "-1", "0.8", "null", "true", "1.0"] {
+                assert!(backend.put(name, &Value::parse(v).unwrap(), None).is_err());
+            }
             assert_eq!(
                 backend.native_params().unwrap().get(name).unwrap().unwrap(),
-                v.as_bytes()
+                b"0"
             );
-        }
-        for v in ["2", "-1", "0.8", "null", "true", "1.0"] {
-            assert!(backend.put(name, &Value::parse(v).unwrap(), None).is_err());
-        }
-        assert_eq!(
-            backend.native_params().unwrap().get(name).unwrap().unwrap(),
-            b"0"
-        );
-        for raw in ["01", "1\n", "invalid", "2"] {
-            backend
-                .native_params()
-                .unwrap()
-                .put(name, raw.as_bytes())
-                .unwrap();
-            assert!(backend.get(name, &Value::Null).number_eq(0));
-            assert!(backend.typed_value(name, false).unwrap().number_eq(0));
+            for raw in ["01", "1\n", "invalid", "2"] {
+                backend
+                    .native_params()
+                    .unwrap()
+                    .put(name, raw.as_bytes())
+                    .unwrap();
+                assert!(backend.get(name, &Value::Null).number_eq(0));
+                assert!(backend.typed_value(name, false).unwrap().number_eq(0));
+            }
         }
     }
 
@@ -421,13 +427,15 @@ mod group1_tests {
             log: root.path().join("changes.jsonl"),
             baseline: root.path().join("baseline.json"),
         });
-        let values = Value::object([("TunaRadarGroup1", Value::Float(0.8))]);
-        let result = Restore::new(&mut backend, &catalog, &history)
-            .apply(&values, &Value::Null, &Value::text("restore"))
-            .unwrap();
-        let summary = result.get("preview").get("summary");
-        assert!(summary.get("invalid").number_eq(1));
-        assert!(summary.get("selected").number_eq(0));
-        assert!(backend.get("TunaRadarGroup1", &Value::Null).number_eq(0));
+        for name in ["TunaRadarGroup1", "TunaRadarLeadHandoff"] {
+            let values = Value::object([(name, Value::Float(0.8))]);
+            let result = Restore::new(&mut backend, &catalog, &history)
+                .apply(&values, &Value::Null, &Value::text("restore"))
+                .unwrap();
+            let summary = result.get("preview").get("summary");
+            assert!(summary.get("invalid").number_eq(1));
+            assert!(summary.get("selected").number_eq(0));
+            assert!(backend.get(name, &Value::Null).number_eq(0));
+        }
     }
 }

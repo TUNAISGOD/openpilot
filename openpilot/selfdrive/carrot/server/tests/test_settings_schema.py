@@ -482,6 +482,7 @@ def test_carrot_radar_is_fixed_without_mode_or_sensitivity(settings, params):
   assert radar["params"] == [
     "EnableRadarTracks",
     "TunaRadarGroup1",
+    "TunaRadarLeadHandoff",
     "RadarTrackFlip",
     "EnableCornerRadar",
   ]

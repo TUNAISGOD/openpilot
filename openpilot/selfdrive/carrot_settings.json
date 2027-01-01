@@ -570,6 +570,7 @@
           "params": [
             "EnableRadarTracks",
             "TunaRadarGroup1",
+            "TunaRadarLeadHandoff",
             "RadarTrackFlip",
             "EnableCornerRadar"
           ]
@@ -4247,6 +4248,24 @@
       "cgroup": "雷达设置",
       "ctitle": "途胜 NX4 前车识别补偿",
       "cdescr": "关闭时使用原有方式。开启后，在途胜 NX4 Group 1 前雷达模式 1 或 3 下，可为持续跟踪的移动前车补偿一帧丢失数据。上坡时，如果新雷达目标的速度与距离变化不符，且其他传感器未确认该目标，系统会暂时停止将其作为静止前车跟随。这可能延迟对真实前车的制动响应。停车后更改并重启。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "레이더설정",
+      "name": "TunaRadarLeadHandoff",
+      "title": "투싼 NX4 끼어들기 중 기존 앞차 추적 (시험)",
+      "descr": "기본값은 끔입니다. 주차 후 변경하고 재시작하세요. 투싼 NX4 앞차 인식 보완이 켜진 전방 레이더 모드 1·3에서만 작동합니다. 더 빠른 차가 끼어들 때 기존 앞차도 계속 확인되면 두 차량까지의 거리를 함께 반영합니다. 가속과 제동 시점이 바뀌며 재가속이 늦거나 불필요하게 감속할 수 있습니다. 계기판과 화면에 두 번째 앞차가 표시될 수 있습니다.",
+      "egroup": "RADAR",
+      "etitle": "Tucson NX4 cut-in tracking (experimental)",
+      "edescr": "Off by default. Change while parked and restart. Requires Tucson NX4 lead tracking and front radar mode 1 or 3. When a faster vehicle cuts in, the planner also considers the original lead while it remains measured. Acceleration and braking may change. Acceleration may resume late and unnecessary slowing is possible. A second vehicle may appear on the cluster or screen.",
+      "cgroup": "雷达设置",
+      "ctitle": "途胜 NX4 加塞时跟踪原前车（试验）",
+      "cdescr": "默认关闭。请在停车后更改并重启。仅适用于已开启前车识别补偿的途胜 NX4 前雷达模式 1 或 3。较快车辆切入时，若原前车仍有实测数据，规划器将同时参考两车距离。加速与制动时机可能变化，可能出现加速延迟或不必要的减速。仪表或屏幕可能显示第二辆车。",
       "min": 0,
       "max": 1,
       "default": 0,

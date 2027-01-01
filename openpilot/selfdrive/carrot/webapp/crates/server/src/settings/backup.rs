@@ -43,6 +43,9 @@ pub(crate) fn qr(params: &Params) -> Result<BackupQr, ErrorCode> {
 }
 
 fn normalize(field: &BackupField, input: &Value) -> Option<String> {
+    if !super::valid_import(field.name, input) {
+        return None;
+    }
     let text = match input {
         Value::String(text) => text.as_str(),
         Value::Number(n) => &n.to_string(),

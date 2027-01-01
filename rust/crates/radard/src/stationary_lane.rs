@@ -12,7 +12,7 @@ fn valid_line(line: &Position) -> bool {
         && line.x.iter().chain(&line.y).all(|v| v.is_finite())
         && line.x.windows(2).all(|p| p[1] > p[0])
 }
-fn at(line: &Position, x: f64) -> Option<f64> {
+pub(crate) fn at(line: &Position, x: f64) -> Option<f64> {
     if !x.is_finite() || x < *line.x.first()? || x > *line.x.last()? {
         return None;
     }
@@ -44,6 +44,10 @@ impl Lane {
     }
 }
 pub fn confident_ego_lane(model: &Model) -> Option<(Lane, f64)> {
+    ego_lane(model, 0.90)
+}
+
+pub(crate) fn ego_lane(model: &Model, min_probability: f64) -> Option<(Lane, f64)> {
     if model.lane_change_state != "off"
         || !valid_line(&model.position)
         || model.lane_lines.len() < 3
@@ -54,7 +58,7 @@ pub fn confident_ego_lane(model: &Model) -> Option<(Lane, f64)> {
     }
     if !model.lane_probabilities[1..3]
         .iter()
-        .all(|v| v.is_finite() && *v >= 0.90)
+        .all(|v| v.is_finite() && *v >= min_probability)
         || !model.lane_stds[1..3]
             .iter()
             .all(|v| v.is_finite() && (0.0..=0.25).contains(v))

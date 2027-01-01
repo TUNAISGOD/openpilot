@@ -41,6 +41,9 @@ impl BackupField {
     }
 
     fn decode(&self, bytes: &[u8]) -> Option<String> {
+        if self.name == crate::LEAD_HANDOFF {
+            return Some(u8::from(bytes == b"1").to_string());
+        }
         if bytes.is_empty() {
             return None;
         }

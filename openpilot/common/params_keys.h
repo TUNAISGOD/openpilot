@@ -346,6 +346,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"EnableRadarTracks", {PERSISTENT, INT, "0"}},
     {"TunaRadarGroup1", {PERSISTENT, INT, "0"}},
+    {"TunaRadarLeadHandoff", {PERSISTENT, INT, "0"}},
     {"RadarTrackFlip", {PERSISTENT, BOOL, "0"}},
     {"RadarLatFactor", {PERSISTENT, INT, "0"}},
     {"EnableCornerRadar", {PERSISTENT, INT, "0"}},

@@ -162,6 +162,10 @@ impl Params {
             return Err(ReadError::Malformed);
         }
         let tag = storage::version(&meta, &bytes);
+        if name == crate::LEAD_HANDOFF {
+            // Preserve the raw version while preventing range clamping from enabling a profile.
+            return Ok((u8::from(bytes == b"1").to_string(), tag));
+        }
         let text = String::from_utf8(bytes).map_err(|_| ReadError::Malformed)?;
         if !valid_setting_text(&text) {
             return Err(ReadError::Malformed);
@@ -172,6 +176,9 @@ impl Params {
     /// Callers select keys from the settings catalog. Never substitute a catalog default.
     pub fn setting_int(&self, name: &str) -> Result<i64, ReadError> {
         let bytes = self.value(name, MAX_SETTING_INT)?;
+        if name == crate::LEAD_HANDOFF {
+            return Ok(i64::from(bytes == b"1"));
+        }
         std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| text.trim().parse().ok())

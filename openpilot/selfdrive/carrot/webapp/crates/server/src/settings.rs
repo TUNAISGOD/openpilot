@@ -309,6 +309,14 @@ fn observed(name: &str, spec: &SettingSpec, levels: u8, raw: String) -> Option<S
     valid_setting(spec, &value).then_some(value)
 }
 
+/// Validate the opt-in before legacy importers trim or coerce strings and booleans.
+#[cfg(unix)]
+fn valid_import(name: &str, raw: &serde_json::Value) -> bool {
+    name != carrot_platform::LEAD_HANDOFF
+        || matches!(raw.as_i64(), Some(0 | 1))
+        || matches!(raw.as_str(), Some("0" | "1"))
+}
+
 #[cfg(unix)]
 pub(crate) fn valid_setting(spec: &SettingSpec, value: &SettingValue) -> bool {
     match (&spec.default, value) {

@@ -167,6 +167,23 @@ test("Tucson camera passage is a single opt-in switch in Driving > Speed Camera"
   }
 });
 
+test("Tucson cut-in tracking requires an independent opt-in under Vehicle > Radar", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../carrot_settings.json", import.meta.url), "utf8"));
+  const radar = catalog.menu.find((m) => m.id === "VEHICLE").groups.find((g) => g.id === "VEH_RADAR");
+  const key = "TunaRadarLeadHandoff";
+  assert.equal(radar.params.filter((name) => name === key).length, 1);
+  assert.equal(radar.params.indexOf(key), radar.params.indexOf("TunaRadarGroup1") + 1);
+  const settings = catalog.params.filter((p) => p.name === key);
+  assert.equal(settings.length, 1);
+  const setting = settings[0];
+  assert.deepEqual([setting.min, setting.max, setting.default, setting.unit, setting.risk], [0, 1, 0, 1, "high"]);
+  for (const prefix of ["", "e", "c"]) {
+    const label = setting[prefix + "title"];
+    assert.ok(label && setting[prefix + "descr"]);
+    assert.equal(build(setting.control, { label }).toggleInput.type, "checkbox");
+  }
+});
+
 test("Tucson Group 1 renders a single opt-in switch in Vehicle > Radar", () => {
   const catalog = JSON.parse(readFileSync(new URL("../../../carrot_settings.json", import.meta.url), "utf8"));
   const radar = catalog.menu.find((m) => m.id === "VEHICLE").groups.find((g) => g.id === "VEH_RADAR");

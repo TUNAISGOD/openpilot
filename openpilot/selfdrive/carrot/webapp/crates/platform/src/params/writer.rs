@@ -50,7 +50,10 @@ impl SettingsWriter {
 }
 
 fn validate(key: &str, value: &str) -> Result<(), WriteError> {
-    if !valid_key(key) || key == "DriverMonitoringEnabled" {
+    if !valid_key(key)
+        || key == "DriverMonitoringEnabled"
+        || (key == crate::LEAD_HANDOFF && !matches!(value, "0" | "1"))
+    {
         return Err(WriteError::Forbidden);
     }
     let size = value.len() as u64;

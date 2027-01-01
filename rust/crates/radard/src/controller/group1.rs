@@ -1,5 +1,7 @@
 //! Opt-in NX4 Group 1 moving-lead continuity and uphill stopping-hold check.
 //! The experimental #648 stationary blocker stays in the offline matcher.
+mod handoff;
+pub use handoff::Handoff;
 mod uphill;
 use super::{Controller, Input, Output};
 use crate::{
@@ -96,6 +98,7 @@ impl Lead {
 
 #[derive(Default)]
 pub struct Group1 {
+    former: Option<handoff::Track>,
     lead: Option<Lead>,
     uphill: Option<uphill::Track>,
     pub filled: bool,

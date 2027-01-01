@@ -17,6 +17,7 @@ pub fn options() -> state::Options {
 }
 
 pub struct Radar {
+    pub handoff_enabled: bool,
     pub controller: Controller,
     pub group1: Option<crate::controller::group1::Group1>,
 }
@@ -25,6 +26,7 @@ impl Radar {
         Self {
             controller: Controller::new(options),
             group1: None,
+            handoff_enabled: false,
         }
     }
     pub fn process(&mut self, state: &State, now: u64) -> Result<Option<Vec<u8>>, Error> {
@@ -47,7 +49,24 @@ impl Radar {
                     .get_valid()
                     .then(|| f64::from(orientation.get_y()))
             });
-            gate.update_with_pitch(&mut self.controller, &input, sample, pitch)?
+            let mut output = gate.update_with_pitch(&mut self.controller, &input, sample, pitch)?;
+            if self.handoff_enabled && self.controller.motion_sensor != "corner" {
+                let car = views.car()?;
+                let distance = car.get_vehicle_navi_junction_distance();
+                let clear = !(car.get_left_blinker()
+                    || car.get_right_blinker()
+                    || car.get_steering_pressed()
+                    || car.get_gas_pressed()
+                    || car.get_brake_pressed()
+                    || !car
+                        .get_button_events()
+                        .is_ok_and(|events| events.is_empty())
+                    || car.get_vehicle_navi_curve_is_ramp()
+                    || matches!(car.get_vehicle_navi_junction_type(), 1 | 2)
+                        && (!distance.is_finite() || distance <= 500.));
+                gate.handoff(&input, sample, clear, &mut output);
+            }
+            output
         } else {
             self.controller.update(&input)?
         };

@@ -348,7 +348,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 |---|---|---|
 | 현대·기아 | `HyundaiCameraSCC`, `IsLdwsCar`, `HapticFeedbackWhenSpeedCamera` | SCC 연결 방식, LDWS 차량과 카메라 구간 햅틱 |
 | CANFD·HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncCenterLine`, `CcncTrafficBackground`, `CanfdBvmView`, `CanfdBvmAltTime`, `CanfdBvmReverse` | HDA2 차량, 계기판 직접 송신, 차로변경 깜빡이 자동, CAN FD 디버그·HDP 기능과 CCNC 계기판 표시 옵션, 계기판 사각지대 카메라 표시 |
-| 레이더 | `EnableRadarTracks`, `RadarTrackFlip`, `EnableCornerRadar`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity` | SCC·전방 레이더(지원되는 Bosch passive 수신 포함), 전방 트랙 좌우 보정, 코너 레이더와 당근레이더 처리·컷인 감도 |
+| 레이더 | `EnableRadarTracks`, `TunaRadarGroup1`, `TunaRadarLeadHandoff`, `RadarTrackFlip`, `EnableCornerRadar`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity` | SCC·전방 레이더(지원되는 Bosch passive 수신 포함), 전방 트랙 좌우 보정, 코너 레이더와 당근레이더 처리·컷인 감도 |
 | 운전자 모니터링 | `DriverMonitoringEnabled`(검색 전용), `DriverMonitoringMode`, `CarrotVisionEnabled`, `MuteDoor`, `MuteSeatbelt` | 운전자 모니터링과 일부 차량 경고음 처리 |
 | 차량 보조 | `MaxAngleFrames`, `SpeedFromPCM` | 최대 조향각 관련 프레임과 순정 SCC 속도 제어 방식 |
 | 기기 하드웨어 | `CommaPedalEnabled`, `HardwareC3xLite` | ACC 미장착 차량의 Comma Pedal 허용 설정, C3X Lite 하드웨어 구성 |
@@ -398,6 +398,10 @@ Panda/SPAS의 BT 단발 요청은 정상 입력에서 실제 램프의 켜짐·�
 차량마다 결과가 다릅니다. 같은 방식으로 팰리세이드는 바깥 램프가 켜졌고, K5 DL3는 계기판과 후측방 표시만 켜졌습니다. 먼저 **일반 CAN 깜박이 P단 시험**(`ClassicCgwBlinkerTest`)을 쓰세요. P단 정차, 크루즈 해제, 순정 깜박이 꺼짐 상태에서 3초 보내고 0으로 돌아갑니다. 1 왼쪽 / 2 오른쪽은 CGW1만, 3 왼쪽 / 4 오른쪽은 CGW1과 `0x5B6`을 함께, 5 왼쪽 / 6 오른쪽은 `0x5B6`만 보냅니다. 3~6은 K5 DL3 바깥 램프 시험용이며 순정 `0x5B6`이 보이는 차량에서만 시작하고, Panda도 정차·크루즈 해제 상태에서만 허용합니다. 차 밖에서 바깥 램프가 점멸하는지 확인하고, 계기판만 켜지면 그 값으로는 지원되지 않습니다. 결과는 [깜빡이 제어 장치](indicator-adapters.md#classic-cgw1)의 표에 정리합니다.
 
 `CcncCenterLine`(CCNC 계기판 초록 중앙선)은 기본값 `0`(끔)입니다. 투싼 4세대(ccNC)에서 `CcncClusterDisplay=1`일 때 `1`로 켜면 조향 보조가 활성화된 동안 계기판 차로 가운데에 초록 선을 요청합니다. 크루즈 정차 중 조향 아이콘이 유지될 때도 중앙선을 요청합니다. 표시만 바꾸며 조향·가감속에는 영향이 없습니다.
+
+**투싼 NX4 끼어들기 중 기존 앞차 추적 (시험)** (`TunaRadarLeadHandoff`)
+
+기본값은 끔입니다. 주차 후 변경하고 재시작하세요. 투싼 NX4 앞차 인식 보완이 켜진 전방 레이더 모드 1·3에서만 작동합니다. 더 빠른 차가 끼어들 때 기존 앞차도 계속 확인되면 두 차량까지의 거리를 함께 반영합니다. 가속과 제동 시점이 바뀌며 재가속이 늦거나 불필요하게 감속할 수 있습니다. 계기판과 화면에 두 번째 앞차가 표시될 수 있습니다.
 
 `RadarTrackFlip`은 `0: 정상`(기본값), `1: 좌우 반전`입니다. 전방 레이더 트랙의 좌우 위치·횡속도를 함께 반전하여 선행차 선택과 표시에 적용하며 SCC·코너·비전은 그대로 유지합니다. 차종별 자동 반전은 없고, 실제 좌우 불일치가 확인된 차량에서만 사용합니다. 변경 후 재시동 또는 재부팅하면 다음 OnRoad 시작부터 적용됩니다. [레이더 좌우 반전](radar.md#radar-track-flip)을 참고하세요.
 

@@ -68,7 +68,13 @@ fn targets(data: &SettingsSnapshot, current: &Values, profile: Option<&store::Pr
             let spec = &data.items[key].spec;
             let value = match profile {
                 None => spec.default.clone(),
-                Some(p) => legacy_value(p.values.get(key)?, spec)?,
+                Some(p) => {
+                    let raw = p.values.get(key)?;
+                    if !super::valid_import(key, raw) {
+                        return None;
+                    }
+                    legacy_value(raw, spec)?
+                }
             };
             Some((key.clone(), value))
         })

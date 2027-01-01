@@ -11,6 +11,8 @@ pub mod dashcam;
 pub mod models;
 pub mod navigation;
 mod params;
+/// An integer in the catalog, but radard only opts in on the exact byte 1.
+pub const LEAD_HANDOFF: &str = "TunaRadarLeadHandoff";
 pub use params::power;
 pub mod sound;
 pub use params::{

@@ -88,6 +88,10 @@ pub fn run(frames: Option<u64>) -> Result<(), Error> {
             .unwrap_or(false)
             .then(Default::default);
     }
+    // Read once at startup, like Group 1. Never enable on missing or malformed data.
+    radar.handoff_enabled = radar.group1.is_some()
+        && raw(&params, "TunaRadarLeadHandoff")
+            .is_ok_and(|value| crate::controller::group1::requested(&value));
     let mut diagnostics = RuntimeDiagnostics::new("radard", 1.);
     let mut count = 0u64;
     while !stop.load(Ordering::SeqCst) {
