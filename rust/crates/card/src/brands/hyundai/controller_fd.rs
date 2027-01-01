@@ -172,6 +172,7 @@ pub fn messages(
                 super::parameters::setting_int(&state.settings, "CcncClusterDisplay")? > 0,
                 super::parameters::setting_int(&state.settings, "CcncTrafficBackground")? > 0,
                 super::parameters::setting_int(&state.settings, "CcncHdpIcon")? > 0,
+                super::parameters::setting_int(&state.settings, "CcncCenterLine")? == 1,
             );
             if c.ccnc_keys.0 {
                 // Only a displayed distance: an unreadable value keeps its default.

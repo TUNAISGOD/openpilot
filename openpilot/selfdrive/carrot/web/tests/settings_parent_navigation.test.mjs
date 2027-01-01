@@ -207,6 +207,7 @@ test("CCNC experiment menu renders five independent switches", () => {
   assert.deepEqual(group.params, [
     "CcncClusterDisplay",
     "CcncHdpIcon",
+    "CcncCenterLine",
     "CcncTrafficBackground",
     "CcncLaneMarkingDisplay",
     "CcncAutoLaneChangeBlock",

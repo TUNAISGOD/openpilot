@@ -145,7 +145,17 @@ pub fn hud(data: &mut Values, i: &HudInput, display: &mut CcncDisplay) -> Result
                     )
                 }),
             ),
-            ("CENTERLINE", if i.hda_mode > 0. { 1. } else { 0. }),
+            (
+                "CENTERLINE",
+                // The stock HDA never engages under openpilot's own cruise.
+                if i.hda_mode > 0.
+                    || (ccnc.display && ccnc.center_line && ccnc.center_line_car && lat_icon)
+                {
+                    1.
+                } else {
+                    0.
+                },
+            ),
             (
                 "CAR_CIRCLE",
                 if hdp {
@@ -459,6 +469,51 @@ mod tests {
         assert_eq!(render(&mut display, &i, &[])["ALERTS_3"], 8.);
         i.frame = 205;
         assert_eq!(render(&mut display, &i, &[])["ALERTS_3"], 0.);
+    }
+
+    #[test]
+    fn tucson_center_line_shows_with_the_green_steering_icon_when_switched_on() {
+        let shown = |candidate, switches: (bool, bool), change: fn(&mut HudInput)| {
+            let mut i = input(candidate);
+            (i.ccnc.display, i.ccnc.center_line) = switches;
+            change(&mut i);
+            // The result never depends on what the camera sent.
+            let [from_shown, from_hidden] = [1., 0.].map(|stock| {
+                let stock = [("CENTERLINE", stock)];
+                let data = render(&mut CcncDisplay::default(), &i, &stock);
+                (data["CENTERLINE"], data["LFA_ICON"])
+            });
+            assert_eq!(from_shown, from_hidden);
+            from_shown
+        };
+        let steering: fn(&mut HudInput) = |i| i.active = true;
+        let tucson = "HYUNDAI_TUCSON_4TH_GEN";
+        let on = (true, true);
+        assert!(!CcncInput::for_car(tucson).center_line);
+        assert_eq!(shown(tucson, on, steering), (1., 2.));
+        // Steering pauses at standstill: the icon and the line stay.
+        assert_eq!(
+            shown(tucson, on, |i| {
+                i.enabled = true;
+                i.lat_enabled = true;
+                i.standstill = true;
+            }),
+            (1., 2.)
+        );
+        // Ready but not steering, and cruise without steering.
+        assert_eq!(shown(tucson, on, |i| i.lat_enabled = true), (0., 1.));
+        assert_eq!(shown(tucson, on, |i| i.enabled = true), (0., 0.));
+        // Hidden with either setting off and on other cars.
+        for switches in [(true, false), (false, true), (false, false)] {
+            assert_eq!(shown(tucson, switches, steering), (0., 2.));
+        }
+        assert_eq!(shown("KIA_EV4", on, steering), (0., 2.));
+        // The stock HDA's line stays as it was.
+        for candidate in [tucson, "KIA_EV4"] {
+            for switches in [(false, false), (true, false), on] {
+                assert_eq!(shown(candidate, switches, |i| i.hda_mode = 2.), (1., 0.));
+            }
+        }
     }
 
     #[test]

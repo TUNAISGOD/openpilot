@@ -47,6 +47,7 @@ struct Case {
     gear: GearShifter,
     enabled: bool,
     main: bool,
+    steering: bool,
     /// Two cars ahead, one on the left from radar.
     leads: bool,
     /// Radar y of the first of them (left positive).
@@ -78,6 +79,7 @@ const DRIVING: Case = Case {
     gear: GearShifter::Drive,
     enabled: false,
     main: false,
+    steering: false,
     leads: true,
     lead_y: 0.,
     v_ego: 20.,
@@ -209,6 +211,7 @@ fn run_with_plan(case: Case, desired: fn(u32) -> f32) -> (Values, Values, Vec<Fr
     let mut cc = control.init_root::<car_control::Builder<'_>>();
     cc.set_enabled(case.enabled);
     cc.set_long_active(case.enabled);
+    cc.set_lat_active(case.steering);
     cc.reborrow()
         .init_hud_control()
         .set_lead_distance_bars(case.bars.try_into().unwrap());
@@ -368,6 +371,42 @@ fn a_radar_angle_error_does_not_move_the_car_ahead_sideways() {
             assert!((scc["ACC_ObjDist"] - 30.).abs() < 1e-6);
             // The gap, speed and acceleration fields do not depend on it.
             assert_eq!(first.get_or_insert_with(|| scc.clone()), &scc, "{lead_y}");
+        }
+    }
+}
+
+#[test]
+fn the_center_line_switch_changes_only_the_center_line() {
+    let with = |display, line: Option<&'static str>, steering| {
+        let mut settings = vec![("HyundaiCameraSCC", "2"), ("CcncClusterDisplay", display)];
+        settings.extend(line.map(|line| ("CcncCenterLine", line)));
+        run(Case {
+            settings: Vec::leak(settings),
+            enabled: true,
+            main: true,
+            steering,
+            ..DRIVING
+        })
+    };
+    for display in ["0", "1"] {
+        for steering in [false, true] {
+            let (hud, cars, other) = with(display, None, steering);
+            assert_eq!(hud["CENTERLINE"], 0., "off unless chosen");
+            let other = bytes(other);
+            for line in ["0", "1", "2"] {
+                let (now, now_cars, now_other) = with(display, Some(line), steering);
+                let shown = steering && (display, line) == ("1", "1");
+                let mut names = changed(&hud, &now);
+                names.sort();
+                let expected: &[&str] = if shown {
+                    &["CENTERLINE", "CHECKSUM"]
+                } else {
+                    &[]
+                };
+                assert_eq!(names, expected, "display={display} line={line}");
+                assert_eq!(now["CENTERLINE"], f64::from(u8::from(shown)));
+                assert_eq!((&cars, &other), (&now_cars, &bytes(now_other)));
+            }
         }
     }
 }

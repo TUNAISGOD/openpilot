@@ -7,13 +7,13 @@ use openpilot_ui_core::follow_gap::GapSettings;
 
 pub fn input(
     input: (car_control::Reader<'_>, &State, &Model),
-    context: (&Settings, &Command, u32, i32, (bool, bool, bool)),
+    context: (&Settings, &Command, u32, i32, (bool, bool, bool, bool)),
     follow_gap: &GapSettings,
     monotonic_ns: u64,
 ) -> Result<HudInput, Error> {
     let (cc, state, model) = input;
-    let (settings, command, frame, lane_check, (cluster_display, traffic_background, hdp_icon)) =
-        context;
+    let (settings, command, frame, lane_check, ccnc_keys) = context;
+    let (cluster_display, traffic_background, hdp_icon, center_line) = ccnc_keys;
     let candidate = state.config.candidate.as_str();
     let cs = state.out.get_root_as_reader::<car_state::Reader<'_>>()?;
     let hud = cc.get_hud_control()?;
@@ -58,6 +58,7 @@ pub fn input(
         ccnc: super::ccnc_display::CcncInput {
             display: cluster_display,
             hdp_icon,
+            center_line,
             traffic_background,
             traffic_state: hud.get_traffic_state(),
             now_s: std::time::Duration::from_nanos(monotonic_ns).as_secs_f64(),

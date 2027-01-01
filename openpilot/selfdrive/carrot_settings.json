@@ -470,6 +470,7 @@
           "params": [
             "CcncClusterDisplay",
             "CcncHdpIcon",
+            "CcncCenterLine",
             "CcncTrafficBackground",
             "CcncLaneMarkingDisplay",
             "CcncAutoLaneChangeBlock",
@@ -2667,6 +2668,23 @@
       "min": 0,
       "max": 1,
       "default": 1,
+      "unit": 1,
+      "control": "toggle"
+    },
+    {
+      "group": "시작",
+      "name": "CcncCenterLine",
+      "title": "CCNC 계기판 초록 중앙선",
+      "descr": "0: 끔(기본), 1: 켬. 「CCNC 계기판 순정형 표시」가 켜져 있을 때, 오픈파일럿이 조향 중이면 계기판 차로 가운데에 순정 차로유지보조처럼 초록 선을 표시하도록 요청합니다. 크루즈 정차 중에도 조향 아이콘이 유지되면 중앙선을 계속 요청합니다. 좌우 차선의 점선·색상과 차로 강조 색은 바뀌지 않으며, 강조 색과 겹치면 덜 보일 수 있습니다. 표시만 바꾸고 조향·가감속에는 영향이 없습니다. 지원 차종: 투싼 4세대(ccNC). 약 1초 안에 반영됩니다.",
+      "egroup": "START",
+      "etitle": "CCNC cluster green center line",
+      "edescr": "0: Off (default), 1: On. With CCNC cluster stock-style display on, asks the cluster to draw the green line in the middle of the lane while openpilot steers, as the stock lane following assist does. The request continues at a cruise stop if the steering icon stays active. Dashed lines, lane colors and lane highlighting stay the same. The highlight can make the line harder to see. This display setting does not affect steering or speed control. Supported on Tucson 4th Gen (ccNC). Takes effect within about 1 s.",
+      "cgroup": "启动设置",
+      "ctitle": "CCNC 仪表绿色中心线",
+      "cdescr": "0: 关闭(默认), 1: 开启。开启「CCNC 仪表原厂式显示」时，openpilot 转向期间请求仪表像原厂车道跟随辅助一样在车道中央显示绿色线。巡航停车时，如果转向图标保持启用，仍会请求显示中央线。左右车道线的虚线、颜色和车道高亮不变。与高亮重叠时可能不明显。仅改变显示，不影响转向和加减速。适用于途胜 4代(ccNC)。约1秒内生效。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
       "unit": 1,
       "control": "toggle"
     },

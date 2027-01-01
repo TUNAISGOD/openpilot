@@ -103,6 +103,8 @@ fn lane_highlight(lat_hud: u8) -> Option<f64> {
 pub struct CcncInput {
     pub display: bool,
     pub hdp_icon: bool,
+    /// CcncCenterLine.
+    pub center_line: bool,
     pub traffic_background: bool,
     pub traffic_state: i16,
     /// Only consumed by the 0x161 display frame.
@@ -118,6 +120,8 @@ pub struct CcncInput {
     pub gap_popup_without_hdp: bool,
     /// Draw the car ahead as steadily as the camera, which always sends FF_LATERAL 0.
     pub steady_front: bool,
+    /// Cars whose camera draws the green center line for its own LFA.
+    pub center_line_car: bool,
 }
 
 impl CcncInput {
@@ -127,6 +131,7 @@ impl CcncInput {
             lane_wip_car: lane_wip_car(candidate),
             gap_popup_without_hdp: candidate == TUCSON_NX4,
             steady_front: candidate == TUCSON_NX4,
+            center_line_car: candidate == TUCSON_NX4,
             ..Self::default()
         }
     }

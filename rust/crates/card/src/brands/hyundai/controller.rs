@@ -33,8 +33,9 @@ pub struct Controller {
     pub(super) bvm_sync: Option<super::bvm::ReverseSync>,
     /// carrot `create_ccnc_messages` state (PR580: camera sync, CCNC display).
     pub cluster: super::canfd_cluster::ClusterState,
-    /// CcncClusterDisplay / CcncTrafficBackground / CcncHdpIcon, read every second.
-    pub ccnc_keys: (bool, bool, bool),
+    /// CcncClusterDisplay / CcncTrafficBackground / CcncHdpIcon / CcncCenterLine,
+    /// read every second.
+    pub ccnc_keys: (bool, bool, bool, bool),
     /// The target ring's gap, read every second while CcncClusterDisplay is on.
     pub follow_gap: openpilot_ui_core::follow_gap::GapSettings,
     /// CcncFrontRadarSide, read every second.
@@ -78,7 +79,7 @@ impl Controller {
                 state.config.bus.ecan,
             ),
             cluster: super::canfd_cluster::ClusterState::default(),
-            ccnc_keys: (false, false, true),
+            ccnc_keys: (false, false, true, false),
             follow_gap: Default::default(),
             front_radar_side: 0,
             hda1_map_display: false,
