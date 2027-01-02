@@ -583,6 +583,7 @@ window.CarrotTranslations.register("en", {
     drive_mapbox_tiles: "Map data is unavailable. Check your Mapbox key and internet connection.",
     drive_mapbox_instruction: "Waiting for current route instructions.",
     drive_mapbox_route_position: "The current position is away from the route.",
+    drive_mapbox_route_recheck: "Stopped · awaiting confirmation",
     drive_mapbox_route_match: "Matching stock navigation guidance to nearby roads.",
     drive_mapbox_route_recalculating: "Recalculating route",
     drive_mapbox_slow: "Loading map data.",

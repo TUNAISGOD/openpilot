@@ -72,8 +72,24 @@ pub(crate) fn update(out: &mut UiSnapshot, frame: &Frame, extra: &TunaWatch) {
     tuna.stock_turn = man.stock_atc_turn && !man.external_route_active && man.turn > 0;
     // 지도를 쓰는 모델이 도는 동안만 있다. 안내 중인데 지도가 없으면 고장이다.
     let guided = man.goal_distance > 0;
+    let now = frame.link.now_ns();
+    let model = &frame.msg.model;
+    let fresh = frame.fresh(S::ModelV2, 0.15);
     tuna.noo = frame.inputs.files.noo.map(|map| match map {
-        NooMap::Live => NooState::Active,
+        NooMap::Model { connection, until }
+            if fresh
+                && now < until
+                && model.noo_used
+                && model.noo_until.checked_sub(now).is_some_and(|t| (1..=500_000_000).contains(&t))
+                && model.session == Some((crate::decode::Profile::Noo, connection))
+                && frame.msg.car.carrot_connection == connection
+                && frame.fresh(S::CarState, 0.15) =>
+        {
+            NooState::Active
+        }
+        NooMap::Stock { until } if fresh && now < until && !model.noo_used => NooState::Stock,
+        NooMap::Released | NooMap::Model { .. } => NooState::Released,
+        NooMap::Stock { .. } | NooMap::Live => NooState::Waiting,
         NooMap::Unrouted if !guided => NooState::Waiting,
         NooMap::Unrouted | NooMap::Missing => NooState::NoMap,
     });

@@ -431,6 +431,21 @@ impl MapRenderer {
         position: Position,
         exit: crate::stock_route::Exit,
     ) -> Result<Result<crate::stock_route::ControlRoute, MatchFailure>, Error> {
+        self.observe_stock_control(source, position, exit, None)
+    }
+
+    /// The optional comparison is only a DisplayPath. It cannot replace
+    /// the ControlRoute or acquire a junction in the speed tracker.
+    pub fn observe_stock_control(
+        &mut self,
+        source: &mut dyn TileSource,
+        position: Position,
+        exit: crate::stock_route::Exit,
+        diagnostic: Option<(
+            &mut crate::stock_route::MatchTrace,
+            &mut Option<crate::stock_route::DisplayPath>,
+        )>,
+    ) -> Result<Result<crate::stock_route::ControlRoute, MatchFailure>, Error> {
         // Require full coverage across the turn and the competing-junction
         // window. Missing distant ramp tiles must not invalidate that proof,
         // and a partial outer graph is never used to infer a merge.
@@ -439,11 +454,16 @@ impl MapRenderer {
         let Some(roads) = self.stock_edges(source, position, area, false)? else {
             return Ok(Err(MatchFailure::TileCoverage));
         };
-        let mut route =
-            match crate::stock_route::synthesize(position, exit, roads.into_iter(), radius) {
-                Ok(route) => route,
-                Err(failure) => return Ok(Err(failure)),
-            };
+        let mut route = match crate::stock_route::synthesize(
+            position,
+            exit,
+            roads.into_iter(),
+            radius,
+            diagnostic,
+        ) {
+            Ok(route) => route,
+            Err(failure) => return Ok(Err(failure)),
+        };
         if route.ramp.is_some() && route.merge_index.is_none() {
             if let Some(fork) = route.path.turn {
                 match self.extend_stock_control(source, position, exit, fork) {
@@ -472,21 +492,25 @@ impl MapRenderer {
         let Some(roads) = self.stock_edges(source, position, area, false)? else {
             return Ok(Err(MatchFailure::TileCoverage));
         };
-        Ok(
-            crate::stock_route::synthesize(position, exit, roads.into_iter(), exit.graph_radius())
-                .and_then(|route| {
-                    if route.ramp.is_some()
-                        && route
-                            .path
-                            .turn
-                            .is_some_and(|p| (p[0] - fork[0]).hypot(p[1] - fork[1]) < 1e-6)
-                    {
-                        Ok(route)
-                    } else {
-                        Err(MatchFailure::BranchMismatch)
-                    }
-                }),
+        Ok(crate::stock_route::synthesize(
+            position,
+            exit,
+            roads.into_iter(),
+            exit.graph_radius(),
+            None,
         )
+        .and_then(|route| {
+            if route.ramp.is_some()
+                && route
+                    .path
+                    .turn
+                    .is_some_and(|p| (p[0] - fork[0]).hypot(p[1] - fork[1]) < 1e-6)
+            {
+                Ok(route)
+            } else {
+                Err(MatchFailure::BranchMismatch)
+            }
+        }))
     }
 
     pub fn stock_display_path(
@@ -898,6 +922,23 @@ mod tests {
         fn tile(&mut self, _: u8, _: u64, _: u64) -> Result<Option<Vec<u8>>, Error> {
             Ok(Some(Vec::new()))
         }
+    }
+
+    #[test]
+    fn missing_city_tile_cannot_launch_a_short_fork_probe() {
+        let mut trace = crate::stock_route::MatchTrace::default();
+        let mut trial = None;
+        let exit = crate::stock_route::Exit::city_turn(2, 100.).unwrap();
+        let pos = Position {
+            longitude: 0.,
+            latitude: 0.,
+            bearing: 0.,
+        };
+        let result = MapRenderer::default()
+            .observe_stock_control(&mut Empty, pos, exit, Some((&mut trace, &mut trial)))
+            .unwrap();
+        assert_eq!(result.err(), Some(MatchFailure::TileCoverage));
+        assert!(trial.is_none() && trace.short_matched.is_none());
     }
 
     #[test]

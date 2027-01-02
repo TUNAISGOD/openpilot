@@ -79,6 +79,8 @@ pub(crate) struct Model {
     pub generation: String,
     /// 확인된 연결의 정책과 번호
     pub session: Option<(Profile, u64)>,
+    pub noo_used: bool,
+    pub noo_until: u64,
     /// 제어가 요청한 당근 구간을 모델이 되돌려 적은 것
     pub section: u8,
 }
@@ -113,8 +115,15 @@ impl Model {
         self.steer_override = highest(soon.get_steer_override_probs()?);
         let action = m.get_action()?;
         self.session = session(m)?;
+        self.noo_used = action.get_noo_map_used();
+        self.noo_until = if self.noo_used && action.get_noo_guidance_key() != 0 {
+            action.get_noo_expires_mono_time()
+        } else {
+            0
+        };
         self.section = action.get_parallax_section();
-        self.parallax_steers = self.session.is_some() && !m.get_parallax_head()?.is_empty()
+        self.parallax_steers = self.session.is_some()
+            && !m.get_parallax_head()?.is_empty()
             && uses_steering(action.get_parallax_mode(), action.get_parallax_section());
         let frame = m.get_jetlink()?;
         let by_jetson = frame.get_source() == Ok(crate::log_capnp::jetlink_frame_status::Source::Jetlink);

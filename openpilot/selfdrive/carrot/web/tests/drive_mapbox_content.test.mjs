@@ -246,3 +246,16 @@ test("replay loads Vision on demand and restores the Navi and Mapbox live layout
   ]);
   runtime.destroy();
 });
+
+test("stopped recheck clears the old raster and reports the dedicated status", async () => {
+  const h = harness();
+  h.content.activate();
+  h.requests[0].resolve(response(200, "ready"));
+  await settle();
+  h.tick();
+  h.requests[1].resolve(response(204, "route_recheck"));
+  await settle();
+  assert.equal(h.image.hidden, true);
+  assert.equal(h.status.textContent, "drive_mapbox_route_recheck");
+  h.content.destroy();
+});

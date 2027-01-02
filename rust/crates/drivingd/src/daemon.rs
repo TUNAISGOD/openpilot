@@ -1,6 +1,6 @@
 use crate::{process, standby, Options};
 use openpilot_cereal::{car_capnp::car_params, custom_capnp::carrot_man, log_capnp::event};
-use openpilot_desire::{command::CommandReader, helper::DesireHelper};
+use openpilot_desire::{command::CommandReader, helper::DesireHelper, types::RemoteLaneBlock};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
@@ -786,6 +786,8 @@ pub fn run(
             };
             let previous_action = state.previous_action;
             external.trace_build_begin(start);
+            let alc_block =
+                bus::ccnc_alc_block(&subscribers.state, now).unwrap_or([RemoteLaneBlock::None; 2]);
             let mut messages = publication.build(
                 &mut state,
                 Output {
@@ -830,8 +832,7 @@ pub fn run(
                         support.kick_no_lever,
                         desire_now,
                     )?,
-                    alc_block: bus::ccnc_alc_block(&subscribers.state, now)
-                        .unwrap_or([openpilot_desire::types::RemoteLaneBlock::None; 2]),
+                    alc_block,
                 },
                 || config.clone().unwrap_or_default(),
                 |allowed| commands.read(allowed, process::monotonic()),
@@ -978,6 +979,7 @@ pub fn run(
                 out.map_lanes[0],
                 model_valid && subscribers.state.topic("carState")?.fresh(desire_now, 0.25),
                 now,
+                alc_block[0] == RemoteLaneBlock::Yellow,
             );
             publishers.send(
                 "nooAux",

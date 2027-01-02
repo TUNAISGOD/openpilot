@@ -833,7 +833,7 @@ mod tests {
                 let [x, y, right, base, _] = draw.ink[label];
                 assert!(x > l && y > t && right < r && base < b);
                 let mut noo = NooHud::default();
-                noo.state = Some(openpilot_mapsd::noo::State::Active);
+                noo.state = Some(openpilot_mapsd::noo::Badge::Model);
                 noo.paint(&mut draw, hud, Some(badge), false, Some(bottom))?;
                 let mut boxes = vec![
                     // Clipped envelope of the 100x50 lane icon and the

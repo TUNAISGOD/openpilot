@@ -2,6 +2,57 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { driveLayoutCopy } from '../apps/web/src/shared/lib/drive-copy/index.ts';
 
+// The demo has no live stream. Exercise the loaded drive styles with all three touch targets.
+export async function checkRoadControls(page) {
+  const measurements = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed; visibility:hidden; inset:0; pointer-events:none';
+    host.innerHTML = `<div class="drive-workspace__slot" data-slot="area1">
+      <div class="device-pane" style="position:absolute; inset:0">
+        <div class="drive-road__controls">
+          ${'<button class="cw-icon-btn cw-icon-btn--floating"></button>'.repeat(3)}
+        </div>
+      </div>
+    </div>`;
+    document.body.append(host);
+    try {
+      const slot = host.firstElementChild;
+      const controls = slot.querySelector('.drive-road__controls');
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      return [[960, 36], [480, 24], [480, 23], [400, 16], [400, 15], [320, 12], [154, 12], [153, 12], [132, 12], [120, 12]]
+        .map(([width, rows], index) => {
+          host.className = index ? 'drive-workspace__slots--split drive-workspace__slots--horizontal' : '';
+          slot.style.cssText = `width:${width}px;height:${rows}rem;position:relative`;
+          const style = getComputedStyle(controls);
+          const box = controls.getBoundingClientRect();
+          const pane = slot.getBoundingClientRect();
+          return { width, rows, rem, height: pane.height, direction: style.flexDirection,
+            top: box.top - pane.top, left: box.left - pane.left, end: pane.right - box.right,
+            controlHeight: box.height, margin: parseFloat(style.marginInlineEnd) };
+        });
+    } finally {
+      host.remove();
+    }
+  });
+  for (const sample of measurements) {
+    const { width, rows, rem, height, direction, top, left, end, margin } = sample;
+    const label = JSON.stringify(sample);
+    assert.equal(direction, rows <= 23 ? 'row-reverse' : 'column', label);
+    if (rows > 15) {
+      // Space for the carrot mark and both ComputeBadge lines at minimum HUD scale.
+      assert.ok(Math.abs(top - Math.max(height * 0.31, 6 * rem)) < 0.1, label);
+      assert.equal(margin, 0, label);
+    } else {
+      assert.ok(Math.abs(top - Math.max(22, height * 0.2)) < 0.1, label);
+      assert.equal(sample.controlHeight, width < 154 ? 88 : 44, label);
+      assert.equal(margin, Math.min(13.5 * rem, Math.max(0, width - 154)), label);
+    }
+    assert.ok(left >= 0, label);
+    if (width < 960) assert.ok(end >= 22 + margin, label);
+  }
+  return measurements;
+}
+
 export async function checkDrive(page, base, checkAccessibility) {
   const viewport = page.viewportSize();
   await page.goto(base + '/drive');
@@ -17,6 +68,7 @@ export async function checkDrive(page, base, checkAccessibility) {
     await dialog.waitFor();
   };
   await pane.waitFor();
+  await checkRoadControls(page);
   await pane.getByText('Vision', { exact: true }).waitFor();
   assert.equal(await workspace.locator('[data-demo]').count(), 0);
   await checkAccessibility();

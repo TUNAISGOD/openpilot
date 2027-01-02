@@ -141,16 +141,18 @@ fn draw_third(
     // 원본 두 줄을 그대로 쓸 때는 연산 장치 배지 아래에 놓는다.
     let (y, mut x) = (if runs(ui) { ROWS[2] } else { below }, start);
     if let Some(state) = tuna.noo {
-        let w = ui.text_width("NOO", 15.0, weight::TEXT);
+        let w = ui.text_width(state.label(), 15.0, weight::TEXT);
         let rect = Rect::new(x, y - 15.0, w + 12.0, 19.0);
         let (fill, line, ink) = match state {
             NooState::Active => (GREEN, GREEN, DARK),
+            NooState::Stock => (DARK.alpha(0.6), PURPLE, PURPLE),
+            NooState::Released => (DARK.alpha(0.6), AMBER, AMBER),
             NooState::Waiting => (DARK.alpha(0.6), PLAIN, PLAIN),
             NooState::NoMap => (DARK.alpha(0.6), ORANGE, ORANGE),
         };
         p.fill_rounded(rect, 5.0, fill);
         p.stroke_rounded(rect, 5.0, 1.5, line);
-        p.plain_text(ui, "NOO", x + 6.0, y - 0.3, 15.0, ink);
+        p.plain_text(ui, state.label(), x + 6.0, y - 0.3, 15.0, ink);
         x += w + 20.0;
     }
     let navigation = &ui.now.navigation;

@@ -36,7 +36,7 @@ type OverlayKey = (
     Option<TrafficInfo>,
     bool,
     bool,
-    Option<openpilot_mapsd::noo::State>,
+    Option<openpilot_mapsd::noo::Badge>,
     Option<decel::Hint>,
     Option<panel::DriveMode>,
 );

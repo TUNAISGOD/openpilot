@@ -63,7 +63,11 @@ fn noo_state(app: &Application, query: &str) -> Value {
             guided,
         )
     });
-    json!({"state": state.map(|state| match state {
+    let input = state.map(|legacy| {
+        let (status, ttl) = noo::badge(now, legacy, None);
+        json!({"state":status,"ttl_ms":ttl})
+    });
+    json!({"noo_input":input,"state": state.map(|state| match state {
         noo::State::Active => "active",
         noo::State::Waiting => "waiting",
         noo::State::NoMap => "no_map",
@@ -425,7 +429,20 @@ pub async fn handle(request: Request<RequestBody>, app: Arc<Application>) -> Res
             result
         }
         "/api/navigation/search" => search(&request, &app, head).await,
-        "/api/navigation/map.png" => preview(&app, head, request.uri().query().unwrap_or("")),
+        "/api/navigation/map.png" => {
+            let query = request.uri().query().unwrap_or("");
+            if query == "input=1" {
+                // Refresh just the model badge, without a new raster, a
+                // tile request or any change to the current map lease.
+                let mut reply = preview_response("input", Vec::new(), head);
+                if let Ok(value) = header::HeaderValue::from_str(&noo_state(&app, "").to_string()) {
+                    reply.headers_mut().insert("X-Nav-Map-Guidance", value);
+                }
+                reply
+            } else {
+                preview(&app, head, query)
+            }
+        }
         "/api/navigation/noo" => {
             let state = noo_state(&app, request.uri().query().unwrap_or(""));
             json_reply(StatusCode::OK, &state, head, true)

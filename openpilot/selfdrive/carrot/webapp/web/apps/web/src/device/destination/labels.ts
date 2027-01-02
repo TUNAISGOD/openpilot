@@ -2,7 +2,7 @@ import type { MapGuidance } from '@carrot/protocol';
 import type { Locale } from '@/shared/lib/shell-copy';
 
 const ko = {
-  noo: 'NOO 활성', checking: '경로 확인 중', waitingRoute: '경로 대기 중', lastFix: '마지막 위치',
+  noo: '모델 지도', stockMap: '순정 지도', inputOff: '입력 해제', nooWait: 'NOO 대기', noMap: 'NOO 지도 없음', route_recheck: '정차 중 재확인 대기', checking: '경로 확인 중', waitingRoute: '경로 대기 중', lastFix: '마지막 위치',
   turnLeft: '좌회전', turnRight: '우회전', exitLeft: '좌측 진출', exitRight: '우측 진출',
   ramp: '램프 주행', merge: '합류', ahead: '직진',
   title: '목적지', resultList: '검색 결과', choose: '{name} · 목적지로 설정', direct: '직선 {distance}',
@@ -36,7 +36,7 @@ const ko = {
 };
 
 const en: typeof ko = {
-  noo: 'NOO active', checking: 'Checking route', waitingRoute: 'Waiting for route', lastFix: 'Last position',
+  noo: 'Model map', stockMap: 'Stock map', inputOff: 'Input released', nooWait: 'NOO waiting', noMap: 'NOO map unavailable', route_recheck: 'Stopped · awaiting confirmation', checking: 'Checking route', waitingRoute: 'Waiting for route', lastFix: 'Last position',
   turnLeft: 'Turn left', turnRight: 'Turn right', exitLeft: 'Exit left', exitRight: 'Exit right',
   ramp: 'On ramp', merge: 'Merge', ahead: 'Ahead',
   title: 'Destination', resultList: 'Search results', choose: 'Set {name} as destination', direct: '{distance} direct',
@@ -71,7 +71,7 @@ const en: typeof ko = {
 };
 
 const zh: typeof ko = {
-  noo: 'NOO 已启用', checking: '正在确认路线', waitingRoute: '正在等待路线', lastFix: '最后位置',
+  noo: '模型地图', stockMap: '原厂地图', inputOff: '输入已解除', nooWait: 'NOO 等待中', noMap: 'NOO 无地图', route_recheck: '停车中，等待重新确认', checking: '正在确认路线', waitingRoute: '正在等待路线', lastFix: '最后位置',
   turnLeft: '左转', turnRight: '右转', exitLeft: '左侧驶出', exitRight: '右侧驶出',
   ramp: '匝道行驶', merge: '汇入', ahead: '直行',
   title: '目的地', resultList: '搜索结果', choose: '将{name}设为目的地', direct: '直线 {distance}',

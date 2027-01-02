@@ -51,11 +51,11 @@ test("repeat responses cannot renew a stale frame and reset drops all cached lay
   assert.ok(follow.url().endsWith("bg="));
   await assert.rejects(()=>follow.show({...frame,png:undefined},90,()=>true));
 });
-test("a repeated pose drops the NOO badge without losing the turn or renewing its expiry", async () => {
+test("a raster-only NOO change neither lights a model badge nor changes the turn or expiry", async () => {
   const {follow, delays, labels, images} = harness();
   const guidance = {status:"ready", noo:true, confirmed:true, maneuver:"turn", direction:"left", distance_m:168};
   await follow.show({...frame, guidance}, 80, () => true);
-  assert.equal(labels.at(-1), "NOO 좌회전 170m");
+  assert.equal(labels.at(-1), "좌회전 170m");
   await follow.show({...frame, png:null, guidance:{...guidance, noo:false}}, 99, () => true);
   assert.equal(labels.at(-1), "좌회전 170m");
   assert.equal(images(), 1);
@@ -123,12 +123,53 @@ test("structured guidance replaces legacy labels and keeps the chosen language",
   const {follow, env, labels} = harness();
   const guidance = {status:"ready", noo:true, confirmed:true, maneuver:"exit", direction:"right", distance_m:291};
   await follow.show({...frame, guidance}, 80, () => true);
-  assert.equal(labels.at(-1), "NOO 우측 진출 300m");
+  assert.equal(labels.at(-1), "우측 진출 300m");
   const text = env.CarrotMapFollow.guidanceText;
   assert.equal(text({status:"route_match"}), "경로 확인 중");
   assert.equal(text({status:"last_fix"}), "마지막 위치");
   env.document.documentElement = {lang:"zh-CN"};
   assert.equal(text({status:"route_wait"}), "正在等待路线");
   env.document.documentElement.lang = "en";
-  assert.equal(text({...guidance, maneuver:"ramp"}), "NOO On ramp");
+  assert.equal(text({...guidance, maneuver:"ramp"}), "On ramp");
+});
+
+test("the model notice expires independently and ignores a late reply during rematching", async () => {
+  const {follow, env, delays} = harness();
+  const badge = {style:{}};
+  env.document.createElement = () => badge;
+  env.AbortController = AbortController;
+  let resolve;
+  env.fetch = () => new Promise(r => { resolve = r; });
+  const response = state => ({status:204, headers:{get:key => key.endsWith("Status") ? "input"
+    : JSON.stringify({noo_input:{state,ttl_ms:120}})}});
+  await follow.show(frame, 80, () => true);
+  resolve(response("model"));
+  await new Promise(setImmediate);
+  assert.equal(badge.textContent, "모델 지도");
+  delays.find(([,ms]) => ms === 120)[0]();
+  assert.equal(badge.textContent, "NOO 대기");
+  assert.equal(follow.active(), true);
+  delays.find(([,ms]) => ms === 60)[0]();
+  follow.roadsOnly();
+  resolve(response("model"));
+  await new Promise(setImmediate);
+  assert.equal(badge.hidden, true);
+  follow.clear();
+});
+
+test("still maps show only independently validated stock, released and waiting notices", async () => {
+  for (const [state, ttl_ms, label] of [["stock",100,"순정 지도"],["released",0,"입력 해제"],
+    ["waiting",0,"NOO 대기"],["no_map",0,"NOO 지도 없음"],["model",0,"NOO 대기"],["model",151,null]]) {
+    const {follow, env} = harness();
+    const badge = {style:{}};
+    env.document.createElement = () => badge;
+    env.AbortController = AbortController;
+    env.fetch = async () => ({status:204, headers:{get:key => key.endsWith("Status") ? "input"
+      : JSON.stringify({noo_input:{state,ttl_ms}})}});
+    follow.showStill(null);
+    await new Promise(setImmediate);
+    assert.equal(badge.textContent ?? null, label);
+    follow.clear();
+    if (label) assert.equal(badge.hidden, true);
+  }
 });

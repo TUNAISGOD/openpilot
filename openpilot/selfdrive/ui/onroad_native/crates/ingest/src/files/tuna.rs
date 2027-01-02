@@ -150,10 +150,15 @@ impl NooWatch {
             self.mapped = None;
             return None;
         }
-        match map(&memory.join("carrot-nav-map"), (now * 1e9) as u64) {
-            Some(true) => self.mapped = Some(now),
-            Some(false) => self.mapped = None,
+        let ns = (now * 1e9).round() as u64;
+        let header = map(&memory.join("carrot-nav-map"), ns);
+        match header {
+            Some((_, 0)) => self.mapped = None,
+            Some(_) => self.mapped = Some(now),
             None => {}
+        }
+        if let Some(state) = evidence(memory, ns, header) {
+            return Some(state);
         }
         if self.mapped.is_some_and(|at| now - at < HOLD) {
             return Some(NooMap::Live);
@@ -173,8 +178,38 @@ fn touched(path: &Path) -> bool {
     age.is_some_and(|age| age.as_secs_f64() < TOUCHED)
 }
 
-/// 쓸 수 있는 지도면 참, 일부러 거둔 것이면 거짓, 둘 다 아니면 없음.
-fn map(path: &Path, now_ns: u64) -> Option<bool> {
+/// mapsd 가 현재 안내와 키를 대조한 결과. 만료와 철회는 렌더 유지와 무관하다.
+fn evidence(memory: &Path, now: u64, header: Option<(bool, u64)>) -> Option<NooMap> {
+    let bytes = fs::read(memory.join("tuna-noo-input.json")).ok()?;
+    let data: Value = serde_json::from_slice(&bytes).ok()?;
+    let at = data["frame_ns"].as_u64()?;
+    let end = data["until_ns"].as_u64()?;
+    if at == 0 || now < at || now >= end || end.checked_sub(at)? > 150_000_000 {
+        return None;
+    }
+    let (stock, render_end) = header.unwrap_or_default();
+    let until = end.min(render_end);
+    if !data["used"].as_bool()? {
+        return (stock && now < until).then_some(NooMap::Stock { until });
+    }
+    let connection = data["connection"].as_u64()?;
+    if !stock && now < until && connection != 0 && data["current"] == true {
+        let model: Value =
+            serde_json::from_slice(&fs::read(memory.join("carrot-jetlink-model.json")).ok()?).ok()?;
+        if model["validated"] == true
+            && model["active"] == true
+            && fresh(&model, now as f64 / 1e9)
+            && !text(&data, "generation").is_empty()
+            && data["generation"] == model["generation"]
+        {
+            return Some(NooMap::Model { connection, until });
+        }
+    }
+    Some(NooMap::Released)
+}
+
+/// 순정 여부와 렌더 만료 시각. 명시적 철회는 시각 0.
+fn map(path: &Path, now_ns: u64) -> Option<(bool, u64)> {
     let mut file = File::open(path).ok()?;
     let mut head = [0; 21];
     let whole = file.metadata().ok()?.len() == MAP_BYTES;
@@ -185,8 +220,8 @@ fn map(path: &Path, now_ns: u64) -> Option<bool> {
     let (route, rendered, valid) = (number(4), number(12), head[20] == 1);
     let live = rendered != 0 && now_ns.checked_sub(rendered).is_some_and(|age| age < MAP_MAX_AGE_NS);
     match valid {
-        true if live => Some(true),
-        false if rendered == 0 && route == 0 => Some(false),
+        true if live => Some((route == 0, rendered.checked_add(MAP_MAX_AGE_NS)?)),
+        false if rendered == 0 && route == 0 => Some((false, 0)),
         _ => None,
     }
 }
@@ -250,6 +285,32 @@ mod tests {
         assert_eq!(ready(&link, &model, 100.1).temp_c, Some(52.4));
         link["telemetry_updated"] = json!(95.0);
         assert_eq!(ready(&link, &model, 100.1).temp_c, None);
+    }
+
+    #[test]
+    fn evidence_cannot_outlive_the_model_render_or_generation() {
+        let folder = Folder::new("noo-expiry");
+        let now = 100_000_000_000;
+        let mut sample = json!({"frame_ns":now, "until_ns":now+150_000_000,
+                              "used":true, "current":true, "connection":3, "generation":"g"});
+        folder.write("tuna-noo-input.json", sample.to_string());
+        folder.write("carrot-jetlink-model.json", r2().1.to_string());
+        let render = Some((false, now + 80_000_000));
+        assert_eq!(
+            evidence(&folder.0, now, render),
+            Some(NooMap::Model { connection: 3, until: now + 80_000_000 })
+        );
+        assert_eq!(evidence(&folder.0, now + 80_000_000, render), Some(NooMap::Released));
+        assert_eq!(evidence(&folder.0, now + 150_000_000, render), None);
+        assert_eq!(evidence(&folder.0, now, Some((false, 0))), Some(NooMap::Released));
+        assert_eq!(evidence(&folder.0, now, Some((true, now + 1))), Some(NooMap::Released));
+        sample["generation"] = json!("next");
+        folder.write("tuna-noo-input.json", sample.to_string());
+        assert_eq!(evidence(&folder.0, now, render), Some(NooMap::Released));
+        sample["used"] = json!(false);
+        folder.write("tuna-noo-input.json", sample.to_string());
+        assert_eq!(evidence(&folder.0, now, Some((true, now + 1))), Some(NooMap::Stock { until: now + 1 }));
+        assert_eq!(evidence(&folder.0, now, render), None);
     }
 
     #[test]

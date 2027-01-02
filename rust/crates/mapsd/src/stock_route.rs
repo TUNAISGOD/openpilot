@@ -62,6 +62,53 @@ pub enum MatchFailure {
     AwaitingPassage,
 }
 
+/// Anonymous measurements from one search. No coordinates or identifiers.
+#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+pub struct MatchTrace {
+    pub stage: &'static str,
+    pub end: &'static str,
+    pub traveled_m: f64,
+    pub required_m: f64,
+    pub remaining_m: f64,
+    pub distance_delta_m: f64,
+    pub after_turn_m: Option<f64>,
+    pub choices: usize,
+    pub angle1_deg: Option<f64>,
+    pub angle2_deg: Option<f64>,
+    pub short_angle1_deg: Option<f64>,
+    pub short_angle2_deg: Option<f64>,
+    pub short_matched: Option<bool>,
+    pub short_aligned: Option<bool>,
+}
+
+struct Search {
+    failure: MatchFailure,
+    trace: MatchTrace,
+    probe: bool,
+}
+
+impl Search {
+    fn new(failure: MatchFailure) -> Self {
+        Self {
+            failure,
+            trace: MatchTrace::default(),
+            probe: false,
+        }
+    }
+}
+
+fn best_angles(choices: &[(f64, usize)]) -> (Option<f64>, Option<f64>) {
+    let (mut first, mut second): (Option<f64>, Option<f64>) = (None, None);
+    for &(angle, _) in choices {
+        if first.is_none_or(|a| angle.abs() < a.abs()) {
+            second = first.replace(angle);
+        } else if second.is_none_or(|a| angle.abs() < a.abs()) {
+            second = Some(angle);
+        }
+    }
+    (first, second)
+}
+
 impl MatchFailure {
     pub fn reason(self) -> &'static str {
         match self {
@@ -613,7 +660,7 @@ impl Graph {
             long_tail,
             first_junction,
             None,
-            &mut MatchFailure::BranchMismatch,
+            &mut Search::new(MatchFailure::BranchMismatch),
         )
     }
 
@@ -624,7 +671,7 @@ impl Graph {
         long_tail: bool,
         first_junction: Option<usize>,
         mut guidance: Option<&mut TurnMatch>,
-        failure: &mut MatchFailure,
+        search: &mut Search,
     ) -> Option<DisplayPath> {
         let guided = guidance.is_some();
         let mut points = vec![self.nodes[previous].0, snapped, self.nodes[current].0];
@@ -641,6 +688,23 @@ impl Graph {
         let direction = if exit.side == 1 { -1. } else { 1. };
         let mut visited = vec![previous, current];
         for _ in 0..512 {
+            let trace = &mut search.trace;
+            trace.stage = if branch.is_some() {
+                "after_branch"
+            } else {
+                "before_branch"
+            };
+            trace.traveled_m = traveled;
+            trace.required_m = required;
+            trace.remaining_m = (required - traveled).max(0.);
+            trace.distance_delta_m = exit.distance
+                - if branch.is_some() {
+                    branch_at
+                } else {
+                    traveled
+                };
+            trace.after_turn_m = branch.map(|_| traveled - branch_at);
+            trace.end = "complete";
             if traveled >= required && branch.is_some() {
                 if long_tail && traveled > required {
                     let end = points.pop()?;
@@ -657,6 +721,7 @@ impl Graph {
                 });
             }
             if branch.is_none() && traveled > exit.distance + window {
+                trace.end = "past_window";
                 return None;
             }
             let point = self.nodes[current].0;
@@ -667,7 +732,23 @@ impl Graph {
                 .find(|&&p| distance(p, point) >= 18.)
                 .copied()
                 .unwrap_or(self.nodes[previous].0);
-            let inbound = bearing(approach, point);
+            // The normal 18 m lookback can reach behind a confirmed city
+            // turn. Only the diagnostic pass may use a shorter outgoing leg.
+            let short = branch.filter(|&fork| {
+                search.probe
+                    && !long_tail
+                    && !guided
+                    && exit.city_turn
+                    && (6.0..18.0).contains(&(traveled - branch_at))
+                    && distance(fork, point) >= 6.
+                    && self.nodes[current]
+                        .1
+                        .iter()
+                        .filter(|id| !visited.contains(id))
+                        .count()
+                        >= 2
+            });
+            let inbound = bearing(short.unwrap_or(approach), point);
             let mut choices = Vec::new();
             for &next in &self.nodes[current].1 {
                 if !visited.contains(&next) {
@@ -677,6 +758,19 @@ impl Graph {
                     }
                 }
             }
+            trace.choices = choices.len();
+            (trace.angle1_deg, trace.angle2_deg) = best_angles(&choices);
+            if short.is_some() {
+                trace.short_angle1_deg = trace.angle1_deg;
+                trace.short_angle2_deg = trace.angle2_deg;
+                // A filtered-out reverse leg must not bypass straight().
+                straight(&mut choices)?;
+            }
+            trace.end = match trace.angle1_deg {
+                None => "dead_end",
+                Some(a) if a.abs() > 32. => "angle_limit",
+                _ => "ambiguous",
+            };
             let verified_tail = traveled - branch_at >= MIN_VERIFIED_TAIL;
             // Stop at the next unsigned fork. A verified exit and at least
             // 35 m of its single approach suffice, never guess a toll lane.
@@ -717,9 +811,9 @@ impl Graph {
             // Keep model diagnostics separate from the display-only guidance rules.
             if branch.is_none() && choices.len() >= 2 && traveled >= 1. {
                 if at_exit {
-                    *failure = MatchFailure::BranchMismatch;
+                    search.failure = MatchFailure::BranchMismatch;
                 } else if side.clone().next().is_some() {
-                    *failure = MatchFailure::DistanceMismatch;
+                    search.failure = MatchFailure::DistanceMismatch;
                 }
             }
             let next = if at_exit && choices.len() >= 2 {
@@ -730,7 +824,7 @@ impl Graph {
                         || (!exit.city_turn && !choices.iter().any(|(angle, _)| angle.abs() <= 15.))
                     {
                         if same_side_competitor {
-                            *failure = MatchFailure::CompetingJunction;
+                            search.failure = MatchFailure::CompetingJunction;
                         }
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = if first_junction.is_some_and(|node| node != current) {
@@ -764,7 +858,7 @@ impl Graph {
                         }
                     }
                     if through.len() > 1 {
-                        *failure = MatchFailure::CompetingJunction;
+                        search.failure = MatchFailure::CompetingJunction;
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = MatchFailure::CompetingJunction;
                         }
@@ -793,13 +887,13 @@ impl Graph {
                             &turn_range,
                         )
                     }) {
-                        *failure = MatchFailure::CompetingJunction;
+                        search.failure = MatchFailure::CompetingJunction;
                         if let Some(result) = guidance.as_deref_mut() {
                             result.failure = MatchFailure::CompetingJunction;
                         }
                         return None;
                     }
-                    *failure = MatchFailure::RoadContinuation;
+                    search.failure = MatchFailure::RoadContinuation;
                     highway_exit = !exit.city_turn
                         && !long_tail
                         && choices.len() == 2
@@ -855,6 +949,7 @@ impl Graph {
             visited.push(next);
             (previous, current) = (current, next);
         }
+        search.trace.end = "step_limit";
         None
     }
 
@@ -1022,7 +1117,7 @@ impl Graph {
                     true,
                     first_junction.map(|(node, _)| node),
                     Some(&mut result),
-                    &mut MatchFailure::BranchMismatch,
+                    &mut Search::new(MatchFailure::BranchMismatch),
                 ) {
                     if result.connector {
                         if let Some((path, ramp)) = self.ramp_geometry(path) {
@@ -1257,8 +1352,22 @@ impl Graph {
         }
     }
 
+    #[cfg(test)]
     fn control_route(&self, heading: f64, exit: Exit) -> Result<ControlRoute, MatchFailure> {
-        let path = self.model_path(heading, exit)?;
+        self.traced_route(
+            heading,
+            exit,
+            &mut Search::new(MatchFailure::RoadContinuation),
+        )
+    }
+
+    fn traced_route(
+        &self,
+        heading: f64,
+        exit: Exit,
+        search: &mut Search,
+    ) -> Result<ControlRoute, MatchFailure> {
+        let path = self.traced_path(heading, exit, search)?;
         let mut route = ControlRoute {
             path,
             ramp: None,
@@ -1295,18 +1404,37 @@ impl Graph {
         Ok(route)
     }
 
+    #[cfg(test)]
     fn model_path(&self, heading: f64, exit: Exit) -> Result<DisplayPath, MatchFailure> {
+        self.traced_path(
+            heading,
+            exit,
+            &mut Search::new(MatchFailure::RoadContinuation),
+        )
+    }
+
+    fn traced_path(
+        &self,
+        heading: f64,
+        exit: Exit,
+        search: &mut Search,
+    ) -> Result<DisplayPath, MatchFailure> {
+        search.trace.stage = "before_branch";
+        search.trace.end = "road_position";
         let start = self
             .display_start(heading)
             .ok_or(MatchFailure::RoadPosition)?;
         // A biased countdown can put an earlier same-side street just
         // outside the acquisition window. It is a veto, never a fallback.
         if exit.city_turn && self.competing_junction_before(start, exit, CITY_TRACKING_WINDOW) {
+            search.trace.end = "competing_junction";
             return Err(MatchFailure::CompetingJunction);
         }
-        let mut failure = MatchFailure::RoadContinuation;
-        let path = self.trace_turn_with(start, exit, false, None, None, &mut failure);
-        path.ok_or(failure)
+        let path = self.trace_turn_with(start, exit, false, None, None, search);
+        if path.is_none() && search.failure != MatchFailure::RoadContinuation {
+            search.trace.end = search.failure.reason();
+        }
+        path.ok_or(search.failure)
     }
 }
 
@@ -1340,9 +1468,28 @@ pub(crate) fn synthesize(
     exit: Exit,
     edges: impl Iterator<Item = RoadEdge>,
     radius: f64,
+    diagnostic: Option<(&mut MatchTrace, &mut Option<DisplayPath>)>,
 ) -> Result<ControlRoute, MatchFailure> {
     with_local_graph(position, edges, radius, |graph, geographic| {
-        let mut route = graph.control_route(position.bearing, exit)?;
+        let mut search = Search::new(MatchFailure::RoadContinuation);
+        let original = graph.traced_route(position.bearing, exit, &mut search);
+        if let Some((trace, comparison)) = diagnostic {
+            *trace = search.trace;
+            if matches!(original, Err(MatchFailure::RoadContinuation))
+                && exit.city_turn
+                && trace.choices > 1
+                && trace.after_turn_m.is_some_and(|d| (6.0..18.0).contains(&d))
+            {
+                let mut probe = Search::new(MatchFailure::RoadContinuation);
+                probe.probe = true;
+                let path = graph.traced_path(position.bearing, exit, &mut probe);
+                trace.short_angle1_deg = probe.trace.short_angle1_deg;
+                trace.short_angle2_deg = probe.trace.short_angle2_deg;
+                trace.short_matched = Some(path.is_ok());
+                *comparison = path.ok().map(|p| geographic_path(p, geographic));
+            }
+        }
+        let mut route = original?;
         if radius < exit.graph_radius() {
             route.limit_ramp(radius);
         }
@@ -1951,6 +2098,160 @@ mod tests {
         assert!(g
             .model_trace(0., Exit::selected(true, 1, 1, 2, 130.).unwrap())
             .is_none());
+    }
+
+    // Local metres only. The countdowns are logged observations, while the
+    // geometry is a reconstruction of the measured fork, not a cached tile.
+    fn city_fork(d: f64, length: f64, a: f64, b: f64, tail: f64) -> Vec<RoadEdge> {
+        let step = |p: Point, angle: f64, metres: f64| {
+            let (s, c) = angle.to_radians().sin_cos();
+            [p[0] + s * metres, p[1] + c * metres]
+        };
+        let fork = [0., d];
+        let split = step(fork, 62.1, length);
+        let continuation = step(split, 62.1 + a, tail.min(46.1));
+        let mut roads = vec![
+            one_way([0., -25.], fork, 0),
+            one_way(fork, [0., d + 240.], 0),
+            one_way(fork, split, 0),
+            one_way(split, continuation, 0),
+            one_way(split, step(split, 62.1 + b, 32.5), 0),
+        ];
+        if tail > 46.1 {
+            roads.push(one_way(continuation, step(split, 62.1 + a, tail), 0));
+        }
+        roads
+    }
+
+    fn compare(roads: &[RoadEdge], exit: Exit) -> (MatchTrace, Option<DisplayPath>) {
+        let pos = Position {
+            longitude: 0.,
+            latitude: 0.,
+            bearing: 0.,
+        };
+        let (mut trace, mut trial) = (MatchTrace::default(), None);
+        let lookup = |diagnostic| synthesize(pos, exit, roads.iter().copied(), 400., diagnostic);
+        let original = lookup(None);
+        let result = lookup(Some((&mut trace, &mut trial)));
+        assert_eq!(original.as_ref().err(), result.as_ref().err());
+        assert!(result.is_err(), "a comparison cannot become a junction");
+        (trace, trial)
+    }
+
+    #[test]
+    fn city_549_short_fork_uses_only_the_outgoing_leg_for_comparison() {
+        use crate::stock_display::{ControlPath, Motion};
+        use openpilot_navd::stock_turn::{Candidate, Turn};
+        let samples = [
+            283.758, 278.114, 272.292, 266.454, 260.728, 255.327, 249.888, 244.350, 239.136,
+            234.215, 230.250, 193.477, 187.672, 181.860, 175.757, 169.357, 162.672, 155.652,
+            148.141, 140.790, 133.293, 125.798, 118.709, 112.008, 105.722, 99.549, 93.120, 86.642,
+            80.417, 75.156, 70.964, 41.421, 36.434, 31.660, 27.251, 23.150,
+        ];
+        for d in samples {
+            let exit = Exit::city_turn(2, d).unwrap();
+            let mut roads = city_fork(d, 6.49, 0.2, 47.9, 220.);
+            for _ in 0..2 {
+                let (trace, trial) = compare(&roads, exit);
+                assert_eq!((trace.stage, trace.end), ("after_branch", "angle_limit"));
+                assert_eq!(trace.short_matched, Some(true));
+                assert!((trace.short_angle1_deg.unwrap() - 0.2).abs() < 0.01);
+                assert!((trace.short_angle2_deg.unwrap() - 47.9).abs() < 0.01);
+                let motion = Motion {
+                    pose: Position {
+                        longitude: 0.,
+                        latitude: 0.,
+                        bearing: 0.,
+                    },
+                    speed: 10.,
+                };
+                let candidate = Candidate {
+                    distance: d,
+                    turn: Turn {
+                        city: true,
+                        side: 2,
+                        epoch: 1,
+                        stamp: 2,
+                    },
+                };
+                let mut path = ControlPath::new(trial.unwrap(), motion, candidate).unwrap();
+                // Match stock_refresh::in_window, including its near-turn floor.
+                let remaining = path.advance(motion, 1.).unwrap();
+                assert!(
+                    (remaining - d).abs() <= (d * 0.10).clamp(10., 22.),
+                    "projection {remaining} vs {d}"
+                );
+                roads.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn city_54b_unconnected_bridge_never_reaches_parallel_left() {
+        let samples = [
+            291.672, 275.933, 260.242, 244.483, 228.879, 213.255, 197.483, 181.634, 165.912,
+            149.993, 134.359, 118.955, 105.210, 93.952, 85.538, 79.844, 76.070,
+        ];
+        for d in samples {
+            let y = d - 9.5;
+            let cap = [0., y];
+            let end = [0., y + 19.57];
+            let fork = [0., y + 23.7];
+            let bridge = one_way(cap, end, 1);
+            let mut roads = [
+                one_way([0., -30.], [0., y - 9.95], 0),
+                one_way([0., y - 9.95], cap, 0),
+                one_way([0., y - 9.91], cap, 0),
+                bridge,
+                bridge,
+                one_way(end, fork, 0),
+                one_way(fork, [0., y + 220.], 0),
+                one_way(fork, [-240., fork[1]], 0),
+                one_way([-240., y - 24.62], [40., y - 24.62], 0),
+            ];
+            for road in &mut roads {
+                road.oneway = 0;
+            }
+            for _ in 0..2 {
+                let (trace, path) = compare(&roads, Exit::city_turn(1, d).unwrap());
+                assert_eq!(trace.stage, "before_branch");
+                assert_eq!(trace.short_matched, None);
+                assert!(path.is_none());
+                roads.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn no_short_retry_for_straight_wrong_side_alley_y_or_missing_tail() {
+        let exit = Exit::city_turn(2, 100.).unwrap();
+        let roads = city_fork(100., 6.49, 0.2, 47.9, 220.);
+        assert!(compare(&roads[..2], exit).1.is_none());
+        assert!(compare(&roads, Exit::city_turn(1, 100.).unwrap())
+            .1
+            .is_none());
+        for (length, a, b, tail) in [
+            (5.99, 0.2, 47.9, 220.),
+            (6.49, 0.2, 47.9, 8.),
+            (6.49, 9., -10., 220.),
+            (6.49, 33., 47., 220.),
+            (6.49, 1., 13.9, 220.),
+        ] {
+            assert!(compare(&city_fork(100., length, a, b, tail), exit)
+                .1
+                .is_none());
+        }
+        let mut alley = roads.clone();
+        alley.push(one_way([0., 100.], [25., 102.], 0));
+        let (trace, trial) = compare(&alley, exit);
+        assert_eq!(trace.end, "competing_junction");
+        assert!(trial.is_none());
+        let mut wrong_way = roads.clone();
+        wrong_way[2].oneway = -1;
+        assert!(compare(&wrong_way, exit).1.is_none());
+        let mut other_level = roads;
+        other_level[2].level = -1;
+        assert!(compare(&other_level, exit).1.is_none());
     }
 
     #[test]

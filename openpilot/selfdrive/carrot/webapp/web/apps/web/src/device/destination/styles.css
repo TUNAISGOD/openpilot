@@ -49,8 +49,17 @@
     pointer-events: none;
   }
 
+  .device-map__noo[data-input="model"] { color: var(--cw-status-success-fg); }
+  .device-map__noo[data-input="stock"] {
+    color: var(--cw-accent-fg-default);
+    border: 1px solid currentColor;
+    border-radius: var(--cw-radius-md);
+    padding-inline: var(--cw-space-2);
+  }
+  .device-map__noo:is([data-input="released"], [data-input="no_map"]) { color: var(--cw-status-warning-fg); }
+
   .device-map__noo {
-    color: var(--cw-status-success-fg);
+    color: var(--cw-fg-muted);
     font-size: var(--cw-text-size-sm);
     font-weight: var(--cw-text-weight-semibold);
     white-space: nowrap;

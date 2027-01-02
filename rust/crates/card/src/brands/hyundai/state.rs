@@ -338,7 +338,7 @@ impl State {
         Ok(message)
     }
 
-    fn write_display_route(&self, car: &mut car_state::Builder<'_>) {
+    fn write_display_route(&mut self, car: &mut car_state::Builder<'_>) {
         let route = self.display_route.route();
         let (status, start) = match route {
             DisplayRoute::Idle => (1, 0),
@@ -380,7 +380,18 @@ impl State {
         } else {
             None
         };
+        let recheck = self.display_turns.recheck_until(
+            &preview,
+            route,
+            source.get_standstill(),
+            f64::from(source.get_v_ego()),
+            source.get_left_blinker(),
+            source.get_right_blinker(),
+        );
         let mut display = car.reborrow().init_vehicle_navi_display_route();
+        if let Some(until) = recheck.filter(|_| turn.is_none()) {
+            display.set_display_recheck_until_mono_time(until);
+        }
         display.set_status(status);
         display.set_start_mono_time(start);
         if let Some((side, distance, city, stamp)) = turn {

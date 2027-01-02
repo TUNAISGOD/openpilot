@@ -590,6 +590,7 @@ window.CarrotTranslations.register("zh", {
     drive_mapbox_tiles: "无法加载地图数据。请检查 Mapbox 密钥和网络连接。",
     drive_mapbox_instruction: "正在等待当前路线的导航指引。",
     drive_mapbox_route_position: "当前位置已偏离导航路线。",
+    drive_mapbox_route_recheck: "停车中，等待重新确认",
     drive_mapbox_route_match: "正在将原车导航指引与附近道路匹配。",
     drive_mapbox_route_recalculating: "正在重新规划路线",
     drive_mapbox_slow: "正在加载地图数据。",

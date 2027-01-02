@@ -9,12 +9,174 @@ pub mod model;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// The model is driving on the route map.
+    /// Legacy render availability (including HOLD), not evidence of model use.
     Active,
     /// It drives without one: no route is set.
     Waiting,
     /// Guidance is running, but no map of it reaches the model.
     NoMap,
+}
+
+/// Display-only confirmation from the latest model result. No instructions,
+/// route identifiers, keys or positions are exposed by this snapshot.
+pub const INPUT_PATH: &str = "/dev/shm/tuna-noo-input.json";
+const MAX_FRAME_NS: u64 = 150_000_000;
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct Evidence {
+    pub frame_ns: u64,
+    pub until_ns: u64,
+    pub connection: u64,
+    pub generation: String,
+    pub used: bool,
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Badge {
+    Model,
+    Stock,
+    Released,
+    Waiting,
+    NoMap,
+}
+
+impl Badge {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Model => "NOO",
+            Self::Stock => "순정 지도",
+            Self::Released => "입력 해제",
+            Self::Waiting => "NOO 대기",
+            Self::NoMap => "NOO 지도 없음",
+        }
+    }
+}
+
+impl Evidence {
+    pub fn read(now: u64) -> Option<Self> {
+        let sample: Self = serde_json::from_slice(&std::fs::read(INPUT_PATH).ok()?).ok()?;
+        (sample.frame_ns > 0
+            && now.checked_sub(sample.frame_ns)? < MAX_FRAME_NS
+            && sample.until_ns > now
+            && sample.until_ns <= sample.frame_ns.checked_add(MAX_FRAME_NS)?)
+        .then_some(sample)
+    }
+
+    /// The model may have consumed pixels and still returned an unusable
+    /// proposal. Never apply the old two-second render hold to this result.
+    fn classify(&self, header: Option<(bool, u64)>, same: bool) -> Badge {
+        match (self.used, header) {
+            (true, Some((false, _))) if self.current && self.connection != 0 && same => {
+                Badge::Model
+            }
+            (true, _) => Badge::Released,
+            (false, Some((true, _))) => Badge::Stock,
+            _ => Badge::Waiting,
+        }
+    }
+}
+
+/// Re-read both the render header and active generation on every presentation.
+/// Only a validated response for this connection can earn a green badge.
+pub fn badge(now: f64, legacy: State, connection: Option<u64>) -> (Badge, u64) {
+    let ns = (now * 1e9).round() as u64;
+    let fallback = if legacy == State::NoMap {
+        Badge::NoMap
+    } else {
+        Badge::Waiting
+    };
+    let Some(sample) = Evidence::read(ns) else {
+        return (fallback, 0);
+    };
+    let header = output::display_header(Path::new(output::PATH), ns);
+    let same = sample.current
+        && connection.is_none_or(|c| c == sample.connection)
+        && std::fs::read(model::MODEL_STATUS)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|m| {
+                model::fresh(&m, now)
+                    && m["active"] == true
+                    && m["validated"] == true
+                    && !sample.generation.is_empty()
+                    && m["generation"] == sample.generation
+            });
+    let status = sample.classify(header, same);
+    let until = header.map_or(sample.until_ns, |(_, end)| sample.until_ns.min(end));
+    (
+        if status == Badge::Waiting {
+            fallback
+        } else {
+            status
+        },
+        until.saturating_sub(ns) / 1_000_000,
+    )
+}
+
+#[cfg(feature = "native")]
+pub fn observe(state: &openpilot_messaging::state::State, now: f64) -> Option<Evidence> {
+    use openpilot_cereal::log_capnp::{event, jetlink_frame_status::Grid8Profile};
+    use openpilot_messaging::parallax::{NooValidity, Session};
+    let ns = (now * 1e9).round() as u64;
+    let topic = state.topic("modelV2").ok()?;
+    let frame_ns = topic.log_mono_time;
+    if !topic.valid || !topic.seen || frame_ns == 0 || ns.checked_sub(frame_ns)? >= MAX_FRAME_NS {
+        return None;
+    }
+    let event::ModelV2(Ok(model)) = topic.event().ok()?.which().ok()? else {
+        return None;
+    };
+    let action = model.get_action().ok()?;
+    let used = action.get_noo_map_used();
+    let validity = NooValidity {
+        key: action.get_noo_guidance_key(),
+        expires_ns: action.get_noo_expires_mono_time(),
+    };
+    let connection = Session::read(model)
+        .filter(|s| s.profile == Grid8Profile::SpringbockNooV8Px420)
+        .map_or(0, |s| s.connection);
+    let mut until_ns = frame_ns.checked_add(MAX_FRAME_NS)?;
+    let car = state.topic("carState").ok()?;
+    let current = used
+        && connection != 0
+        && car.fresh(now, 0.15)
+        && car.log_mono_time > 0
+        && ns
+            .checked_sub(car.log_mono_time)
+            .is_some_and(|age| age < MAX_FRAME_NS)
+        && matches!(car.event().ok()?.which().ok()?, event::CarState(Ok(c))
+            if c.get_parallax_connection() == connection
+                && c.get_parallax_profile() == Grid8Profile::SpringbockNooV8Px420 as u8)
+        && validity.current(state, now);
+    if current {
+        let carrot = state.topic("carrotMan").ok()?;
+        let received = (carrot.receive_time * 1e9).round() as u64;
+        until_ns = until_ns
+            .min(validity.expires_ns)
+            .min(car.log_mono_time.checked_add(MAX_FRAME_NS)?)
+            .min(
+                received
+                    .min(carrot.log_mono_time)
+                    .checked_add(300_000_000)?,
+            );
+    }
+    Some(Evidence {
+        frame_ns,
+        until_ns,
+        connection,
+        used,
+        current,
+        generation: model
+            .get_jetlink()
+            .ok()?
+            .get_generation()
+            .ok()?
+            .to_str()
+            .ok()?
+            .to_owned(),
+    })
 }
 
 /// A slow render or a short gap in the tiles must not blink the badge.
@@ -117,6 +279,31 @@ mod tests {
             },
             now,
         )
+    }
+
+    #[test]
+    fn only_current_response_with_an_external_live_map_and_same_session_is_green() {
+        let mut sample = Evidence {
+            frame_ns: 1,
+            until_ns: 2,
+            connection: 3,
+            generation: "test".into(),
+            used: false,
+            current: false,
+        };
+        let stock = Some((true, 2));
+        let external = Some((false, 2));
+        assert_eq!(sample.classify(stock, true), Badge::Stock);
+        assert_eq!(sample.classify(external, true), Badge::Waiting);
+        sample.used = true;
+        assert_eq!(sample.classify(external, true), Badge::Released);
+        sample.current = true;
+        assert_eq!(sample.classify(external, true), Badge::Model);
+        assert_eq!(sample.classify(external, false), Badge::Released);
+        assert_eq!(sample.classify(stock, true), Badge::Released);
+        assert_eq!(sample.classify(None, true), Badge::Released);
+        sample.connection = 0;
+        assert_eq!(sample.classify(external, true), Badge::Released);
     }
 
     #[test]

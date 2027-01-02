@@ -1,7 +1,7 @@
 //! The NOO badge beside the driving model's badge (C3 and C4).
 use crate::{context::Context, onroad::model_renderer::math, paint::color, state::messages};
 use openpilot_jetlink::status;
-use openpilot_mapsd::noo::{State, Tracker};
+use openpilot_mapsd::noo::{self, Badge, Tracker};
 use openpilot_ui_framework::{
     draw::{Draw, RoundedOutline},
     geometry::{Point, Rect},
@@ -10,30 +10,37 @@ use openpilot_ui_framework::{
 };
 use std::path::Path;
 
-const PERIOD: f64 = 0.25;
-
 #[derive(Default)]
 pub(crate) struct NooHud {
-    next: f64,
     tracker: Tracker,
-    pub state: Option<State>,
+    pub state: Option<Badge>,
 }
 
 impl NooHud {
     pub fn refresh(&mut self, context: &Context) {
         let now = (context.now_monotonic)();
-        if now < self.next {
-            return;
-        }
-        self.next = now + PERIOD;
         let egpu = context.ui.borrow().slow.usbgpu_active;
         let sm = context.messages.borrow();
         let guided = messages::carrot_man(&sm.state).is_ok_and(|man| man.get_n_go_pos_dist() > 0);
-        self.state = self.tracker.read(
-            now,
-            || egpu || status::noo_model_active(Path::new(status::MODEL_STATUS), now),
-            guided,
-        );
+        self.state = self
+            .tracker
+            .read(
+                now,
+                || egpu || status::noo_model_active(Path::new(status::MODEL_STATUS), now),
+                guided,
+            )
+            .map(|legacy| {
+                let connection = messages::model(&sm.state).ok().and_then(|model| {
+                    let action = model.get_action().ok()?;
+                    (sm.state.topic("modelV2").ok()?.fresh(now, 0.15)
+                        && action.get_noo_map_used()
+                        && action.get_noo_guidance_key() != 0
+                        && action.get_noo_expires_mono_time() > (now * 1e9) as u64)
+                        .then(|| openpilot_messaging::parallax::Session::read(model))?
+                        .map(|session| session.connection)
+                });
+                noo::badge(now, legacy, Some(connection.unwrap_or_default())).0
+            });
     }
 
     /// Left of the model badge on C3. Above the reserved DM inset on C4.
@@ -53,7 +60,7 @@ impl NooHud {
         } else {
             (22.0, 10.0, 5.0, 6.0)
         };
-        let text = "NOO";
+        let text = state.text();
         let font_size = if big {
             font_size
         } else {
@@ -98,9 +105,11 @@ impl NooHud {
         };
         let dark = color(0, 0, 0, 150);
         let (fill, tint) = match state {
-            State::Active => (color(0, 200, 70, 235), color(0, 0, 0, 255)),
-            State::Waiting => (dark, color(255, 255, 255, 210)),
-            State::NoMap => (dark, color(255, 165, 0, 230)),
+            Badge::Model => (color(0, 200, 70, 235), color(0, 0, 0, 255)),
+            Badge::Stock => (dark, color(192, 140, 255, 255)),
+            Badge::Released => (dark, color(255, 186, 65, 255)),
+            Badge::Waiting => (dark, color(255, 255, 255, 210)),
+            Badge::NoMap => (dark, color(255, 165, 0, 230)),
         };
         draw.rounded_segments(badge, 0.35, 8, fill, false)?;
         draw.rounded_outline(
@@ -109,7 +118,7 @@ impl NooHud {
                 roundness: 0.35,
                 segments: 8,
                 thickness: if big { 3.0 } else { 2.0 },
-                color: if state == State::Active { fill } else { tint },
+                color: if state == Badge::Model { fill } else { tint },
             },
         )?;
         crate::paint::text(

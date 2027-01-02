@@ -35,8 +35,15 @@ function destinationTrial(api, compact) {
       }
       if (request.url().split('?')[0] === api + 'map.png') {
         assert.equal(request.method(), 'GET');
-        trial.frames++;
         const query = new URL(request.url()).searchParams;
+        if (query.get('input') === '1') {
+          const noo_input = trial.map === 'follow' ? { state: 'model', ttl_ms: 150 }
+            : trial.map === 'follow-no-model' ? { state: 'stock', ttl_ms: 150 } : null;
+          return route.fulfill({ status: 204, headers: {
+            'X-Nav-Map-Status': 'input', 'X-Nav-Map-Guidance': JSON.stringify({ noo_input }),
+          } });
+        }
+        trial.frames++;
         if (trial.map === 'follow' || trial.map === 'follow-no-model') {
           assert.equal(query.get('follow'), '1');
           const cached = query.get('bg') === '1-100';
@@ -177,6 +184,7 @@ export async function checkDestination(page, base, checkAccessibility) {
     assert.ok(trial.reused);
     trial.map = 'follow-no-model';
     await pane.getByText(lang.noo, { exact: true }).waitFor({ state: 'detached' });
+    await pane.getByText(lang.stockMap, { exact: true }).waitFor();
     assert.ok(await canvas.isVisible());
     assert.ok(await pane.getByText(lang.turnLeft + ' 170m', { exact: true }).isVisible());
     trial.map = 'follow';
@@ -197,6 +205,9 @@ export async function checkDestination(page, base, checkAccessibility) {
     await page.getByRole('dialog').locator('.destination-picker').waitFor();
     await page.keyboard.press('Escape');
     await pane.locator('.drive-mapbox__search:focus').waitFor();
+    trial.map = 'route_recheck';
+    await pane.getByText(lang.route_recheck, { exact: true }).waitFor();
+    assert.equal(await pane.locator('.device-map__notice').count(), 0);
     trial.map = 'position';
     await page.locator('.drive-mapbox[data-map-status=position]').waitFor();
     assert.equal(await frame.count(), 0, 'a lost position clears the map at once');

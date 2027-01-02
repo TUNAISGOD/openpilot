@@ -166,7 +166,7 @@ fields! {
 
 choices! {
     VisionStatus { Waiting, Running, Stale }
-    NooState { Active, Waiting, NoMap }
+    NooState { Active, Waiting, NoMap, Stock, Released }
     Device { C3, C4 }
     ControlState { Disengaged, Engaged, Override }
     AlertSize { Small, Mid, Full }
@@ -466,7 +466,10 @@ mod tests {
 
     fn full() -> UiSnapshot {
         let mut now = UiSnapshot::default();
-        now.tuna = Some(Tuna { lane: Some(LanePosition { index: 8, count: 10, confirmed: false }), ..Tuna::default() });
+        now.tuna = Some(Tuna {
+            lane: Some(LanePosition { index: 8, count: 10, confirmed: false }),
+            ..Tuna::default()
+        });
         now.drive.state = ControlState::Override;
         now.drive.alert = Some(Alert {
             system: Some(SystemAlert::Blindspot),

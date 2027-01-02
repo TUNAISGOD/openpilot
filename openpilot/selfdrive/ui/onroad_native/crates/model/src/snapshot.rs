@@ -56,8 +56,22 @@ pub struct PlotSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NooState {
     Active,
+    Stock,
+    Released,
     Waiting,
     NoMap,
+}
+
+impl NooState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "NOO",
+            Self::Stock => "순정 지도",
+            Self::Released => "입력 해제",
+            Self::Waiting => "NOO 대기",
+            Self::NoMap => "NOO 지도 없음",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

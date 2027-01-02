@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiJson, guidePageBlob, navigationPreview, HttpError, updateSetting } from '@carrot/protocol';
+import { apiJson, guidePageBlob, navigationInput, navigationPreview, HttpError, updateSetting } from '@carrot/protocol';
 import { apiBlob } from '../src/http.ts';
 import { partial } from './consumer.ts';
 
@@ -54,6 +54,27 @@ test('a setting write gets 15 seconds for the device to persist and verify it', 
 
 const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 1);
 const imageHeaders = { 'Content-Type': 'image/png', 'Content-Length': String(png.length) };
+
+test('model input has a separate, bounded lease and ignores a legacy ready bit', async t => {
+  const replies = [
+    { noo: true }, { noo_input: { state: 'stock', ttl_ms: 125 } },
+    { noo_input: { state: 'model', ttl_ms: 100 } }, { noo_input: { state: 'released', ttl_ms: 20 } },
+    { noo_input: { state: 'model', ttl_ms: 151 } }, { noo_input: { state: 'sent', ttl_ms: 120 } },
+  ];
+  intercept(t, url => {
+    assert.equal(url.search, '?input=1');
+    return new Response(null, { status: 204, headers: {
+      'X-Nav-Map-Status': 'input', 'X-Nav-Map-Guidance': JSON.stringify(replies.shift()),
+    } });
+  });
+  const read = () => navigationInput(new AbortController().signal);
+  assert.equal(await read(), undefined);
+  assert.deepEqual(await read(), { state: 'stock', ttl: 125 });
+  assert.deepEqual(await read(), { state: 'model', ttl: 100 });
+  assert.deepEqual(await read(), { state: 'released', ttl: 20 });
+  assert.equal(await read(), undefined);
+  assert.equal(await read(), undefined);
+});
 
 test('map preview distinguishes advisory status from a complete PNG', async t => {
   const frame = (status, reason) => new Response(status === 200 ? png : null, {

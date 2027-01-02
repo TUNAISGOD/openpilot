@@ -191,7 +191,7 @@ impl Sweep {
 
     /// 다음에 읽을 때까지 쉬는 시간.
     fn rest(&self) -> Duration {
-        if self.values.signal_light.wanted { SIGNAL_TICK } else { TICK }
+        if self.values.signal_light.wanted || self.values.noo.is_some() { SIGNAL_TICK } else { TICK }
     }
 
     /// 화면에 알릴 값이 바뀌었으면 참. 첫 번째는 늘 알린다.

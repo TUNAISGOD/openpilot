@@ -577,6 +577,11 @@ fn panel_status(has_token: bool, status: Option<&str>, has_pose: bool) -> Option
         Some("route_recalculating") => {
             Some(["경로 재탐색 중", "Recalculating route", "正在重新规划路线"])
         }
+        Some("route_recheck") => Some([
+            "정차 중 재확인 대기",
+            "Stopped · awaiting confirmation",
+            "停车中，等待重新确认",
+        ]),
         _ if !has_pose => Some(position),
         Some("last_fix") => Some(["마지막 위치", "Last position", "最后位置"]),
         Some("route_position") => Some([
@@ -619,6 +624,10 @@ mod tests {
         assert_eq!(
             ko.pick(panel_status(true, Some("route_wait"), true).unwrap()),
             "경로 대기 중"
+        );
+        assert_eq!(
+            ko.pick(panel_status(true, Some("route_recheck"), false).unwrap()),
+            "정차 중 재확인 대기"
         );
         assert_eq!(panel_status(true, Some("active"), true), None);
         let notice = display::TurnNotice {

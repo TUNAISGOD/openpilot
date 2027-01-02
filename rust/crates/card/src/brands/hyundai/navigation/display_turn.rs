@@ -135,6 +135,19 @@ impl Preview {
     }
 }
 
+/// A non-actionable notice. Never put an expired point back into points,
+/// Preview, or the independent selected-turn tracker.
+#[derive(Clone, Copy)]
+struct Stopped {
+    route: u64,
+    selection: u64,
+    side: u8,
+    first: u64,
+    target: f64,
+    since: u64,
+    last: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct DisplayTurns {
     tick: Option<u64>,
@@ -149,6 +162,7 @@ pub(crate) struct DisplayTurns {
     passed_turn: Option<(Point, u64)>,
     points: Vec<Point>,
     merges: Vec<MergePoint>,
+    stopped: Option<Stopped>,
 }
 
 fn fresh(now: u64, stamp: u64, limit: u64) -> bool {
@@ -226,6 +240,7 @@ impl DisplayTurns {
     }
 
     fn reset_selection(&mut self) {
+        self.stopped = None;
         self.selection = None;
         self.points.clear();
         self.merges.clear();
@@ -237,6 +252,7 @@ impl DisplayTurns {
         self.merges
             .retain(|p| fresh(now, p.last_seen, MERGE_AGE) && p.target >= self.odometer);
         if !self.live(now) {
+            self.stopped = None;
             self.points.clear();
             self.merges.clear();
             self.interrupted_selection = None;
@@ -291,6 +307,7 @@ impl DisplayTurns {
             0x4B4 => {
                 self.position = (offset != 8191 && (raw >> 21) & 511 < 510).then_some(stamp);
                 if self.position.is_none() {
+                    self.stopped = None;
                     self.points.clear();
                     self.merges.clear();
                     self.interrupted_selection = None;
@@ -465,6 +482,92 @@ impl DisplayTurns {
                 _ => None,
             },
         }
+    }
+
+    /// Called after the normal preview and control fields have been
+    /// determined. The budget freezes at expiry, so repeated stopped
+    /// samples can never extend the deadline.
+    pub(crate) fn recheck_until(
+        &mut self,
+        preview: &Preview,
+        route: Route,
+        standstill: bool,
+        speed: f64,
+        left: bool,
+        right: bool,
+    ) -> Option<u64> {
+        let old = self.stopped.take();
+        let Route::Active(start) = route else {
+            return None;
+        };
+        let now = self.tick?;
+        let selection = self.selection?;
+        if !standstill
+            || !(0.0..1.0).contains(&speed)
+            || preview.status != 2
+            || preview.continuity_lost
+            || selection.epoch < start
+            || !fresh(now, selection.stamp, ROUTE_AGE)
+            || !self.live(now)
+            || !self.road.is_some_and(|(class, _)| matches!(class, 0 | 5))
+            || self.invalid_stub.is_some()
+        {
+            return None;
+        }
+        let opposite = |side| if side == 1 { right } else { left };
+        let previous = old.filter(|s| {
+            s.route == start
+                && s.selection == selection.epoch
+                && now > s.last
+                && fresh(now, s.last, MAX_GAP)
+                && !opposite(s.side)
+        });
+        if let Some(turn) = preview.turn.as_ref().filter(|t| {
+            t.city
+                && t.connectable
+                && !opposite(t.side)
+                && (1.0..=CITY_MAX_DISTANCE).contains(&t.distance)
+        }) {
+            let point = self.points.iter().find(|p| {
+                p.first_seen == turn.first_seen
+                    && p.city
+                    && p.side == turn.side
+                    && !p.passed
+                    && p.moving <= MOVING_AGE
+            })?;
+            let since = previous
+                .filter(|s| s.first == turn.first_seen && s.side == turn.side)
+                .map_or(now, |s| s.since);
+            self.stopped = Some(Stopped {
+                route: start,
+                selection: selection.epoch,
+                side: turn.side,
+                first: turn.first_seen,
+                target: point.target,
+                since,
+                last: now,
+            });
+            return None;
+        }
+        let mut s = previous?;
+        let expiry = s.first.checked_add(ROUTE_AGE)?;
+        let budget = expiry.checked_sub(s.since)?.min(60 * SECOND);
+        let until = expiry
+            .checked_add(budget)?
+            .min(selection.stamp.checked_add(ROUTE_AGE)?);
+        if now <= expiry
+            || now > until
+            || !(1.0..=CITY_MAX_DISTANCE).contains(&(s.target - self.odometer))
+            || self
+                .points
+                .iter()
+                .any(|p| !p.passed && p.target < s.target + NEARBY_TURN)
+        {
+            return None;
+        }
+        s.last = now;
+        self.stopped = Some(s);
+        Some(until)
     }
 
     fn closest_turn(
@@ -652,6 +755,171 @@ mod tests {
                 preview = self.tick(self.ms + 500, speed, vec![frame(0x4B9, ACTIVE)]);
             }
             preview
+        }
+    }
+
+    fn stopped(moving: u64, distance: u16, since: u64) -> Driver {
+        let mut d = Driver::default();
+        d.tick(1_000, 0., vec![frame(0x4B9, ACTIVE), city(-64, distance)]);
+        // Keep the route live independently of the age of the turn.
+        d.turns.points[0].moving = moving * MS;
+        d.turns.selection.as_mut().unwrap().stamp = 231_000 * MS;
+        d.turns.tick = Some(since * MS);
+        d.turns.road = Some((0, since * MS));
+        d.turns.position = Some(since * MS);
+        let preview = d.turns.preview(d.route.route(), 0, 0., None);
+        assert!(d
+            .turns
+            .recheck_until(&preview, d.route.route(), true, 0., false, false)
+            .is_none());
+        d
+    }
+
+    fn wait(
+        d: &mut Driver,
+        ms: u64,
+        speed: f64,
+        standstill: bool,
+        frames: Vec<Frame>,
+    ) -> Option<u64> {
+        let preview = d.tick(ms, speed, frames);
+        let until =
+            d.turns
+                .recheck_until(&preview, d.route.route(), standstill, speed, false, false);
+        if until.is_some() {
+            assert!(preview.turn.is_none());
+            assert!(!preview.confirms_followup(SECOND));
+            assert!(!preview.permits_exit(1, 72., SECOND));
+        }
+        until
+    }
+
+    macro_rules! boundary {
+        ($name:ident, $moving:expr, $distance:expr, $now:expr, $speed:expr, $stopped:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                let mut d = stopped($moving, $distance, 360_750);
+                let observed = wait(&mut d, $now, $speed, $stopped, vec![]);
+                assert_eq!(observed.is_some(), $expected);
+                if let Some(until) = observed {
+                    assert_eq!(until, 361_250 * MS);
+                }
+            }
+        };
+    }
+    boundary!(age_359_99, 174_450, 72, 360_990, 0., true, false);
+    boundary!(age_360, 174_450, 72, 361_000, 0., true, false);
+    boundary!(age_360_01, 174_450, 72, 361_010, 0., true, true);
+    boundary!(moving_179_99, 179_990, 72, 361_010, 0., true, true);
+    boundary!(moving_180, 180_000, 72, 361_010, 0., true, true);
+    boundary!(moving_180_01, 180_010, 72, 361_010, 0., true, false);
+    boundary!(speed_099, 174_450, 72, 361_010, 0.99, true, true);
+    boundary!(speed_100, 174_450, 72, 361_010, 1., true, false);
+    boundary!(creeping, 174_450, 72, 361_010, 0.1, false, false);
+    boundary!(negative_speed, 174_450, 72, 361_010, -0.1, true, false);
+    boundary!(invalid_speed, 174_450, 72, 361_010, f64::NAN, true, false);
+    boundary!(first_metre, 174_450, 1, 361_010, 0., true, true);
+    boundary!(inside_window, 174_450, 300, 361_010, 0., true, true);
+    boundary!(outside_window, 174_450, 301, 361_010, 0., true, false);
+    boundary!(just_under_half_second, 174_450, 72, 361_249, 0., true, true);
+    boundary!(
+        invalid_infinite_speed,
+        174_450,
+        72,
+        361_010,
+        f64::INFINITY,
+        true,
+        false
+    );
+    boundary!(exact_half_second, 174_450, 72, 361_250, 0., true, true);
+    boundary!(over_half_second, 174_450, 72, 361_251, 0., true, false);
+
+    #[test]
+    fn selection_end_caps_stop_budget_even_when_the_point_expires_later_than_the_first_selection() {
+        let mut d = stopped(174_450, 72, 360_750);
+        d.turns.selection.as_mut().unwrap().stamp = 1_010 * MS;
+        assert_eq!(wait(&mut d, 361_010, 0., true, vec![]), Some(361_010 * MS));
+        assert!(wait(&mut d, 361_011, 0., true, vec![]).is_none());
+    }
+
+    #[test]
+    fn selection_cancel_reroute_change_and_same_number_reselection_drop_wait() {
+        for frames in [
+            vec![frame(0x4B9, PATH)],
+            vec![frame(0x4B9, RECALCULATING)],
+            vec![frame(0x4B9, ACTIVE + (1 << 13))],
+            vec![frame(0x4B9, RECALCULATING), frame(0x4B9, ACTIVE)],
+            vec![frame(0x4B9, ACTIVE + (1 << 13)), frame(0x4B9, ACTIVE)],
+            vec![city(64, 72)],
+            vec![stub(0xA9, -64, 72, false)],
+        ] {
+            let mut d = stopped(174_450, 72, 360_750);
+            assert!(wait(&mut d, 361_010, 0., true, vec![]).is_some());
+            assert!(wait(&mut d, 361_020, 0., true, frames).is_none());
+            assert!(wait(&mut d, 361_030, 0., true, vec![frame(0x4B9, ACTIVE)]).is_none());
+        }
+    }
+
+    #[test]
+    fn stop_budget_is_fixed_and_never_survives_departure_or_bad_time() {
+        for (ms, speed, standstill) in [
+            (361_009, 0., true),
+            (361_010, 0., true),
+            (361_011, 0., false),
+            (361_011, 1., true),
+            (361_251, 0., true),
+        ] {
+            let mut d = stopped(174_450, 72, 360_750);
+            assert!(wait(&mut d, 361_010, 0., true, vec![]).is_some());
+            assert!(wait(&mut d, ms, speed, standstill, vec![]).is_none());
+            assert!(wait(&mut d, ms + 1, 0., true, vec![]).is_none());
+        }
+    }
+
+    #[test]
+    fn long_signal_wait_ends_at_420_even_with_fresh_selection() {
+        let mut d = stopped(174_450, 72, 290_000);
+        for ms in (290_500..=421_000).step_by(500) {
+            let end = wait(&mut d, ms, 0., true, vec![frame(0x4B9, ACTIVE)]);
+            assert_eq!(end, (ms > 361_000).then_some(421_000 * MS));
+        }
+        assert!(wait(&mut d, 421_001, 0., true, vec![]).is_none());
+    }
+
+    #[test]
+    fn stale_selection_can_loss_and_non_drive_drop_wait() {
+        use openpilot_cereal::car_capnp::car_state::GearShifter::*;
+        for (gear, valid, timeout) in [
+            (Park, true, false),
+            (Reverse, true, false),
+            (Neutral, true, false),
+            (Drive, false, false),
+            (Drive, true, true),
+        ] {
+            let mut d = stopped(174_450, 72, 360_750);
+            let live = gear == Drive && valid && !timeout;
+            let preview = d.feed(361_010, 0., vec![], live);
+            assert!(d
+                .turns
+                .recheck_until(&preview, d.route.route(), true, 0., false, false)
+                .is_none());
+        }
+        let mut d = stopped(174_450, 72, 360_750);
+        d.turns.selection.as_mut().unwrap().stamp = SECOND;
+        assert!(wait(&mut d, 361_010, 0., true, vec![]).is_none());
+    }
+
+    #[test]
+    fn temporary_loss_of_position_or_opposite_signal_cannot_resume_wait() {
+        for frames in [vec![frame(0x4B4, 8191)], vec![]] {
+            let mut d = stopped(174_450, 72, 360_750);
+            let opposite = frames.is_empty();
+            let preview = d.tick(361_010, 0., frames);
+            assert!(d
+                .turns
+                .recheck_until(&preview, d.route.route(), true, 0., false, opposite)
+                .is_none());
+            assert!(wait(&mut d, 361_020, 0., true, vec![]).is_none());
         }
     }
 

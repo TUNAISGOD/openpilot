@@ -1,6 +1,7 @@
 //! Observation-only output. Neither the model nor junction publisher reads it.
-use super::{car_state, log_site, Fields, Logger, Record, Value};
-use openpilot_mapsd::stock_route::MatchFailure;
+use super::{car_state, log_site, Logger, Record, Value};
+use openpilot_mapsd::stock_route::{MatchFailure, MatchTrace};
+use openpilot_navd::stock_turn::{CITY_AGE_NS, RAMP_AGE_NS};
 use std::{
     fs,
     io::{self, Write},
@@ -44,9 +45,63 @@ pub(super) fn rejection(failure: MatchFailure) -> &'static str {
 pub(super) struct Diagnostic {
     last: Option<(&'static str, &'static str, u64)>,
     render_failed: bool,
+    pub(super) trace: MatchTrace,
+    candidate: Option<(u64, u64, u64)>,
+    low_speed: bool,
+    candidate_expired: bool,
 }
 
 impl Diagnostic {
+    pub(super) fn start(&mut self, car: Option<car_state::Reader<'_>>, now: f64, slow: bool) {
+        self.trace = MatchTrace::default();
+        self.low_speed = slow || car.is_some_and(|c| c.get_standstill());
+        self.candidate_expired = false;
+        let old = self.candidate.take();
+        let Some(car) = car else { return };
+        let route = car.get_vehicle_navi_display_route();
+        let epoch = route.get_start_mono_time();
+        let selection = route.get_display_start_mono_time();
+        if route.get_status() != 2
+            || route.get_display_status() != 2
+            || epoch == 0
+            || selection < epoch
+        {
+            return;
+        }
+        let now = (now * 1e9) as u64;
+        let stamp = route.get_turn_mono_time();
+        // card clears the candidate at expiry even when stopped. Retain
+        // just its deadline, never the turn, across that transition.
+        self.candidate = if stamp >= epoch && stamp <= now {
+            let age = if route.get_city_turn() {
+                CITY_AGE_NS
+            } else {
+                RAMP_AGE_NS
+            };
+            stamp.checked_add(age).map(|end| (epoch, selection, end))
+        } else {
+            old.filter(|&(e, s, end)| {
+                e == epoch && s == selection && now >= end && now - end <= 60_000_000_000
+            })
+        };
+        self.candidate_expired = self.candidate.is_some_and(|(_, _, end)| now > end)
+            || route.get_display_recheck_until_mono_time() > now;
+    }
+
+    fn fields(&self, reason: &str, source: &str, mono_ns: u64) -> serde_json::Value {
+        let mut value = if self.trace.stage.is_empty() {
+            serde_json::json!({"stage":"outside_graph", "end":reason})
+        } else {
+            serde_json::json!(self.trace)
+        };
+        value["reason"] = reason.into();
+        value["source"] = source.into();
+        value["mono_ns"] = mono_ns.into();
+        value["low_speed"] = self.low_speed.into();
+        value["candidate_expired"] = self.candidate_expired.into();
+        value
+    }
+
     /// A successful geometry lookup cannot clear a render failure. Between
     /// render attempts let the original failure age out on its own timestamp.
     pub(super) fn before_render(
@@ -97,15 +152,15 @@ impl Diagnostic {
         if !self.due(reason, source, mono_ns) {
             return;
         }
-        let _ = write_snapshot(Path::new(PATH), reason, source, mono_ns);
+        let data = self.fields(reason, source, mono_ns);
+        let _ = write_snapshot(Path::new(PATH), &data, mono_ns);
         if unchanged_disabled {
             return;
         }
         if let Some(logger) = logger {
-            let mut fields = Fields::default();
-            fields.insert("reason".into(), Value::Text(reason.into()));
-            fields.insert("source".into(), Value::Text(source.into()));
-            fields.insert("mono_ns".into(), Value::Integer(mono_ns.into()));
+            let Ok(Value::Object(fields)) = Value::from_json(data) else {
+                return;
+            };
             if let Ok(record) = Record::event("mapsdStockMatch", Vec::new(), fields) {
                 let _ = logger.emit(log_site!(), record);
             }
@@ -113,11 +168,10 @@ impl Diagnostic {
     }
 }
 
-fn write_snapshot(path: &Path, reason: &str, source: &str, mono_ns: u64) -> io::Result<()> {
+fn write_snapshot(path: &Path, data: &serde_json::Value, mono_ns: u64) -> io::Result<()> {
     let temp = path.with_extension(format!("{}.{mono_ns}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&temp)?;
     let result = (|| {
-        let data = serde_json::json!({"reason":reason,"source":source,"mono_ns":mono_ns});
         file.write_all(data.to_string().as_bytes())?;
         drop(file);
         fs::rename(&temp, path)
@@ -131,6 +185,36 @@ fn write_snapshot(path: &Path, reason: &str, source: &str, mono_ns: u64) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_during_standstill_keeps_legacy_reason_and_clears_with_the_route() {
+        let mut message = capnp::message::Builder::new_default();
+        let mut car = message.init_root::<car_state::Builder>();
+        car.set_standstill(true);
+        let mut nav = car.reborrow().init_vehicle_navi_display_route();
+        nav.set_status(2);
+        nav.set_display_status(2);
+        nav.set_start_mono_time(1);
+        nav.set_display_start_mono_time(1);
+        nav.set_city_turn(true);
+        nav.set_turn_mono_time(1_000_000_000);
+        let mut diagnostic = Diagnostic::default();
+        diagnostic.start(Some(car.reborrow_as_reader()), 361., false);
+        assert!(diagnostic.low_speed && !diagnostic.candidate_expired);
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_turn_mono_time(0);
+        diagnostic.start(Some(car.reborrow_as_reader()), 361.01, false);
+        let json = diagnostic.fields("stock_low_speed", "stock", 1);
+        assert_eq!(json["reason"], "stock_low_speed");
+        assert_eq!(json["low_speed"], true);
+        assert_eq!(json["candidate_expired"], true);
+        car.reborrow()
+            .get_vehicle_navi_display_route()
+            .set_status(3);
+        diagnostic.start(Some(car.reborrow_as_reader()), 361.02, true);
+        assert!(!diagnostic.candidate_expired);
+    }
 
     #[test]
     fn skipped_lookup_does_not_refresh_or_replay_failure() {
@@ -163,16 +247,23 @@ mod tests {
     #[test]
     fn snapshot_replaces_only_the_public_fields() {
         let path = std::env::temp_dir().join(format!("mapsd-diag-{}.json", std::process::id()));
-        write_snapshot(&path, "stock_position", "none", 23).unwrap();
+        let mut diagnostic = Diagnostic::default();
+        let before = diagnostic.fields("stock_position", "none", 23);
+        write_snapshot(&path, &before, 23).unwrap();
         let old = fs::File::open(&path).unwrap();
-        write_snapshot(&path, "stock_matched", "stock", 45).unwrap();
+        diagnostic.trace.stage = "after_branch";
+        diagnostic.trace.end = "complete";
+        let after = diagnostic.fields("stock_matched", "stock", 45);
+        assert_eq!(after["stage"], "after_branch");
+        assert!(after.get("route_id").is_none() && after.get("position").is_none());
+        write_snapshot(&path, &after, 45).unwrap();
         assert_eq!(
             serde_json::from_reader::<_, serde_json::Value>(old).unwrap(),
-            serde_json::json!({"reason":"stock_position","source":"none","mono_ns":23})
+            before
         );
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
-            serde_json::json!({"reason":"stock_matched","source":"stock","mono_ns":45})
+            after
         );
         fs::remove_file(path).unwrap();
     }

@@ -61,6 +61,7 @@ pub(crate) fn read(path: &Path, max_age: Duration) -> Option<(String, Vec<u8>)> 
             Some(("ready".into(), bytes.split_off(separator + 1)))
         }
         Ok("ready" | "") | Err(_) => Some((MATCHING.into(), Vec::new())),
+        Ok("route_recheck") if !fresh => Some((MATCHING.into(), Vec::new())),
         Ok(reason) => Some((reason.into(), Vec::new())),
     }
 }
@@ -99,6 +100,12 @@ mod tests {
         assert_eq!(
             read(&path, Duration::from_secs(2)),
             Some(("ready".into(), b"png".to_vec()))
+        );
+        assert_eq!(read(&path, Duration::ZERO), Some((MATCHING.into(), vec![])));
+        fs::write(&path, b"route_recheck\n").unwrap();
+        assert_eq!(
+            read(&path, Duration::from_secs(2)),
+            Some(("route_recheck".into(), vec![]))
         );
         assert_eq!(read(&path, Duration::ZERO), Some((MATCHING.into(), vec![])));
         for reason in ["route_recalculating", "route_deviated", "route", MATCHING] {

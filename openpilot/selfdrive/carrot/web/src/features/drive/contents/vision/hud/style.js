@@ -89,7 +89,9 @@ html:not([data-carrot-mini-hud="1"]) #carrotMiniHud { display:none !important; }
   font-size:calc(var(--chud-devtemp-font) * 1.35);line-height:1;border-top-right-radius:6px;
   padding:var(--chud-devtemp-pad-block) var(--chud-devtemp-pad-inline);
   color:rgba(255,255,255,.82);background:#000;letter-spacing:.04em;white-space:nowrap}
-.chud-noo[data-state="active"]{color:#000;background:#00c846}
+.chud-noo[data-state="model"]{color:#000;background:#00c846}
+.chud-noo[data-state="stock"]{color:#c08cff;box-shadow:inset 0 0 0 2px currentColor}
+.chud-noo[data-state="released"]{color:#ffba41}
 .chud-noo[data-state="no_map"]{color:#ffa500}
 
 /* accel/steer 게이지 */

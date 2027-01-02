@@ -67,7 +67,7 @@ pub(super) struct Tracking {
     pub(super) junction: Option<Junction>,
 }
 
-fn in_window(candidate: Candidate, distance: f64) -> bool {
+pub(super) fn in_window(candidate: Candidate, distance: f64) -> bool {
     let window = if candidate.turn.city {
         (candidate.distance * 0.10).clamp(10., 22.)
     } else {

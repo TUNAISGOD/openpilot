@@ -1,3 +1,14 @@
+export type NooInput = 'model' | 'stock' | 'waiting' | 'released' | 'no_map';
+
+/** Independent from the legacy raster-ready bit, even on older devices. */
+export function modelInput(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return;
+  const { state, ttl_ms: ttl } = raw as { state: NooInput; ttl_ms: number };
+  if (!['model', 'stock', 'waiting', 'released', 'no_map'].includes(state)
+    || !Number.isInteger(ttl) || ttl < 0 || ttl > 150) return;
+  return { state, ttl };
+}
+
 export interface MapGuidance {
   status: string;
   maneuver: 'turn' | 'exit' | 'ramp' | 'merge' | 'ahead' | null;

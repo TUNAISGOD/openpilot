@@ -627,12 +627,49 @@ fn little_cores() {
     let _ = rustix::process::nice(15);
 }
 
+// A slow tile lookup must never prolong a model badge. Keep this observer
+// separate from the model renderer, stock tracker, and their poll cadence.
+fn observe_input(stop: Arc<AtomicBool>) {
+    let Ok(mut sub) = SubMaster::for_runtime(
+        &[
+            "modelV2",
+            "carrotMan",
+            "navRoute",
+            "navInstructionCarrot",
+            "carState",
+        ],
+        Options::default(),
+    ) else {
+        return;
+    };
+    let path = Path::new(noo::INPUT_PATH);
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut previous = Vec::new();
+    while !stop.load(Ordering::Relaxed) && sub.update(Duration::from_millis(100)).is_ok() {
+        let sample = noo::observe(&sub.state, monotonic());
+        let Ok(bytes) = serde_json::to_vec(&sample) else {
+            continue;
+        };
+        if bytes != previous
+            && std::fs::write(&temp, &bytes).is_ok()
+            && std::fs::rename(&temp, path).is_ok()
+        {
+            previous = bytes;
+        }
+    }
+    let _ = std::fs::remove_file(temp);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
     little_cores();
+    let observer_stop = Arc::clone(&stop);
+    let _observer = std::thread::Builder::new()
+        .name("noo-display".into())
+        .spawn(move || observe_input(observer_stop));
     let params = openpilot_params::Params::for_runtime()?;
     let mut sub = SubMaster::for_runtime(
         &[
@@ -883,6 +920,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             observation,
             approach_retry.ready(now) && map_retry.ready(now),
         );
+        diagnostic.start(
+            stock_input,
+            now,
+            fix.as_ref().is_some_and(|f| f.speed < MIN_SPEED),
+        );
         let mut observation_reason = None;
         if let Some(tracked) = control_path.as_mut() {
             let turn = tracked.path.turn;
@@ -932,7 +974,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     result
                 } else {
-                    renderer.diagnose_stock_control(&mut tiles, motion.pose, exit)
+                    let mut comparison = None;
+                    let original = renderer.observe_stock_control(
+                        &mut tiles,
+                        motion.pose,
+                        exit,
+                        Some((&mut diagnostic.trace, &mut comparison)),
+                    );
+                    // An isolated first projection can only produce a boolean.
+                    // Never offer the comparison to acquire, render, or send_match.
+                    diagnostic.trace.short_aligned = comparison.map(|path| {
+                        ControlPath::new(path, motion, candidate)
+                            .and_then(|mut p| p.advance(motion, now))
+                            .is_some_and(|d| stock_refresh::in_window(candidate, d))
+                    });
+                    original
                 };
                 let next = match lookup {
                     Ok(path) => {

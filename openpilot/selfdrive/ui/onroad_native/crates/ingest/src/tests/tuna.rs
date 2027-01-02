@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::{Bench, FRAME_NS};
 use crate::Service;
-use crate::inputs::{JetsonLink, LinkFile, NooMap};
 use crate::car_capnp::car_state::GearShifter;
+use crate::inputs::{JetsonLink, LinkFile, NooMap};
 use crate::log_capnp::LongitudinalPersonality;
 use crate::log_capnp::jetlink_frame_status::{Grid8Profile, Source};
 
@@ -48,11 +48,21 @@ struct Jetson {
 const JETSON: Jetson = Jetson { frame: 10, connection: 7, section: 0, ms: 27.3 };
 
 fn model(bench: &mut Bench, jetson: &Jetson) {
+    model_input(bench, jetson, None);
+}
+
+fn model_input(bench: &mut Bench, jetson: &Jetson, valid: Option<bool>) {
+    let until = bench.now_ns + 125_000_000;
     bench.send(Service::ModelV2, |e| {
         let mut m = e.init_model_v2();
         m.set_frame_id(jetson.frame);
         let mut action = m.reborrow().init_action();
         action.set_parallax_session(true);
+        if let Some(key) = valid {
+            action.set_noo_map_used(true);
+            action.set_noo_guidance_key(u64::from(key));
+            action.set_noo_expires_mono_time(until);
+        }
         action.set_parallax_section(jetson.section);
         let mut link = m.init_jetlink();
         link.set_source(Source::Jetlink);
@@ -156,6 +166,28 @@ fn an_unverified_jetson_waits() {
 }
 
 #[test]
+fn input_needs_the_same_live_session_key_and_unexpired_frame() {
+    let mut bench = Bench::driving();
+    let mut show = |connection, key| {
+        let until = bench.now_ns + 125_000_000;
+        bench.builder.inputs_mut().files.noo = Some(NooMap::Model { connection, until });
+        bench.car_state(|mut car| car.set_parallax_connection(7));
+        model_input(&mut bench, &JETSON, key);
+        bench.next().tuna.as_ref().unwrap().noo
+    };
+    assert_eq!(show(7, Some(true)), Some(NooState::Active));
+    assert_eq!(show(7, Some(false)), Some(NooState::Released));
+    assert_eq!(show(8, Some(true)), Some(NooState::Released));
+    assert_eq!(show(7, None), Some(NooState::Released));
+    assert_eq!(show(7, Some(true)), Some(NooState::Active));
+    assert_eq!(bench.after(75_000_000).tuna.as_ref().unwrap().noo, Some(NooState::Released));
+    let until = bench.now_ns + 125_000_000;
+    bench.builder.inputs_mut().files.noo = Some(NooMap::Stock { until });
+    model_input(&mut bench, &JETSON, None);
+    assert_eq!(bench.next().tuna.as_ref().unwrap().noo, Some(NooState::Stock));
+}
+
+#[test]
 fn a_missing_map_is_a_fault_only_while_guided() {
     let mut bench = Bench::driving();
     let mut shown = |map, goal| {
@@ -164,7 +196,7 @@ fn a_missing_map_is_a_fault_only_while_guided() {
         bench.next().tuna.as_ref().unwrap().noo
     };
     assert_eq!(shown(None, 100), None);
-    assert_eq!(shown(Some(NooMap::Live), 0), Some(NooState::Active));
+    assert_eq!(shown(Some(NooMap::Live), 0), Some(NooState::Waiting));
     assert_eq!(shown(Some(NooMap::Unrouted), 0), Some(NooState::Waiting));
     assert_eq!(shown(Some(NooMap::Unrouted), 100), Some(NooState::NoMap));
     assert_eq!(shown(Some(NooMap::Missing), 0), Some(NooState::NoMap));

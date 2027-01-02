@@ -30,13 +30,39 @@ function page(answer) {
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const ok = (state) => ({ ok: true, json: async () => ({ state }) });
+const updated = (state) => ({ ok: true, json: async () => ({ state: "active", noo_input: { state, ttl_ms: 100 } }) });
+
+test("only fresh model evidence is green and its lease expires even with a pending request", async () => {
+  const timers = new Map();
+  let id = 0;
+  let next = "model";
+  const target = page(() => updated(next));
+  target.setTimeout = (run, ms) => { timers.set(++id, { run, ms }); return id; };
+  target.clearTimeout = (key) => timers.delete(key);
+  const trigger = async (key) => { const { run } = timers.get(key); timers.delete(key); await run(); };
+  const status = createNooStatus(target);
+  status.start();
+  await settle();
+  assert.equal(status.state(), "model");
+  assert.ok(timers.get(1).ms <= 100);
+  await trigger(1);
+  assert.equal(status.state(), "waiting");
+  next = "stock";
+  await trigger(2);
+  assert.equal(status.state(), "stock");
+  next = "released";
+  await trigger(4);
+  assert.equal(status.state(), "released");
+  status.stop();
+  assert.equal(timers.size, 0);
+});
 
 test("the badge follows the device's state and is hidden without one", () => {
   const node = { attrs: {}, dataset: {}, setAttribute(k, v) { this.attrs[k] = v; },
     toggleAttribute(k, on) { if (on) this.attrs[k] = ""; else delete this.attrs[k]; } };
   const badge = createNooBadge({ createElement: () => node });
   assert.equal("hidden" in node.attrs, true);
-  for (const state of ["active", "waiting", "no_map"]) {
+  for (const state of ["model", "stock", "released", "waiting", "no_map"]) {
     badge.set(state);
     assert.equal("hidden" in node.attrs, false);
     assert.equal(node.dataset.state, state);
@@ -60,7 +86,7 @@ test("it asks while the HUD shows, says whether carrot is guiding, and stops wit
   assert.deepEqual(target.asked, ["/api/navigation/noo?guided=0", "/api/navigation/noo?guided=1"]);
   status.stop();
   assert.equal(target.pending(), false);
-  assert.deepEqual(seen, ["active", "no_map", null]);
+  assert.deepEqual(seen, ["waiting", "no_map", null]);
 });
 
 test("an answer that arrives after the HUD closed is dropped", async () => {
@@ -78,7 +104,7 @@ test("a replay never shows the device's present state", async () => {
   const status = createNooStatus(target);
   status.start();
   await settle();
-  assert.equal(status.state(), "active");
+  assert.equal(status.state(), "waiting");
   target.CarrotVisionReplay = { isActive: () => true };
   await target.tick();
   assert.equal(status.state(), null);
@@ -95,7 +121,7 @@ test("one lost answer keeps the badge, a server without the address never shows 
   alive = false;
   t.mock.timers.setTime(11_000);
   await target.tick();
-  assert.equal(status.state(), "active");
+  assert.equal(status.state(), "waiting");
   t.mock.timers.setTime(14_000);
   await target.tick();
   assert.equal(status.state(), null);

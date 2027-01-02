@@ -476,7 +476,7 @@ impl Request {
                     target,
                     Target::Off
                         | Target::Status {
-                            reason: "route" | "route_recalculating",
+                            reason: "route" | "route_recalculating" | "route_recheck",
                             ..
                         }
                 ))
@@ -1140,7 +1140,7 @@ fn run(shared: &Weak<Mutex<Request>>, stop: &AtomicBool) {
             target,
             Target::Off
                 | Target::Status {
-                    reason: "route" | "route_recalculating",
+                    reason: "route" | "route_recalculating" | "route_recheck",
                     ..
                 }
         ) {
@@ -1576,6 +1576,26 @@ mod tests {
             assert_eq!(info.noo, active);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stopped_recheck_replaces_previous_raster_and_notice_and_rejects_late_results() {
+        let (area, model) = left_turn(false);
+        let mut r = Request::default();
+        let active = model.target(area);
+        r.set_input(active, Some(model), true, true, true, 1.);
+        r.replace_frame(r.frame_for(1.), vec![1, 2, 3]);
+        let old = r.generation;
+        let status = Target::Status {
+            epoch: active.epoch(),
+            reason: "route_recheck",
+        };
+        r.set_input(status, None, false, true, true, 1.1);
+        let frame = r.frame_for(1.1);
+        assert_eq!(frame.status, "route_recheck");
+        assert_eq!(r.reason(1.1), "route_recheck");
+        assert!(frame.turn.is_none() && frame.points.is_empty() && r.png.is_empty());
+        assert!(!r.accepts(old, 1., 1.2));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 import { createSignal, onSettled } from 'solid-js';
-import { navigationPreview, type MapGuidance } from '@carrot/protocol';
+import { navigationInput, navigationPreview, type MapGuidance, type NooInput } from '@carrot/protocol';
 import { createFollow } from './follow';
 
 const reasons = ['waiting', 'offroad', 'route', 'position', 'instruction', 'tiles', 'slow', 'stale',
   // The stock navigation's own route on a TUNA device.
-  'route_position', 'route_match', 'route_recalculating', 'unavailable'] as const;
+  'route_position', 'route_match', 'route_recheck', 'route_recalculating', 'unavailable'] as const;
 export type PreviewReason = Exclude<typeof reasons[number], 'unavailable'> | 'mapUnavailable' | 'mapError';
 
 // These say nothing about the frame already on screen. Keep it until it expires.
@@ -16,6 +16,7 @@ export function createPreview(intervalMs: number) {
   const [url, setUrl] = createSignal<string>();
   const [moving, setMoving] = createSignal(false);
   const [guidance, setGuidance] = createSignal<MapGuidance>();
+  const [input, setInput] = createSignal<NooInput>();
   let follow: ReturnType<typeof createFollow>;
   const attach = (canvas: HTMLCanvasElement) => { follow = createFollow(canvas); };
   const visible = () => moving() || !!url();
@@ -60,6 +61,7 @@ export function createPreview(intervalMs: number) {
       if (grace === undefined) {
         follow?.roadsOnly();
         setGuidance(undefined);
+        setInput(undefined);
         grace = window.setTimeout(() => clear(latest), 900);
       }
       return;
@@ -71,6 +73,38 @@ export function createPreview(intervalMs: number) {
     let session: AbortController | undefined;
     let timer: number | undefined;
     let staticRetry = false;
+    let inputTimer: number | undefined;
+    let inputExpiry: number | undefined;
+    async function pollInput(signal: AbortSignal) {
+      const started = performance.now();
+      let delay = 1000;
+      try {
+        const next = await navigationInput(signal);
+        if (signal.aborted) return;
+        clearTimeout(inputExpiry);
+        if (next === null) {
+          setInput(undefined);
+          return;
+        }
+        const remaining = (next?.ttl ?? 0) - (performance.now() - started);
+        if (grace !== undefined) {
+          setInput(undefined);
+          delay = 60;
+        } else if (next?.state === 'model' || next?.state === 'stock') {
+          setInput(remaining > 0 ? next.state : 'waiting');
+          if (remaining > 0) inputExpiry = window.setTimeout(() => setInput('waiting'), remaining);
+          delay = 60;
+        } else {
+          setInput(next?.state);
+          if (next) delay = 150;
+        }
+      } catch {
+        if (signal.aborted) return;
+        clearTimeout(inputExpiry);
+        setInput(undefined);
+      }
+      inputTimer = window.setTimeout(() => void pollInput(signal), delay);
+    }
     async function poll(signal: AbortSignal) {
       try {
         const started = performance.now();
@@ -100,6 +134,9 @@ export function createPreview(intervalMs: number) {
       session?.abort();
       session = undefined;
       clearTimeout(timer);
+      clearTimeout(inputTimer);
+      clearTimeout(inputExpiry);
+      setInput(undefined);
       clear('waiting');
     }
 
@@ -108,6 +145,7 @@ export function createPreview(intervalMs: number) {
       if (session) return;
       session = new AbortController();
       void poll(session.signal);
+      void pollInput(session.signal);
     }
 
     document.addEventListener('visibilitychange', resume);
@@ -124,7 +162,7 @@ export function createPreview(intervalMs: number) {
 
   /** The browser could not decode the frame it was given. */
   const reject = (src: string) => { if (src === current) clear('mapError'); };
-  return { url, reason, reject, attach, visible, moving, guidance };
+  return { url, reason, reject, attach, visible, moving, guidance, input };
 }
 
 export type Preview = ReturnType<typeof createPreview>;

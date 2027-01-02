@@ -230,6 +230,8 @@ async fn follow_forwards_only_a_bounded_background_id_and_snapshot_headers() {
         ("?bg=3-456&follow=1&unrelated=x", "?follow=1&bg=3-456"),
         ("?follow=1&bg=../bad", "?follow=1"),
         ("?bg=abc&follow=0", ""),
+        ("?input=1", "?input=1"),
+        ("?input=1&other=abc", ""),
     ] {
         let request = Request::builder()
             .uri(format!("{NAVIGATION_PREVIEW}{query}"))

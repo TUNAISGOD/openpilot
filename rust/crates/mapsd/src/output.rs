@@ -114,6 +114,17 @@ pub(crate) fn availability(path: &Path, now_ns: u64) -> Availability {
     }
 }
 
+/// Source class and strict expiry only. No route identifier crosses the display boundary.
+pub(crate) fn display_header(path: &Path, now_ns: u64) -> Option<(bool, u64)> {
+    let (_, map) = open_map(path)?;
+    usable(&map, now_ns).then(|| {
+        (
+            map.route_id == 0,
+            map.rendered_ns.saturating_add(500_000_000),
+        )
+    })
+}
+
 /// Whether the model has a route map now, from the header alone (screens).
 pub fn live(path: &Path, now_ns: u64) -> bool {
     availability(path, now_ns) == Availability::Live

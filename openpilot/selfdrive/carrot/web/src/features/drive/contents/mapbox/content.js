@@ -10,6 +10,7 @@ const STATUS_KEYS = Object.freeze({
   instruction: "drive_mapbox_instruction",
   route_position: "drive_mapbox_route_position",
   route_match: "drive_mapbox_route_match",
+  route_recheck: "drive_mapbox_route_recheck",
   route_recalculating: "drive_mapbox_route_recalculating",
   slow: "drive_mapbox_slow",
   unavailable: "drive_mapbox_unavailable",

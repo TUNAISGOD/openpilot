@@ -54,16 +54,19 @@ fn running(ui: &Ui<'_>) -> Option<Badge> {
         ("", Some(ms)) => write!(label, " · {ms:.1}ms"),
         (warning, _) => write!(label, " · {warning}"),
     };
-    _ = label.try_push_str(match tuna.noo {
-        Some(NooState::Active) => " · NOO",
-        Some(NooState::Waiting) => " · NOO 대기",
-        Some(NooState::NoMap) => " · NOO 지도 없음",
-        None => "",
-    });
+    if let Some(state) = tuna.noo {
+        _ = write!(label, " · {}", state.label());
+    }
     let color = match (tuna.warning.is_empty(), slow) {
         (false, _) => t.busy,
         (true, true) => t.error,
-        (true, false) => t.active,
+        (true, false) => match tuna.noo {
+            Some(NooState::Active) => super::tuna_panel::GREEN,
+            Some(NooState::Stock) => super::tuna_panel::PURPLE,
+            Some(NooState::Released) => super::tuna_panel::AMBER,
+            Some(NooState::NoMap) => super::tuna_panel::ORANGE,
+            _ => t.active,
+        },
     };
     Some(Badge { label, state: ComputeState::Active, color })
 }
@@ -77,7 +80,14 @@ impl ComputeBadge {
     pub fn draw(&mut self, ui: &Ui<'_>, layout: &Layout, p: &mut Painter<'_>) {
         if let Some(top) = &layout.compact_top {
             draw_compact(ui, top, p);
-        } else if let Some((badge, shown)) = self.shown.follow(ui, resolve(ui)) {
+            return;
+        }
+        let current = resolve(ui);
+        if let Some((badge, shown)) = self.shown.follow(ui, current) {
+            // Never fade a withdrawn model-input indication over the next session.
+            if current.is_none() && badge.color == super::tuna_panel::GREEN {
+                return;
+            }
             draw_wide(ui, badge, layout.cards.small_half, &mut p.faded(shown.presence()));
         }
     }

@@ -87,7 +87,16 @@ pub struct JetsonLink {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NooMap {
+    /// 렌더만 확인됨. 모델에 유효하게 전달됐다는 뜻은 아니다.
     Live,
+    Model {
+        connection: u64,
+        until: u64,
+    },
+    Stock {
+        until: u64,
+    },
+    Released,
     /// 목적지가 없어 지도도 없다
     Unrouted,
     Missing,

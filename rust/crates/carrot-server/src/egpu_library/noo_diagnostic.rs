@@ -34,6 +34,28 @@ fn describe(link: &Value, observation: &Value, now: u64, demanded: bool, live: b
         if recent(&observation["mono_ns"], now) {
             result["reason"] = observation["reason"].clone();
             result["source"] = observation["source"].clone();
+            for key in [
+                "stage",
+                "end",
+                "traveled_m",
+                "required_m",
+                "remaining_m",
+                "distance_delta_m",
+                "after_turn_m",
+                "choices",
+                "angle1_deg",
+                "angle2_deg",
+                "short_angle1_deg",
+                "short_angle2_deg",
+                "short_matched",
+                "short_aligned",
+                "low_speed",
+                "candidate_expired",
+            ] {
+                if let Some(value) = observation.get(key) {
+                    result[key] = value.clone();
+                }
+            }
         }
     }
     result
@@ -42,13 +64,19 @@ fn describe(link: &Value, observation: &Value, now: u64, demanded: bool, live: b
 pub(super) fn snapshot(link: &Value) -> Value {
     let observation = status::read_json(Path::new("/dev/shm/tuna-stock-match.json"));
     let now = openpilot_jetlink::now_ns();
-    describe(
+    let mut result = describe(
         link,
         &observation,
         now,
         preview::fresh(Path::new(output::DEMAND_PATH)),
         output::live(Path::new(output::PATH), now),
-    )
+    );
+    if result["demand"] == true {
+        use openpilot_mapsd::noo;
+        let (badge, ttl) = noo::badge(now as f64 / 1e9, noo::State::Waiting, None);
+        result["noo_input"] = json!({"state":badge, "ttl_ms":ttl});
+    }
+    result
 }
 
 #[test]

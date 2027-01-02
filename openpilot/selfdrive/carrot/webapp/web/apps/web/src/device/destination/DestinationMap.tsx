@@ -6,10 +6,16 @@ import { createPreview, type Preview } from './preview';
 /** The picker and the drive pane read the same accepted frame. */
 export function MapNotice(props: { preview: Preview; locale: Locale }) {
   const label = () => mapLabel(props.locale, props.preview.guidance());
+  const input = () => props.preview.visible() ? props.preview.input() : undefined;
+  const badge = () => {
+    const t = labels[props.locale];
+    const state = input();
+    return state && { model: t.noo, stock: t.stockMap, released: t.inputOff, waiting: t.nooWait, no_map: t.noMap }[state];
+  };
   return (
-    <Show when={label() || props.preview.guidance()?.noo}>
+    <Show when={label() || badge()}>
       <div class="device-map__notice">
-        <Show when={props.preview.guidance()?.noo}><span class="device-map__noo">{labels[props.locale].noo}</span></Show>
+        <Show when={badge()}><span class="device-map__noo" data-input={input()}>{badge()}</span></Show>
         <Show when={label()}><strong>{label()}</strong></Show>
       </div>
     </Show>

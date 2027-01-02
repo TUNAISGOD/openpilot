@@ -721,6 +721,7 @@ window.CarrotTranslations.register("ko", {
     drive_mapbox_tiles: "지도 데이터를 불러올 수 없습니다. Mapbox 키와 인터넷 연결을 확인하세요.",
     drive_mapbox_instruction: "현재 경로의 안내를 기다리는 중입니다.",
     drive_mapbox_route_position: "현재 위치가 안내 경로에서 벗어났습니다.",
+    drive_mapbox_route_recheck: "정차 중 재확인 대기",
     drive_mapbox_route_match: "순정 내비 안내에 맞는 주변 도로를 확인하고 있습니다.",
     drive_mapbox_route_recalculating: "경로 계산 중",
     drive_mapbox_slow: "지도 데이터를 불러오는 중입니다.",

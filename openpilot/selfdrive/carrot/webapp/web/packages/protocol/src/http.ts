@@ -1,6 +1,6 @@
 import type { components, paths } from './schema.ts';
 import { forget } from './memory.ts';
-import { isFollowFrame, mapGuidance, type FollowFrame, type MapGuidance } from './map.ts';
+import { isFollowFrame, mapGuidance, modelInput, type FollowFrame, type MapGuidance } from './map.ts';
 
 type Method = 'get' | 'post' | 'patch' | 'delete';
 type Json<T> = { content: { 'application/json': T } };
@@ -277,6 +277,15 @@ export async function readSavedTmux(signal: AbortSignal): Promise<string> {
 export async function guidePageBlob(page: number, signal: AbortSignal): Promise<Blob> {
   if (!Number.isInteger(page) || page < 1 || page > 255) throw new HttpError('invalid');
   return apiBlob('/api/v1/device/guide/{page}', { path: { page }, signal });
+}
+
+/** A display-only query cannot refresh or replace the underlying PNG. */
+export function navigationInput(signal: AbortSignal) {
+  return exchange('get', endpoint('/api/v1/navigation/map.png', undefined, { input: 1 }), { signal }, async response => {
+    if (response.status !== 204 || response.headers.get('x-nav-map-status') !== 'input') return null;
+    const header = response.headers.get('x-nav-map-guidance');
+    return header ? modelInput(JSON.parse(header)?.noo_input) : undefined;
+  });
 }
 
 /** A pending preview is a normal reply. Never treat an error page as a map. */

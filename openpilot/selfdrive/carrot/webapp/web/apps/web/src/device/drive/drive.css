@@ -84,8 +84,8 @@
 
   .device-pane .drive-road__controls {
     position: absolute;
-    /* Below the badge in the corner of the drive screen. */
-    inset-block-start: max(calc(var(--cw-size-touch) + var(--cw-space-3)), 13cqh);
+    /* Clear the carrot mark and both compute/NOO lines, even at the HUD's 0.3 minimum scale. */
+    inset-block-start: max(31cqh, 6rem);
     inset-inline-end: var(--cw-drive-empty-state-inset);
     display: flex;
     flex-direction: column;
@@ -102,14 +102,20 @@
     inset-inline-end: max(var(--cw-drive-empty-state-inset), var(--cw-size-touch) / 2);
   }
 
-  @container live-road (max-height: 12rem) {
+  @container live-road (max-height: 23rem) {
     .device-pane .drive-road__controls {
       flex-direction: row-reverse;
-      inset-block-start: var(--cw-drive-empty-state-inset);
     }
+  }
 
-    .drive-workspace__slots--split.drive-workspace__slots--vertical [data-slot="area2"] .drive-road__controls {
-      inset-block-start: max(var(--cw-drive-empty-state-inset), var(--cw-size-touch) / 2);
+  /* When the gap above the turn guide is too short, sit beside the badge instead. */
+  @container live-road (max-height: 15rem) {
+    .device-pane .drive-road__controls {
+      inset-block-start: max(var(--cw-size-touch) / 2, 20cqh);
+      /* Reserve the badge width, leaving room for three touch targets and the divider. */
+      flex-wrap: wrap;
+      gap: 0;
+      margin-inline-end: min(13.5rem, max(0px, 100cqw - 3.5 * var(--cw-size-touch)));
     }
   }
 

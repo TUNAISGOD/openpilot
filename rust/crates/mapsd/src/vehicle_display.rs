@@ -17,6 +17,8 @@ pub(super) struct VehicleDisplay {
     last: Option<(u64, f64, Position, f64)>,
     course: SlowCourse,
     city_course: super::CityCourse,
+    // Reset with the display when an external route takes ownership.
+    stopped_epoch: Option<u64>,
 }
 
 // Display only. Two successive short steps can establish a course when
@@ -105,6 +107,7 @@ impl VehicleDisplay {
         let nav = car.get_vehicle_navi_display_route();
         let status = nav.get_display_status();
         let epoch = nav.get_display_start_mono_time();
+        let armed = self.stopped_epoch.take();
         let gear = car.get_gear_shifter();
         let speed = f64::from(car.get_v_ego());
         // P can report a small residual wheel speed while standstill is
@@ -128,6 +131,33 @@ impl VehicleDisplay {
             return display_target_from_car(car, false, now, None, &mut self.scale, lanes);
         }
         let mut vehicle = vehicle_fix(car, now);
+        let until = nav.get_display_recheck_until_mono_time();
+        if !parked
+            && status == 2
+            && epoch != 0
+            && car.get_standstill()
+            && (0.0..1.).contains(&speed)
+            && !nav.get_display_continuity_lost()
+        {
+            if nav.get_display_city_turn()
+                && nav.get_turn_connectable()
+                && (1.0..=300.).contains(&nav.get_display_turn_distance())
+            {
+                self.stopped_epoch = Some(epoch);
+            }
+            if armed == Some(epoch)
+                && until > 0
+                && until >= (now * 1e9) as u64
+                && nav.get_turn_mono_time() == 0
+                && nav.get_status() == 2
+            {
+                self.stopped_epoch = Some(epoch);
+                return Target::Status {
+                    epoch,
+                    reason: "route_recheck",
+                };
+            }
+        }
         let raw_course = vehicle.is_some_and(|fix| fix.bearing.is_finite());
         let slow = self
             .course
@@ -307,6 +337,61 @@ mod tests {
         gps.set_heading_valid(true);
         gps.set_heading_deg(90.);
         message
+    }
+
+    #[test]
+    fn stopped_recheck_is_only_a_notice_and_cannot_rearm_after_departure() {
+        let mut message = sample();
+        let mut car = message.get_root::<car_state::Builder>().unwrap();
+        let mut display = VehicleDisplay::default();
+        car.set_standstill(true);
+        car.set_v_ego(0.);
+        let mut nav = car.reborrow().get_vehicle_navi_display_route();
+        nav.set_status(2);
+        nav.set_display_city_turn(true);
+        nav.set_display_turn_distance(72.);
+        nav.set_display_turn_side(1);
+        nav.set_turn_connectable(true);
+        display.target(car.reborrow_as_reader(), true, 10., None, false, None);
+        let mut nav = car.reborrow().get_vehicle_navi_display_route();
+        nav.set_turn_connectable(false);
+        nav.set_display_turn_distance(609.);
+        nav.set_display_recheck_until_mono_time(12_000_000_000);
+        let waiting = |target| {
+            matches!(
+                target,
+                Target::Status {
+                    epoch: 1,
+                    reason: "route_recheck"
+                }
+            )
+        };
+        assert!(waiting(display.target(
+            car.reborrow_as_reader(),
+            true,
+            10.1,
+            None,
+            false,
+            None
+        )));
+        car.set_standstill(false);
+        assert!(!waiting(display.target(
+            car.reborrow_as_reader(),
+            true,
+            10.2,
+            None,
+            false,
+            None
+        )));
+        car.set_standstill(true);
+        assert!(!waiting(display.target(
+            car.reborrow_as_reader(),
+            true,
+            10.3,
+            None,
+            false,
+            None
+        )));
     }
 
     #[test]

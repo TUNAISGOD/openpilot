@@ -335,6 +335,7 @@ struct CarState {
     displayContinuityLost @149 :Bool; # same path resumed after an unpassed turn expired with selection freshness
     displayMergeDistance @150 :Float32; # fresh merge hint on the selected display path, in metres
     displayMergeMonoTime @151 :UInt64; # last agreeing observation; zero if missing or ambiguous
+    displayRecheckUntilMonoTime @166 :UInt64; # stopped display notice only, no turn or control eligibility
   }
   vehicleNaviApproach :group {
     side @152 :UInt8; # model map cross-check only (0 none, 1 left, 2 right)

@@ -106,6 +106,8 @@ fn read_tuna(raw: &Value) -> Option<model::Tuna> {
         comma_cpu_pct: single(&raw["cpuPct"]),
         noo: match raw["noo"].as_str() {
             Some("on") => Some(model::NooState::Active),
+            Some("stock") => Some(model::NooState::Stock),
+            Some("released") => Some(model::NooState::Released),
             Some("wait") => Some(model::NooState::Waiting),
             Some("nomap") => Some(model::NooState::NoMap),
             _ => None,
