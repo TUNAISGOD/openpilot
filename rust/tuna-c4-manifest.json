@@ -1016,7 +1016,7 @@
     }
   },
   "schema": 1,
-  "source_commit": "8752c306bfdd62347aeca2b7205ac5233121ca07",
+  "source_commit": "9207f5f96e816b2afb32ec8baa48d4e902f4f5db",
   "target": "aarch64-unknown-linux-gnu",
   "ui": {
     "abi": 3,
@@ -1436,5 +1436,5 @@
       }
     }
   },
-  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-8752c306bfdd62347aeca2b7205ac5233121ca07/tuna-c4.tar.gz"
+  "url": "https://github.com/TUNAISGOD/openpilot/releases/download/tuna-c4-9207f5f96e816b2afb32ec8baa48d4e902f4f5db/tuna-c4.tar.gz"
 }
